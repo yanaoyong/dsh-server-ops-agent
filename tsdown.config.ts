@@ -35,6 +35,7 @@ export default defineConfig([
     format: 'esm',
     platform: 'node',
     target: 'node22',
+    shims: true,
     dts: true,
     clean: true,
     noExternal: ['ssh2'],

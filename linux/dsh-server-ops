@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I -S
+#!/usr/bin/python3 -IS
 """Slim one-shot NDJSON Unix socket bridge for server-ops-agent (A3).
 
 Uses only stdlib core modules (sys, os, json, socket) with -I -S for minimal cold start.

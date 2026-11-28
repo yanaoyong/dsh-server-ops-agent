@@ -43,8 +43,8 @@ export interface ExternalSampleDbConfig {
   dbPath: string
   table: string
   tsColumn: string
-  signalColumn: string
-  stateColumn: string
+  signalColumn?: string
+  stateColumn?: string
   valueColumn?: string
   staleAfterSec: number
 }
@@ -74,6 +74,7 @@ export interface VaultProfileConfig {
 
 export interface OpsProfile {
   schemaVersion: 1
+  hostId?: string
   timezone: string
   dailyReportHour: number
   sampleIntervalSec: number
@@ -132,6 +133,7 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
 const ALLOWED_TOP_KEYS = new Set([
   'schemaVersion',
+  'hostId',
   'timezone',
   'dailyReportHour',
   'sampleIntervalSec',
@@ -583,6 +585,8 @@ export function validateProfile(raw: unknown): OpsProfile {
     throw new Error(`profile.schemaVersion must be 1, got ${String(obj.schemaVersion)}`)
   }
 
+  const hostId =
+    obj.hostId === undefined ? undefined : assertIdentifier(obj.hostId, 'profile.hostId')
   const timezone =
     obj.timezone === undefined ? 'Asia/Shanghai' : assertSafeString(obj.timezone, 'profile.timezone', 64)
   const dailyReportHour =
@@ -607,6 +611,7 @@ export function validateProfile(raw: unknown): OpsProfile {
 
   return {
     schemaVersion: 1,
+    ...(hostId !== undefined ? { hostId } : {}),
     timezone,
     dailyReportHour,
     sampleIntervalSec,
@@ -831,10 +836,15 @@ function validateExternalSampleDbs(raw: unknown): ExternalSampleDbConfig[] {
     const dbPath = assertAbsPath(obj.dbPath, `${p}.dbPath`)
     const table = assertSqlIdent(obj.table, `${p}.table`)
     const tsColumn = assertSqlIdent(obj.tsColumn, `${p}.tsColumn`)
-    const signalColumn = assertSqlIdent(obj.signalColumn, `${p}.signalColumn`)
-    const stateColumn = assertSqlIdent(obj.stateColumn, `${p}.stateColumn`)
+    const signalColumn =
+      obj.signalColumn === undefined ? undefined : assertSqlIdent(obj.signalColumn, `${p}.signalColumn`)
+    const stateColumn =
+      obj.stateColumn === undefined ? undefined : assertSqlIdent(obj.stateColumn, `${p}.stateColumn`)
     const valueColumn =
       obj.valueColumn === undefined ? undefined : assertSqlIdent(obj.valueColumn, `${p}.valueColumn`)
+    if ((!signalColumn || !stateColumn) && !valueColumn) {
+      throw new Error(`${p} requires either signalColumn+stateColumn or valueColumn`)
+    }
     const staleAfterSec =
       obj.staleAfterSec === undefined
         ? 600
@@ -845,9 +855,9 @@ function validateExternalSampleDbs(raw: unknown): ExternalSampleDbConfig[] {
       dbPath,
       table,
       tsColumn,
-      signalColumn,
-      stateColumn,
       staleAfterSec,
+      ...(signalColumn !== undefined ? { signalColumn } : {}),
+      ...(stateColumn !== undefined ? { stateColumn } : {}),
       ...(valueColumn !== undefined ? { valueColumn } : {})
     }
   })

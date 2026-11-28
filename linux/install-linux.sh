@@ -179,6 +179,11 @@ usermod -a -G server-ops-admin server-ops
 if getent group systemd-journal >/dev/null; then
   usermod -a -G systemd-journal server-ops
 fi
+has_docker_group=0
+if getent group docker >/dev/null; then
+  usermod -a -G docker server-ops
+  has_docker_group=1
+fi
 
 # Provision directory permissions
 install -d -o root -g root -m 0755 "$etc_dir"
@@ -394,12 +399,17 @@ for u in $all_units; do
   install -m 0644 "$source_dir/units/$u" "$release/units/$u"
 done
 
-# Pin resolved absolute Node 22 path inside server-ops-agent.service
-python3 - "$release/units/$unit" "$node_bin" <<'PY'
+# Pin resolved absolute Node 22 path (and optional docker supplementary group) inside server-ops-agent.service
+python3 - "$release/units/$unit" "$node_bin" "$has_docker_group" <<'PY'
 import sys
-unit_file, node_bin = sys.argv[1], sys.argv[2]
+unit_file, node_bin, has_docker = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
 text = open(unit_file, 'r', encoding='utf-8').read()
 text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
+if has_docker and 'SupplementaryGroups=server-ops-admin systemd-journal\n' in text:
+    text = text.replace(
+        'SupplementaryGroups=server-ops-admin systemd-journal\n',
+        'SupplementaryGroups=server-ops-admin systemd-journal docker\n',
+    )
 with open(unit_file, 'w', encoding='utf-8') as fh:
     fh.write(text)
 PY

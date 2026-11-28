@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
-import { isIP } from 'node:net'
-import { homedir } from 'node:os'
+import net, { isIP } from 'node:net'
+import { homedir, networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { Client, type ClientChannel, type ConnectConfig } from 'ssh2'
 import {
@@ -172,6 +173,95 @@ export async function resolveAuthMethods(
   return methods
 }
 
+export interface ResolvedSshTransport {
+  host: string
+  port: number
+  localAddress?: string
+}
+
+function resolveInterfaceIpv4(ifaceName: string): string | undefined {
+  const entries = networkInterfaces()[ifaceName]
+  if (!entries) return undefined
+  const v4 = entries.find((e) => e.family === 'IPv4' && !e.internal)
+  return v4?.address
+}
+
+/**
+ * Resolves OpenSSH ~/.ssh/config HostName, BindAddress, BindInterface, or `nc -b <iface>`
+ * directives purely in-process (zero shell execution) so ssh2 honors interface binding
+ * on hosts behind TUN/VPN routes.
+ */
+export function resolveSshTransport(host: string, port: number): ResolvedSshTransport {
+  const cfgPath = path.join(homedir(), '.ssh', 'config')
+  let content: string
+  try {
+    content = readFileSync(cfgPath, 'utf8')
+  } catch {
+    return { host, port }
+  }
+
+  interface HostBlock {
+    patterns: string[]
+    hostname?: string
+    port?: number
+    bindAddress?: string
+    bindInterface?: string
+    proxyCommand?: string
+  }
+
+  const blocks: HostBlock[] = []
+  let current: HostBlock | null = null
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim()
+    if (!line) continue
+    const match = /^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.+)$/.exec(line)
+    if (!match) continue
+    const key = match[1].toLowerCase()
+    const value = match[2].trim().replace(/^"(.*)"$/, '$1')
+    if (key === 'host') {
+      current = { patterns: value.split(/\s+/).filter(Boolean) }
+      blocks.push(current)
+      continue
+    }
+    if (!current) continue
+    if (key === 'hostname' && !current.hostname) current.hostname = value
+    else if (key === 'port' && !current.port) {
+      const p = Number.parseInt(value, 10)
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) current.port = p
+    } else if (key === 'bindaddress' && !current.bindAddress) current.bindAddress = value
+    else if (key === 'bindinterface' && !current.bindInterface) current.bindInterface = value
+    else if (key === 'proxycommand' && !current.proxyCommand) current.proxyCommand = value
+  }
+
+  const targetLower = host.toLowerCase()
+  const matched = blocks.find(
+    (b) =>
+      b.patterns.some((p) => p !== '*' && p.toLowerCase() === targetLower) ||
+      (b.hostname && b.hostname.toLowerCase() === targetLower)
+  )
+  if (!matched) return { host, port }
+
+  const resolvedHost = matched.hostname || host
+  const resolvedPort = port || matched.port || 22
+  let localAddress: string | undefined
+  if (matched.bindAddress && isIP(matched.bindAddress)) {
+    localAddress = matched.bindAddress
+  } else if (matched.bindInterface) {
+    localAddress = resolveInterfaceIpv4(matched.bindInterface)
+  } else if (matched.proxyCommand) {
+    const ncBind = /\bnc\b[^\n]*?\s-b\s+([A-Za-z0-9._-]+)\b/.exec(matched.proxyCommand)
+    if (ncBind) {
+      localAddress = resolveInterfaceIpv4(ncBind[1])
+    }
+  }
+
+  return {
+    host: resolvedHost,
+    port: resolvedPort,
+    ...(localAddress ? { localAddress } : {})
+  }
+}
+
 export async function probeHostFingerprint(
   hostInput: string,
   portInput = 22,
@@ -182,15 +272,22 @@ export async function probeHostFingerprint(
     ? options.clientFactory()
     : (createSshClient() as unknown as SshClientLike)
   const timeoutMs = options.timeoutMs ?? SSH_READY_TIMEOUT_MS
+  const transport = options.clientFactory ? { host, port } : resolveSshTransport(host, port)
 
   return new Promise<HostFingerprintResult>((resolve, reject) => {
     let settled = false
     let captured: HostFingerprintResult | null = null
+    let boundSock: net.Socket | null = null
 
     const finish = (err: Error | null, result?: HostFingerprintResult) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      try {
+        boundSock?.destroy()
+      } catch {
+        // ignore
+      }
       try {
         client.destroy()
       } catch {
@@ -221,9 +318,7 @@ export async function probeHostFingerprint(
     })
 
     try {
-      client.connect({
-        host,
-        port,
+      const connectOpts: ConnectConfig = {
         username: 'probe',
         readyTimeout: timeoutMs,
         hostVerifier: (key: Buffer | string) => {
@@ -237,7 +332,23 @@ export async function probeHostFingerprint(
           finish(null, captured)
           return false
         }
-      })
+      }
+      if (transport.localAddress) {
+        boundSock = net.connect({
+          host: transport.host,
+          port: transport.port,
+          localAddress: transport.localAddress
+        })
+        boundSock.setNoDelay(true)
+        boundSock.once('error', () => {
+          finish(new Error('无法连接到目标 SSH 端口以获取主机指纹'))
+        })
+        connectOpts.sock = boundSock
+      } else {
+        connectOpts.host = transport.host
+        connectOpts.port = transport.port
+      }
+      client.connect(connectOpts)
     } catch {
       finish(new Error('无法发起 SSH 指纹探测'))
     }
@@ -256,6 +367,7 @@ export class SshConnection {
   verified: Promise<unknown> | null = null
 
   private readonly clientFactory: SshClientFactory
+  private readonly usesCustomFactory: boolean
   private readonly idleTimeoutMs: number
   private readonly keepaliveIntervalMs: number
   private readonly readyTimeoutMs: number
@@ -270,6 +382,7 @@ export class SshConnection {
 
   constructor(config: SshEndpointConfig, options: SshConnectionOptions = {}) {
     this.config = config
+    this.usesCustomFactory = Boolean(options.clientFactory)
     this.clientFactory =
       options.clientFactory ?? (() => createSshClient() as unknown as SshClientLike)
     this.idleTimeoutMs = options.idleTimeoutMs ?? SSH_IDLE_TIMEOUT_MS
@@ -323,9 +436,10 @@ export class SshConnection {
       })
 
       try {
-        client.connect({
-          host: this.config.host,
-          port: this.config.port,
+        const transport = this.usesCustomFactory
+          ? { host: this.config.host, port: this.config.port }
+          : resolveSshTransport(this.config.host, this.config.port)
+        const connectOpts: ConnectConfig = {
           username: this.config.user,
           authHandler: auth as unknown as ConnectConfig['authHandler'],
           readyTimeout: this.readyTimeoutMs,
@@ -336,7 +450,26 @@ export class SshConnection {
             wrongKey = actual !== this.config.fingerprint
             return !wrongKey
           }
-        })
+        }
+        if (transport.localAddress) {
+          const boundSock = net.connect({
+            host: transport.host,
+            port: transport.port,
+            localAddress: transport.localAddress
+          })
+          boundSock.setNoDelay(true)
+          boundSock.once('error', () => {
+            failure()
+          })
+          client.once('close', () => {
+            boundSock.destroy()
+          })
+          connectOpts.sock = boundSock
+        } else {
+          connectOpts.host = transport.host
+          connectOpts.port = transport.port
+        }
+        client.connect(connectOpts)
       } catch {
         if (this.client === client) {
           this.client = null

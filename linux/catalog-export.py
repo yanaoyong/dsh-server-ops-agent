@@ -72,27 +72,40 @@ def atomic_write_json(dest: Path, data, read_gid: int):
                 pass
 
 
-def create_normalized_sqlite(dest: Path, rows_iter, read_gid: int):
+def create_normalized_sqlite(dest: Path, rows_iter, read_gid: int) -> int:
     ensure_readable_dir(dest.parent, read_gid)
     fd, tmp_name = tempfile.mkstemp(prefix='.tmp-cat-', dir=dest.parent)
     os.close(fd)
+    count = 0
     try:
         with sqlite3.connect(tmp_name) as conn:
-            conn.execute('PRAGMA journal_mode=DELETE')
+            conn.execute('PRAGMA journal_mode=OFF')
+            conn.execute('PRAGMA synchronous=OFF')
             conn.execute(
                 'CREATE TABLE files('
                 'parent TEXT NOT NULL, '
                 'name TEXT NOT NULL, '
-                'path TEXT NOT NULL PRIMARY KEY, '
+                'path TEXT NOT NULL, '
                 'kind TEXT NOT NULL, '
                 'size INTEGER, '
-                'mtime INTEGER)'
+                'mtime INTEGER, '
+                'PRIMARY KEY(parent, name)) WITHOUT ROWID'
             )
-            conn.executemany(
-                'INSERT OR REPLACE INTO files(parent, name, path, kind, size, mtime) VALUES(?,?,?,?,?,?)',
-                rows_iter,
-            )
-            conn.execute('CREATE INDEX idx_files_parent_name ON files(parent, name)')
+            batch = []
+            for row in rows_iter:
+                batch.append(row)
+                count += 1
+                if len(batch) >= 10000:
+                    conn.executemany(
+                        'INSERT OR REPLACE INTO files(parent, name, path, kind, size, mtime) VALUES(?,?,?,?,?,?)',
+                        batch,
+                    )
+                    batch.clear()
+            if batch:
+                conn.executemany(
+                    'INSERT OR REPLACE INTO files(parent, name, path, kind, size, mtime) VALUES(?,?,?,?,?,?)',
+                    batch,
+                )
             conn.commit()
         os.chmod(tmp_name, 0o640)
         if os.geteuid() == 0:
@@ -101,6 +114,7 @@ def create_normalized_sqlite(dest: Path, rows_iter, read_gid: int):
             except OSError:
                 pass
         os.replace(tmp_name, dest)
+        return count
     finally:
         if os.path.exists(tmp_name):
             try:
@@ -238,6 +252,15 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
                 'metadataComplete': bool(approx_meta),
             })
 
+    # Prune stale exported snapshot SQLites beyond maxIndexedSnapshots to cap disk usage
+    max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
+    exported_dbs = sorted(snaps_out.glob('*.sqlite'), key=lambda p: p.name, reverse=True)
+    for stale_db in exported_dbs[max_indexed:]:
+        try:
+            stale_db.unlink()
+        except OSError:
+            pass
+
     now_ts = int(time.time())
     last_success = snapshots[0]['ts'] if snapshots else None
     atomic_write_json(
@@ -270,33 +293,42 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
 
 
 def convert_legacy_sqlite(src_db: Path, dest_db: Path, approx_meta: dict, read_gid: int) -> int:
-    rows = []
-    with sqlite3.connect(f'file:{src_db}?mode=ro', uri=True) as conn:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info('files')").fetchall()}
-        if {'parent', 'name', 'path', 'kind', 'size', 'mtime'}.issubset(cols):
-            for parent, name, rel_path, kind, size, mtime in conn.execute(
-                'SELECT parent, name, path, kind, size, mtime FROM files'
-            ):
-                rows.append((
-                    decode_blob(parent),
-                    decode_blob(name),
-                    decode_blob(rel_path),
-                    normalize_kind(decode_blob(kind)),
-                    size,
-                    mtime,
-                ))
-        else:
-            for parent_b, name_b, kind_raw in conn.execute('SELECT parent, name, kind FROM files'):
-                parent = decode_blob(parent_b)
-                name = decode_blob(name_b)
-                rel_path = f'{parent}/{name}' if parent else name
-                meta = approx_meta.get(rel_path) if isinstance(approx_meta, dict) else None
-                size = meta.get('size') if isinstance(meta, dict) else None
-                mtime = meta.get('mtime') if isinstance(meta, dict) else None
-                rows.append((parent, name, rel_path, normalize_kind(decode_blob(kind_raw)), size, mtime))
+    if dest_db.is_file() and not approx_meta:
+        try:
+            if dest_db.stat().st_mtime >= src_db.stat().st_mtime:
+                with sqlite3.connect(f'file:{dest_db}?mode=ro', uri=True) as existing:
+                    cnt = existing.execute('SELECT COUNT(*) FROM files').fetchone()[0]
+                    if cnt > 0:
+                        return int(cnt)
+        except (OSError, sqlite3.Error):
+            pass
 
-    create_normalized_sqlite(dest_db, rows, read_gid)
-    return len(rows)
+    def row_stream():
+        with sqlite3.connect(f'file:{src_db}?mode=ro', uri=True) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info('files')").fetchall()}
+            if {'parent', 'name', 'path', 'kind', 'size', 'mtime'}.issubset(cols):
+                for parent, name, rel_path, kind, size, mtime in conn.execute(
+                    'SELECT parent, name, path, kind, size, mtime FROM files'
+                ):
+                    yield (
+                        decode_blob(parent),
+                        decode_blob(name),
+                        decode_blob(rel_path),
+                        normalize_kind(decode_blob(kind)),
+                        size,
+                        mtime,
+                    )
+            else:
+                for parent_b, name_b, kind_raw in conn.execute('SELECT parent, name, kind FROM files'):
+                    parent = decode_blob(parent_b)
+                    name = decode_blob(name_b)
+                    rel_path = f'{parent}/{name}' if parent else name
+                    meta = approx_meta.get(rel_path) if isinstance(approx_meta, dict) else None
+                    size = meta.get('size') if isinstance(meta, dict) else None
+                    mtime = meta.get('mtime') if isinstance(meta, dict) else None
+                    yield (parent, name, rel_path, normalize_kind(decode_blob(kind_raw)), size, mtime)
+
+    return create_normalized_sqlite(dest_db, row_stream(), read_gid)
 
 
 def parse_restic_iso_ts(text: str) -> int:
@@ -421,6 +453,15 @@ def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
             'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
             'metadataComplete': metadata_complete,
         })
+
+    # Prune stale exported restic snapshot SQLites beyond max_index_snapshots
+    keep_names = {f"{s['point']}.sqlite" for s in snapshots[:max_index_snapshots]}
+    for stale_db in snaps_out.glob('*.sqlite'):
+        if stale_db.name not in keep_names:
+            try:
+                stale_db.unlink()
+            except OSError:
+                pass
 
     now_ts = int(time.time())
     last_success = snapshots[0]['ts'] if snapshots else None

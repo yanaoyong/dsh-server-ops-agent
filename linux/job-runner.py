@@ -302,6 +302,20 @@ def execute_restore(payload, vaults_dir, restore_root, min_free_bytes, dry_run):
         if vault_cfg.get('rcloneConfig'):
             env['RCLONE_CONFIG'] = str(vault_cfg['rcloneConfig'])
         with tempfile.TemporaryDirectory(prefix='dup-restore-cache-') as cache_dir:
+            archive_cache_src = vault_cfg.get('archiveCacheDir')
+            if isinstance(archive_cache_src, str) and os.path.isdir(archive_cache_src):
+                src_root = Path(archive_cache_src)
+                for sub in src_root.iterdir():
+                    if not sub.is_dir() or not re.fullmatch(r'[a-f0-9]{32}', sub.name):
+                        continue
+                    dest_sub = Path(cache_dir) / sub.name
+                    dest_sub.mkdir(parents=True, exist_ok=True)
+                    for item in sub.iterdir():
+                        if item.is_file() and item.name.startswith('duplicity-') and item.name.endswith(('.sigtar.gz', '.manifest')):
+                            try:
+                                os.link(item, dest_sub / item.name)
+                            except OSError:
+                                shutil.copy2(item, dest_sub / item.name)
             for rel in paths:
                 dest = isolated_dir / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I -S
+#!/usr/bin/python3 -IS
 """Compatibility wrapper delegating to the slim NDJSON bridge (no http.client)."""
 
 import json

@@ -117,6 +117,13 @@ if isinstance(data, dict) and isinstance(data.get('bundles'), list):
     data['bundles'] = replace_in_list(data['bundles'])
 elif isinstance(data, dict) and isinstance(data.get('profile'), dict) and isinstance(data['profile'].get('bundles'), list):
     data['profile']['bundles'] = replace_in_list(data['profile']['bundles'])
+elif (
+    isinstance(data, dict)
+    and isinstance(data.get('dsh'), dict)
+    and isinstance(data['dsh'].get('profile'), dict)
+    and isinstance(data['dsh']['profile'].get('bundles'), list)
+):
+    data['dsh']['profile']['bundles'] = replace_in_list(data['dsh']['profile']['bundles'])
 else:
     raise SystemExit('Unable to locate bundles array in profile config')
 
@@ -173,13 +180,22 @@ toggle_launch_agent() {
   uid=$(id -u)
   if [ "$action" = "bootout" ]; then
     if [ -n "$LAUNCH_AGENT_LABEL" ]; then
-      run_cmd launchctl bootout "gui/${uid}/${LAUNCH_AGENT_LABEL}" || true
-    elif [ -n "$LAUNCH_AGENT_PLIST" ] && [ -f "$LAUNCH_AGENT_PLIST" ]; then
-      run_cmd launchctl bootout "gui/${uid}" "$LAUNCH_AGENT_PLIST" || true
+      IFS=',' read -r -a labels <<< "$LAUNCH_AGENT_LABEL"
+      for lbl in "${labels[@]}"; do
+        [ -n "$lbl" ] && run_cmd launchctl bootout "gui/${uid}/${lbl}" || true
+      done
+    elif [ -n "$LAUNCH_AGENT_PLIST" ]; then
+      IFS=',' read -r -a plists <<< "$LAUNCH_AGENT_PLIST"
+      for pl in "${plists[@]}"; do
+        [ -n "$pl" ] && [ -f "$pl" ] && run_cmd launchctl bootout "gui/${uid}" "$pl" || true
+      done
     fi
   else
-    if [ -n "$LAUNCH_AGENT_PLIST" ] && [ -f "$LAUNCH_AGENT_PLIST" ]; then
-      run_cmd launchctl bootstrap "gui/${uid}" "$LAUNCH_AGENT_PLIST" || true
+    if [ -n "$LAUNCH_AGENT_PLIST" ]; then
+      IFS=',' read -r -a plists <<< "$LAUNCH_AGENT_PLIST"
+      for pl in "${plists[@]}"; do
+        [ -n "$pl" ] && [ -f "$pl" ] && run_cmd launchctl bootstrap "gui/${uid}" "$pl" || true
+      done
     fi
   fi
 }

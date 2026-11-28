@@ -105,7 +105,8 @@ export class ServerOpsDaemon {
     this.ledger = new ServerLedger(this.stateDir)
     this.identity = this.ledger.ensureHostIdentity({
       machineId: options.machineId,
-      configuredHost: options.configuredHost ?? process.env.SERVER_OPS_HOST_ID,
+      configuredHost:
+        options.configuredHost ?? this.loadedProfile.profile.hostId ?? process.env.SERVER_OPS_HOST_ID,
       hostname: options.hostname,
       serverId: options.serverId
     })

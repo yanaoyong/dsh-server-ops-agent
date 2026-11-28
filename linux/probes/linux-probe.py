@@ -115,6 +115,7 @@ def collect_memory():
 
 
 def collect_mounts(profile):
+    by_device = {}
     discovered = {}
     try:
         with open('/proc/mounts', 'r', encoding='utf-8') as fh:
@@ -129,9 +130,19 @@ def collect_mounts(profile):
                     continue
                 if mnt.startswith('/snap/') or mnt.startswith('/boot/efi'):
                     continue
-                discovered.setdefault(mnt, dev)
+                if dev.startswith('/dev/'):
+                    # Deduplicate systemd namespace bind mounts (PrivateTmp / ReadWritePaths)
+                    # sharing the same block device by keeping the shortest primary mountpoint.
+                    prev = by_device.get(dev)
+                    if prev is None or len(mnt) < len(prev):
+                        by_device[dev] = mnt
+                else:
+                    discovered.setdefault(mnt, dev)
     except OSError:
         discovered['/'] = ''
+
+    for dev, mnt in by_device.items():
+        discovered.setdefault(mnt, dev)
 
     configured_mounts = (profile.get('thresholds') or {}).get('mounts') or {}
     for mnt in configured_mounts.keys():
@@ -428,8 +439,10 @@ def collect_external_sample_dbs(profile, now_ts):
         val_col = cfg.get('valueColumn')
         stale_after = int(cfg.get('staleAfterSec', 600))
 
-        idents = [table, ts_col, sig_col, st_col] + ([val_col] if val_col else [])
+        idents = [table, ts_col] + [x for x in (sig_col, st_col, val_col) if x]
         if not isinstance(db_path, str) or not all(isinstance(x, str) and SQL_IDENT_RE.fullmatch(x) for x in idents):
+            continue
+        if (not sig_col or not st_col) and not val_col:
             continue
         if not os.path.isfile(db_path):
             results.append({
@@ -445,9 +458,13 @@ def collect_external_sample_dbs(profile, now_ts):
         try:
             uri = 'file:' + db_path + '?mode=ro'
             with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
-                select_cols = f'"{ts_col}", "{sig_col}", "{st_col}"' + (f', "{val_col}"' if val_col else '')
-                sql = f'SELECT {select_cols} FROM "{table}" ORDER BY "{ts_col}" DESC LIMIT 1'
-                row = conn.execute(sql).fetchone()
+                if sig_col and st_col:
+                    select_cols = f'"{ts_col}", "{sig_col}", "{st_col}"' + (f', "{val_col}"' if val_col else '')
+                    sql = f'SELECT {select_cols} FROM "{table}" ORDER BY "{ts_col}" DESC LIMIT 1'
+                    row = conn.execute(sql).fetchone()
+                else:
+                    sql = f'SELECT "{ts_col}", "{val_col}" FROM "{table}" ORDER BY "{ts_col}" DESC LIMIT 1'
+                    row = conn.execute(sql).fetchone()
             if not row:
                 results.append({
                     'id': eid,
@@ -460,17 +477,32 @@ def collect_external_sample_dbs(profile, now_ts):
                 })
                 continue
             obs_ts = int(row[0]) if row[0] is not None else None
-            signal = str(row[1])
-            raw_state = str(row[2]).lower()
-            state = raw_state if raw_state in ('ok', 'warn', 'bad', 'unknown') else 'unknown'
             stale = obs_ts is None or (now_ts - obs_ts) > stale_after
             facts = {}
-            if val_col and len(row) > 3 and row[3] is not None:
-                try:
-                    parsed = json.loads(row[3]) if isinstance(row[3], str) else row[3]
-                    facts = parsed if isinstance(parsed, dict) else {'value': parsed}
-                except ValueError:
-                    facts = {'value': str(row[3])[:200]}
+            if sig_col and st_col:
+                signal = str(row[1])
+                raw_state = str(row[2]).lower()
+                state = raw_state if raw_state in ('ok', 'warn', 'bad', 'unknown') else 'unknown'
+                if val_col and len(row) > 3 and row[3] is not None:
+                    try:
+                        parsed = json.loads(row[3]) if isinstance(row[3], str) else row[3]
+                        facts = parsed if isinstance(parsed, dict) else {'value': parsed}
+                    except ValueError:
+                        facts = {'value': str(row[3])[:200]}
+                summary = f'{signal}: {state}'
+            else:
+                signal = str(eid)
+                raw_val = row[1]
+                if raw_val is not None:
+                    try:
+                        parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                        facts = parsed if isinstance(parsed, dict) else {'value': parsed}
+                    except ValueError:
+                        facts = {'value': str(raw_val)[:200]}
+                raw_state = str(facts.get('state', 'ok')).lower() if isinstance(facts, dict) else 'ok'
+                state = raw_state if raw_state in ('ok', 'warn', 'bad', 'unknown') else 'ok'
+                pairs = [f'{k}={v}' for k, v in list(facts.items())[:6]]
+                summary = ', '.join(pairs) if pairs else f'{signal}: {state}'
             results.append({
                 'id': eid,
                 'label': label,
@@ -478,7 +510,7 @@ def collect_external_sample_dbs(profile, now_ts):
                 'observedAt': obs_ts,
                 'stale': stale,
                 'state': state,
-                'summary': f'{signal}: {state}',
+                'summary': summary,
                 'facts': facts,
             })
         except sqlite3.Error as err:

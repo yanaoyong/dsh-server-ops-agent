@@ -12,16 +12,26 @@
  * - 100% idempotent across repeated runs
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 
-export const SIGNAL_MAP = new Map([['SSH 连接', '本机采集']])
+export const SIGNAL_MAP = new Map([
+  ['SSH 连接', '本机采集'],
+  ['失败单元', 'systemd-failed']
+])
 
 export function mapSignalName(signal) {
-  return SIGNAL_MAP.get(signal) ?? signal
+  if (typeof signal !== 'string') return signal
+  const mapped = SIGNAL_MAP.get(signal)
+  if (mapped) return mapped
+  if (signal.startsWith('挂载容量 ')) {
+    const mnt = signal.slice('挂载容量 '.length).trim()
+    if (mnt.startsWith('/')) return `disk:${mnt}`
+  }
+  return signal
 }
 
 function ensureTargetSchema(db) {
@@ -153,12 +163,15 @@ export function importLedger(options) {
             'INSERT OR IGNORE INTO cases(id, host, signal, opened, closed, hits) VALUES(?, ?, ?, ?, ?, ?)'
           )
           for (const c of srcCases) {
+            if (typeof c.signal === 'string' && c.signal.startsWith('nw_')) continue
+            // Close imported legacy open cases at import timestamp so live Linux daemon remains source of truth
+            const closedTs = c.closed ?? nowTs
             const res = insCase.run(
               c.id,
               targetHost,
               mapSignalName(c.signal),
               c.opened,
-              c.closed,
+              closedTs,
               c.hits ?? 0
             )
             if (res.changes > 0) stats.casesImported++
@@ -179,6 +192,10 @@ export function importLedger(options) {
             .all(host, cutoffTs)
 
           for (const row of srcSamples) {
+            if (typeof row.signal === 'string' && row.signal.startsWith('nw_')) {
+              stats.samplesSkipped++
+              continue
+            }
             const mappedSignal = mapSignalName(row.signal)
             const dup = existsSampleStmt.get(targetHost, mappedSignal, row.ts, 'mac-import')
             if (dup) {
@@ -332,9 +349,14 @@ function parseCliArgs(argv) {
   return opts
 }
 
-const isEntry =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
+const isEntry = (() => {
+  if (typeof process.argv[1] !== 'string') return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+})()
 
 if (isEntry) {
   try {

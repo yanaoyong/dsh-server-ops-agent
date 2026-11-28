@@ -202,6 +202,112 @@ function loadAllRowsMap(dbPath: string, pathPrefix = ''): Map<string, CatalogRow
   return map
 }
 
+function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, CatalogRow> {
+  const map = new Map<string, CatalogRow>()
+  if (!existsSync(dbPath)) return map
+  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  try {
+    if (hasNormalizedColumns) {
+      const rows = db
+        .prepare('SELECT parent, name, path, kind, size, mtime FROM files WHERE parent = ?')
+        .all(dirPath) as Array<{
+        parent: unknown
+        name: unknown
+        path: unknown
+        kind: unknown
+        size: unknown
+        mtime: unknown
+      }>
+      for (const r of rows) {
+        const p = decodeText(r.path)
+        map.set(p, {
+          parent: decodeText(r.parent),
+          name: decodeText(r.name),
+          path: p,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: typeof r.size === 'number' ? r.size : null,
+          mtime: typeof r.mtime === 'number' ? r.mtime : null
+        })
+      }
+    } else {
+      const parentParam = dirPath
+      const rows = db
+        .prepare('SELECT parent, name, kind FROM files WHERE parent = ? OR parent = CAST(? AS BLOB)')
+        .all(parentParam, Buffer.from(parentParam, 'utf8')) as Array<{
+        parent: unknown
+        name: unknown
+        kind: unknown
+      }>
+      for (const r of rows) {
+        const parent = decodeText(r.parent)
+        const name = decodeText(r.name)
+        const fullPath = parent ? `${parent}/${name}` : name
+        map.set(fullPath, {
+          parent,
+          name,
+          path: fullPath,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: null,
+          mtime: null
+        })
+      }
+    }
+  } finally {
+    db.close()
+  }
+  return map
+}
+
+function loadMatchingRowsMap(dbPath: string, dirPath: string, query: string): Map<string, CatalogRow> {
+  const map = new Map<string, CatalogRow>()
+  if (!existsSync(dbPath)) return map
+  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  try {
+    if (hasNormalizedColumns) {
+      const pattern = `%${escapeLike(query.toLowerCase())}%`
+      const rows = (
+        dirPath
+          ? db
+              .prepare(
+                `SELECT parent, name, path, kind, size, mtime FROM files
+                 WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
+                   AND lower(path) LIKE ? ESCAPE '\\'`
+              )
+              .all(dirPath, `${escapeLike(dirPath)}/%`, pattern)
+          : db
+              .prepare(
+                `SELECT parent, name, path, kind, size, mtime FROM files
+                 WHERE lower(path) LIKE ? ESCAPE '\\'`
+              )
+              .all(pattern)
+      ) as Array<{
+        parent: unknown
+        name: unknown
+        path: unknown
+        kind: unknown
+        size: unknown
+        mtime: unknown
+      }>
+      for (const r of rows) {
+        const p = decodeText(r.path)
+        map.set(p, {
+          parent: decodeText(r.parent),
+          name: decodeText(r.name),
+          path: p,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: typeof r.size === 'number' ? r.size : null,
+          mtime: typeof r.mtime === 'number' ? r.mtime : null
+        })
+      }
+    } else {
+      return loadAllRowsMap(dbPath, dirPath)
+    }
+  } finally {
+    db.close()
+  }
+  return map
+}
+
 export function findSnapshotDbPath(catalogDir: string, snapshot: SnapshotSummary): string | null {
   const candidates = [
     path.join(catalogDir, 'snapshots', `${snapshot.point}.sqlite`),
@@ -250,7 +356,9 @@ export function browseCatalogSqlite(options: {
   if (compareSnapshot) {
     const prevPath = findSnapshotDbPath(catalogDir, compareSnapshot)
     if (prevPath) {
-      prevMap = loadAllRowsMap(prevPath, dirPath)
+      prevMap = query
+        ? loadMatchingRowsMap(prevPath, dirPath, query)
+        : loadDirectChildrenMap(prevPath, dirPath)
     }
   }
 
@@ -630,38 +738,92 @@ export function verifyPathsInSnapshotDb(options: {
   if (!dbPath) {
     throw new Error(`Catalog index for snapshot "${options.snapshot.point}" is not exported yet`)
   }
-  const all = loadAllRowsMap(dbPath)
+  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
   let totalBytes = 0
   let hasAnySize = false
 
-  for (const relPath of options.paths) {
-    const entry = all.get(relPath)
-    if (!entry) {
-      throw new Error(`Path "${relPath}" not found in snapshot "${options.snapshot.point}"`)
-    }
-    if (entry.kind !== 'file' && entry.kind !== 'dir') {
-      throw new Error(`Path "${relPath}" is a ${entry.kind}; only regular files and directories can be restored`)
-    }
-    if (entry.kind === 'file') {
-      if (entry.size !== null) {
-        totalBytes += entry.size
-        hasAnySize = true
+  try {
+    if (hasNormalizedColumns) {
+      const lookupByParentStmt = db.prepare(
+        'SELECT kind, size FROM files WHERE parent = ? AND name = ? LIMIT 1'
+      )
+      const lookupByPathStmt = db.prepare('SELECT kind, size FROM files WHERE path = ? LIMIT 1')
+      const childrenStmt = db.prepare("SELECT path, kind, size FROM files WHERE path LIKE ? ESCAPE '\\'")
+
+      for (const relPath of options.paths) {
+        const slashIdx = relPath.lastIndexOf('/')
+        const parentPart = slashIdx === -1 ? '' : relPath.slice(0, slashIdx)
+        const namePart = slashIdx === -1 ? relPath : relPath.slice(slashIdx + 1)
+        const row = (lookupByParentStmt.get(parentPart, namePart) ?? lookupByPathStmt.get(relPath)) as
+          | { kind: unknown; size: unknown }
+          | undefined
+        if (!row) {
+          throw new Error(`Path "${relPath}" not found in snapshot "${options.snapshot.point}"`)
+        }
+        const kind = normalizeEntryKind(decodeText(row.kind))
+        if (kind !== 'file' && kind !== 'dir') {
+          throw new Error(`Path "${relPath}" is a ${kind}; only regular files and directories can be restored`)
+        }
+        if (kind === 'file') {
+          if (typeof row.size === 'number') {
+            totalBytes += row.size
+            hasAnySize = true
+          }
+        } else {
+          const children = childrenStmt.all(`${escapeLike(relPath)}/%`) as Array<{
+            path: unknown
+            kind: unknown
+            size: unknown
+          }>
+          for (const child of children) {
+            const cKind = normalizeEntryKind(decodeText(child.kind))
+            const cPath = decodeText(child.path)
+            if (cKind !== 'file' && cKind !== 'dir') {
+              throw new Error(
+                `Directory "${relPath}" contains symlink or special file "${cPath}"; select regular files instead`
+              )
+            }
+            if (typeof child.size === 'number') {
+              totalBytes += child.size
+              hasAnySize = true
+            }
+          }
+        }
       }
     } else {
-      const prefix = `${relPath}/`
-      for (const [childPath, child] of all) {
-        if (!childPath.startsWith(prefix)) continue
-        if (child.kind !== 'file' && child.kind !== 'dir') {
-          throw new Error(
-            `Directory "${relPath}" contains symlink or special file "${childPath}"; select regular files instead`
-          )
+      const all = loadAllRowsMap(dbPath)
+      for (const relPath of options.paths) {
+        const entry = all.get(relPath)
+        if (!entry) {
+          throw new Error(`Path "${relPath}" not found in snapshot "${options.snapshot.point}"`)
         }
-        if (child.size !== null) {
-          totalBytes += child.size
-          hasAnySize = true
+        if (entry.kind !== 'file' && entry.kind !== 'dir') {
+          throw new Error(`Path "${relPath}" is a ${entry.kind}; only regular files and directories can be restored`)
+        }
+        if (entry.kind === 'file') {
+          if (entry.size !== null) {
+            totalBytes += entry.size
+            hasAnySize = true
+          }
+        } else {
+          const prefix = `${relPath}/`
+          for (const [childPath, child] of all) {
+            if (!childPath.startsWith(prefix)) continue
+            if (child.kind !== 'file' && child.kind !== 'dir') {
+              throw new Error(
+                `Directory "${relPath}" contains symlink or special file "${childPath}"; select regular files instead`
+              )
+            }
+            if (child.size !== null) {
+              totalBytes += child.size
+              hasAnySize = true
+            }
+          }
         }
       }
     }
+  } finally {
+    db.close()
   }
 
   return { estimatedBytes: hasAnySize ? totalBytes : null }
