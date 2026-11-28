@@ -85,7 +85,7 @@ def proxy_access(lines, start, end, complete):
     return dict(window_start=start, window_end=end, access_records=total, server_errors=codes[5],
                 client_errors=codes[4], error_log_records=errors, stream_complete=complete,
                 observed_5xx_pct=round(codes[5]*100/total, 2) if total and complete else None,
-                source='codeg-caddy stdout/stderr')
+                source='reverse-proxy stdout/stderr')
 
 
 def journal_lines(start, end, limit):

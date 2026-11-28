@@ -1,3 +1,4 @@
+import os from 'node:os'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import {
@@ -8,6 +9,15 @@ import {
   type ServiceInfo,
   validateRpcRequest
 } from '../shared/protocol.js'
+import { ServerOpsDaemon } from './daemon.js'
+
+export * from './backup/index.js'
+export * from './daemon.js'
+export * from './jobs.js'
+export * from './ledger.js'
+export * from './profile-loader.js'
+export * from './report.js'
+export * from './sampler.js'
 
 export function getServiceInfo(): ServiceInfo {
   return {
@@ -15,7 +25,11 @@ export function getServiceInfo(): ServiceInfo {
     version: PACKAGE_VERSION,
     protocolVersion: PROTOCOL_VERSION,
     node: process.version,
-    ok: true
+    ok: true,
+    hostname: os.hostname(),
+    platform: process.platform,
+    arch: process.arch,
+    uptimeSec: Math.floor(os.uptime())
   }
 }
 
@@ -26,13 +40,15 @@ export function handleRpcLine(line: string): RpcResponse {
       return {
         ok: true,
         protocolVersion: PROTOCOL_VERSION,
+        ...(req.requestId ? { requestId: req.requestId } : {}),
         data: getServiceInfo()
       }
     }
     return {
       ok: false,
       protocolVersion: PROTOCOL_VERSION,
-      error: `Action not implemented in bootstrap stub: ${req.action}`
+      ...(req.requestId ? { requestId: req.requestId } : {}),
+      error: `Action "${req.action}" requires running daemon sockets`
     }
   } catch (error) {
     return {
@@ -43,9 +59,39 @@ export function handleRpcLine(line: string): RpcResponse {
   }
 }
 
+export async function runDaemon(): Promise<void> {
+  const daemon = new ServerOpsDaemon({ autoStartSampler: true })
+  await daemon.start()
+
+  let shuttingDown = false
+  const shutdown = async () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    try {
+      await daemon.close()
+    } finally {
+      process.exit(0)
+    }
+  }
+
+  process.once('SIGINT', () => {
+    void shutdown()
+  })
+  process.once('SIGTERM', () => {
+    void shutdown()
+  })
+}
+
 export function main(argv: string[] = process.argv.slice(2)): number {
   if (argv.includes('--version') || argv.includes('--check')) {
     process.stdout.write(`${JSON.stringify(getServiceInfo())}\n`)
+    return 0
+  }
+  if (argv.includes('--serve') || argv.includes('--daemon') || process.env.SERVER_OPS_RUN_DAEMON === '1') {
+    void runDaemon().catch((error) => {
+      process.stderr.write(`server-ops-agent daemon failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
+      process.exit(1)
+    })
     return 0
   }
   process.stdout.write(`${JSON.stringify(getServiceInfo())}\n`)

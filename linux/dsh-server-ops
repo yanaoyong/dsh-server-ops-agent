@@ -1,2 +1,139 @@
-#!/bin/sh
-exec /usr/bin/python3 -I /opt/server-ops-agent/current/linux-bridge.py
+#!/usr/bin/python3 -I -S
+"""Slim one-shot NDJSON Unix socket bridge for server-ops-agent (A3).
+
+Uses only stdlib core modules (sys, os, json, socket) with -I -S for minimal cold start.
+Routes read verbs to read.sock (server-ops-read) and admin verbs to admin.sock (server-ops-admin).
+"""
+
+import json
+import os
+import socket
+import sys
+
+PROTOCOL_VERSION = 1
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+READ_VERBS = frozenset((
+    'service-info',
+    'overview',
+    'resource-history',
+    'activity-list',
+    'incident-detail',
+    'report-detail',
+    'agent-observations',
+    'agent-record',
+    'vault.status',
+    'snapshot.list',
+    'browse',
+    'diff',
+    'job.status',
+    'job.list',
+))
+
+ADMIN_VERBS = frozenset((
+    'restore.preview',
+    'restore',
+    'snapshot.now',
+    'vault.retry',
+))
+
+
+def emit_error(message, code='BRIDGE_ERROR', request_id=None):
+    payload = {
+        'ok': False,
+        'protocolVersion': PROTOCOL_VERSION,
+        'error': message,
+        'errorCode': code,
+    }
+    if isinstance(request_id, str) and request_id:
+        payload['requestId'] = request_id
+    sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
+    sys.stdout.buffer.flush()
+
+
+def resolve_socket(action):
+    runtime_dir = os.environ.get('SERVER_OPS_RUNTIME', '/run/server-ops-agent')
+    if action in READ_VERBS:
+        return runtime_dir.rstrip('/') + '/read.sock', 'read'
+    if action in ADMIN_VERBS:
+        return runtime_dir.rstrip('/') + '/admin.sock', 'admin'
+    raise ValueError('Unsupported RPC action: ' + str(action))
+
+
+def main():
+    raw_line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 2)
+    if not raw_line:
+        emit_error('Empty request', 'INVALID_REQUEST')
+        return
+    if len(raw_line) > MAX_REQUEST_BYTES + 1 or (not raw_line.endswith(b'\n') and len(raw_line) > MAX_REQUEST_BYTES):
+        emit_error('Request exceeds maximum size', 'REQUEST_TOO_LARGE')
+        return
+    if not raw_line.endswith(b'\n'):
+        raw_line = raw_line + b'\n'
+
+    request_id = None
+    try:
+        parsed = json.loads(raw_line.decode('utf-8'))
+        if not isinstance(parsed, dict):
+            raise ValueError('RPC request must be a JSON object')
+        request_id = parsed.get('requestId')
+        action = parsed.get('action')
+        if not isinstance(action, str):
+            raise ValueError('Missing RPC action')
+        sock_path, channel = resolve_socket(action)
+    except ValueError as err:
+        emit_error(str(err), 'INVALID_REQUEST', request_id)
+        return
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(15.0)
+    try:
+        sock.connect(sock_path)
+        sock.sendall(raw_line)
+        sock.shutdown(socket.SHUT_WR)
+
+        chunks = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES + 1:
+                emit_error('Response exceeds maximum size', 'RESPONSE_TOO_LARGE', request_id)
+                return
+            chunks.append(chunk)
+            if b'\n' in chunk:
+                break
+
+        reply = b''.join(chunks)
+        nl = reply.find(b'\n')
+        if nl != -1:
+            reply = reply[:nl + 1]
+        elif reply:
+            reply = reply + b'\n'
+        else:
+            emit_error('Empty response from daemon', 'DAEMON_EOF', request_id)
+            return
+
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+    except PermissionError:
+        group = 'server-ops-admin' if channel == 'admin' else 'server-ops-read'
+        code = 'ADMIN_PERMISSION_DENIED' if channel == 'admin' else 'PERMISSION_DENIED'
+        emit_error(
+            'Permission denied for ' + channel + '.sock (requires group ' + group + ')',
+            code,
+            request_id,
+        )
+    except TimeoutError:
+        emit_error('Linux server-ops-agent daemon timed out', 'TIMEOUT', request_id)
+    except OSError:
+        emit_error('Linux server-ops-agent daemon is not ready', 'DAEMON_UNAVAILABLE', request_id)
+    finally:
+        sock.close()
+
+
+if __name__ == '__main__':
+    main()

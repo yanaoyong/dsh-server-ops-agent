@@ -1,0 +1,260 @@
+import type { VaultProfileConfig } from '../../shared/profile.js'
+import type {
+  BackupCopySummary,
+  BackupEngine,
+  BackupOverviewSummary,
+  BrowseRequest,
+  BrowseResponse,
+  Capability,
+  DiffRequest,
+  DiffResponse,
+  EmergencyRecoveryGuide,
+  HealthState,
+  SnapshotListRequest,
+  SnapshotListResponse,
+  VaultDescriptor,
+  VaultStatusResponse
+} from '../../shared/protocol.js'
+import { nowSec } from '../ledger.js'
+import type { DailyReportBackupReceipt } from '../report.js'
+import type { BackupReadAdapter, RestoreTargetVerification } from './contract.js'
+import { DuplicityLegacyAdapter } from './duplicity-legacy.js'
+import { ResticAdapter } from './restic.js'
+
+export * from './contract.js'
+export * from './duplicity-legacy.js'
+export * from './restic.js'
+
+export class BackupCatalogManager {
+  private readonly adapters: BackupReadAdapter[]
+  private readonly byId = new Map<string, BackupReadAdapter>()
+
+  constructor(vaults: VaultProfileConfig[], catalogRoot: string) {
+    this.adapters = vaults.map((vault) =>
+      vault.engine === 'restic'
+        ? new ResticAdapter(vault, catalogRoot)
+        : new DuplicityLegacyAdapter(vault, catalogRoot)
+    )
+    for (const adapter of this.adapters) {
+      this.byId.set(adapter.vault.id, adapter)
+    }
+  }
+
+  isEnabled(): boolean {
+    return this.adapters.length > 0
+  }
+
+  getCapabilities(): Capability[] {
+    if (this.adapters.length === 0) return []
+    const caps = new Set<Capability>(['backup'])
+    for (const a of this.adapters) {
+      if (a.engine === 'restic') caps.add('backup-restic')
+      if (a.engine === 'duplicity-legacy') caps.add('backup-duplicity-legacy')
+    }
+    return [...caps]
+  }
+
+  assertVaultExists(vaultId: string): BackupReadAdapter {
+    const adapter = this.byId.get(vaultId)
+    if (!adapter) {
+      throw new Error(`Unknown backup vault: ${vaultId}`)
+    }
+    return adapter
+  }
+
+  private selectAdapter(vaultId?: string): BackupReadAdapter | null {
+    if (vaultId) return this.assertVaultExists(vaultId)
+    return this.adapters.find((a) => a.vault.role === 'local') ?? this.adapters[0] ?? null
+  }
+
+  getPrimaryEngine(): BackupEngine | 'none' {
+    const primary = this.selectAdapter()
+    return primary ? primary.engine : 'none'
+  }
+
+  getDefaultCaptureVaultId(): string | undefined {
+    const writableLocal = this.adapters.find((a) => a.vault.role === 'local' && !a.vault.readOnly)
+    if (writableLocal) return writableLocal.vault.id
+    const writableAny = this.adapters.find((a) => !a.vault.readOnly)
+    return writableAny?.vault.id ?? this.adapters[0]?.vault.id
+  }
+
+  getVaultStatus(nowTs = nowSec()): VaultStatusResponse {
+    if (this.adapters.length === 0) {
+      return {
+        enabled: false,
+        primaryEngine: 'none',
+        vaults: [],
+        emergencyRecovery: {
+          manifestVersion: 1,
+          instructionsMarkdown: '当前主机尚未初始化备份仓库。',
+          repoLocations: [],
+          notes: ['启用 restic 备份时，请离线妥善保存生成的仓库口令。']
+        }
+      }
+    }
+
+    const vaults: VaultDescriptor[] = this.adapters.map((a) => a.getDescriptor(nowTs))
+    const primaryEngine = this.getPrimaryEngine()
+    const emergencyRecovery = this.buildEmergencyGuide(primaryEngine)
+
+    return {
+      enabled: true,
+      primaryEngine,
+      vaults,
+      emergencyRecovery
+    }
+  }
+
+  getBackupOverview(nowTs = nowSec()): BackupOverviewSummary {
+    const vs = this.getVaultStatus(nowTs)
+    if (!vs.enabled) {
+      return {
+        enabled: false,
+        status: 'unknown',
+        engine: 'none',
+        lastSnapshotAt: null,
+        copyStates: [],
+        headline: '尚未启用备份保护，可在时间机器页按引导配置备份仓库'
+      }
+    }
+
+    const copyStates: BackupCopySummary[] = vs.vaults.map((v) => ({
+      vaultId: v.id,
+      code: v.code,
+      label: v.label,
+      provider: v.provider,
+      status: v.status,
+      lastSuccessAt: v.lastSuccessAt
+    }))
+
+    const primary = this.selectAdapter()
+    const latestSnap = primary?.listSnapshots({ limit: 1 }).snapshots[0]
+    const lastSnapshotAt =
+      latestSnap?.ts ??
+      vs.vaults.reduce<number | null>(
+        (best, v) => (v.lastSuccessAt !== null && (best === null || v.lastSuccessAt > best) ? v.lastSuccessAt : best),
+        null
+      )
+
+    let status: HealthState = 'ok'
+    if (vs.vaults.some((v) => v.status === 'bad')) status = 'bad'
+    else if (vs.vaults.some((v) => v.status === 'warn')) status = 'warn'
+    else if (vs.vaults.every((v) => v.status === 'unknown')) status = 'unknown'
+
+    const okCount = vs.vaults.filter((v) => v.status === 'ok').length
+    const headline =
+      status === 'ok'
+        ? `${okCount}/${vs.vaults.length} 个备份副本状态正常`
+        : status === 'unknown'
+          ? '备份目录索引尚未导出或暂无快照'
+          : `${okCount}/${vs.vaults.length} 个备份副本正常，部分副本需关注`
+
+    return {
+      enabled: true,
+      status,
+      engine: vs.primaryEngine,
+      lastSnapshotAt,
+      ...(latestSnap ? { lastSnapshotId: latestSnap.point } : {}),
+      copyStates,
+      headline
+    }
+  }
+
+  buildReportBackupReceipt(windowStart: number, windowEnd: number, nowTs = nowSec()): DailyReportBackupReceipt | undefined {
+    if (!this.isEnabled()) return undefined
+    const primary = this.selectAdapter()
+    if (!primary) return undefined
+    const overview = this.getBackupOverview(nowTs)
+    const snaps = primary.listSnapshots({ limit: 100 }).snapshots
+    const inWindow = snaps.filter((s) => s.ts >= windowStart && s.ts <= windowEnd)
+    return {
+      status: overview.status,
+      snapshotsInWindow: inWindow.length,
+      lastSnapshotAt: overview.lastSnapshotAt,
+      detail: `${overview.headline}（窗口内 ${inWindow.length} 次快照）`
+    }
+  }
+
+  listSnapshots(req: SnapshotListRequest = {}): SnapshotListResponse {
+    const adapter = this.selectAdapter(req.vaultId)
+    if (!adapter) return { snapshots: [], nextCursor: null }
+    return adapter.listSnapshots(req)
+  }
+
+  browse(req: BrowseRequest): BrowseResponse {
+    const adapter = this.selectAdapter(req.vaultId)
+    if (!adapter) {
+      return {
+        point: req.point ?? '',
+        path: req.path ?? '',
+        entries: [],
+        totalCount: 0,
+        nextCursor: null,
+        metadataComplete: true
+      }
+    }
+    return adapter.browse(req)
+  }
+
+  diff(req: DiffRequest): DiffResponse {
+    const adapter = this.selectAdapter(req.vaultId)
+    if (!adapter) {
+      return {
+        fromPoint: '',
+        toPoint: '',
+        fromTs: req.fromTs ?? 0,
+        toTs: req.toTs ?? 0,
+        entries: [],
+        summary: { added: 0, modified: 0, deleted: 0 },
+        nextCursor: null,
+        metadataComplete: true
+      }
+    }
+    return adapter.diff(req)
+  }
+
+  verifyRestoreTarget(req: {
+    point: string
+    paths: string[]
+    vaultId?: string
+  }): RestoreTargetVerification {
+    const adapter = this.selectAdapter(req.vaultId)
+    if (!adapter) {
+      throw new Error('No backup vaults configured on this server')
+    }
+    return adapter.verifyRestoreTarget(req.point, req.paths)
+  }
+
+  private buildEmergencyGuide(primaryEngine: BackupEngine | 'none'): EmergencyRecoveryGuide {
+    const repoLocations = this.adapters.map((a) => ({
+      id: a.vault.id,
+      provider: a.vault.provider,
+      locatorHint: a.getLocatorHint(),
+      encrypted: true
+    }))
+
+    const instructionsMarkdown =
+      primaryEngine === 'restic'
+        ? [
+            '1. 在新机安装 `restic`（兼容 0.12+ 仓库格式，切勿自动执行 v2 迁移）。',
+            '2. 导入离线保管的仓库口令后执行 `restic snapshots` 确认快照 ID。',
+            '3. 执行 `restic restore <id> --target /tmp/recovery-isolated --include <path>` 恢复至全新隔离目录。'
+          ].join('\n')
+        : [
+            '1. 使用离线保存的应急恢复说明与解密口令（服务端 daemon 永不持有密钥）。',
+            '2. 优先从本地或可用远端仓库核对目标快照时间点。',
+            '3. 永远恢复到全新隔离目录后再人工比对合并，绝不覆盖原工作区。'
+          ].join('\n')
+
+    return {
+      manifestVersion: 1,
+      instructionsMarkdown,
+      repoLocations,
+      notes: [
+        '备份口令与云端凭据仅由 root 侧工具或离线应急包保管，daemon 永不接触任何密钥。',
+        '所有恢复任务均执行 8 GiB 空间预检并输出至全新隔离目录。'
+      ]
+    }
+  }
+}

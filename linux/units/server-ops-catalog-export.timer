@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic keyless backup catalog export for server-ops-agent
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30
+Persistent=true
+Unit=server-ops-catalog-export.service
+
+[Install]
+WantedBy=timers.target

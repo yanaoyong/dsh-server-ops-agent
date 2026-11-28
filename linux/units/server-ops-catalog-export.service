@@ -1,0 +1,14 @@
+[Unit]
+Description=Export keyless backup catalog indexes for server-ops-agent
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=SERVER_OPS_VAULTS_DIR=/etc/server-ops-agent/vaults.d
+Environment=SERVER_OPS_CATALOG_ROOT=/var/lib/server-ops-agent/catalog
+ExecStart=/usr/bin/python3 -I /opt/server-ops-agent/current/catalog-export.py
+UMask=0027
+PrivateTmp=true

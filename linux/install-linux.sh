@@ -2,46 +2,323 @@
 set -eu
 
 if [ "$(id -u)" != 0 ]; then
-  echo '请用 root 执行 Linux 服务安装命令' >&2
+  echo 'Please run install-linux.sh as root' >&2
   exit 1
 fi
 
 unit=server-ops-agent.service
-unit_path=/etc/systemd/system/$unit
+jobs_path_unit=server-ops-jobs.path
+jobs_svc_unit=server-ops-jobs.service
+export_timer_unit=server-ops-catalog-export.timer
+export_svc_unit=server-ops-catalog-export.service
+all_units="$unit $jobs_path_unit $jobs_svc_unit $export_timer_unit $export_svc_unit"
+
+systemd_dir=/etc/systemd/system
 entry=/usr/local/bin/dsh-server-ops
 base=/opt/server-ops-agent
+state_dir=/var/lib/server-ops-agent
+etc_dir=/etc/server-ops-agent
+profile_path=$etc_dir/profile.yaml
+
 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+
 install -d -m 0755 "$base/releases"
 exec 9>"$base/install.lock"
 flock -x 9
 
-case "${1:-}" in
-  start) systemctl enable --now "$unit"; exit ;;
-  stop) systemctl disable --now "$unit"; exit ;;
-  install|upgrade) ;;
-  *) echo '用法: sh install-linux.sh install|upgrade|start|stop' >&2; exit 2 ;;
+action="${1:-}"
+case "$action" in
+  start)
+    systemctl enable --now "$unit" "$jobs_path_unit" "$export_timer_unit"
+    exit 0
+    ;;
+  stop)
+    systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit"
+    exit 0
+    ;;
+  install|upgrade|rollback|uninstall)
+    ;;
+  *)
+    echo 'Usage: sh install-linux.sh install|upgrade|rollback|uninstall|start|stop' >&2
+    exit 2
+    ;;
 esac
+
+if [ "$action" = uninstall ]; then
+  systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
+  systemctl stop "$jobs_svc_unit" "$export_svc_unit" 2>/dev/null || true
+  for u in $all_units; do
+    rm -f "$systemd_dir/$u"
+  done
+  rm -f "$entry" "$base/current" "$base/previous"
+  systemctl daemon-reload || true
+  echo 'server-ops-agent uninstalled (state directory /var/lib/server-ops-agent and /etc/server-ops-agent preserved)'
+  exit 0
+fi
 
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 case "$(uname -s):$(uname -m)" in
   Linux:aarch64) arch=arm64 ;;
   Linux:x86_64) arch=x64 ;;
-  *) echo '仅支持 Linux ARM64 和 x64' >&2; exit 1 ;;
+  *) echo 'Only Linux ARM64 and x86_64 are supported' >&2; exit 1 ;;
 esac
-for tool in python3 systemctl ss tar sha256sum; do
-  command -v "$tool" >/dev/null || { echo "缺少 Linux 依赖: $tool" >&2; exit 1; }
+
+for tool in python3 systemctl tar sha256sum flock; do
+  command -v "$tool" >/dev/null || { echo "Missing required Linux tool: $tool" >&2; exit 1; }
 done
 
-old=$(readlink "$base/current" || true)
-if [ "$1" = upgrade ] && [ -z "$old" ]; then
-  echo '请先安装 Linux 运维服务' >&2
+switch_symlink() {
+  target=$1
+  dest=$2
+  link_dir=$(dirname "$dest")
+  tmp_link=$(mktemp -u "$link_dir/.link.XXXXXXXX")
+  ln -s "$target" "$tmp_link"
+  mv -Tf "$tmp_link" "$dest"
+}
+
+replace_file() {
+  from=$1 to=$2 mode=$3
+  scratch=$(mktemp -d "$(dirname "$to")/.server-ops.XXXXXXXX") || return 1
+  if install -m "$mode" "$from" "$scratch/file" && mv -Tf "$scratch/file" "$to"; then
+    rmdir "$scratch"
+  else
+    rm -rf -- "$scratch"
+    return 1
+  fi
+}
+
+restore_file() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    cp -a -- "$1" "$2.restore.$$" && mv -Tf "$2.restore.$$" "$2"
+  else
+    rm -f -- "$2"
+  fi
+}
+
+version_of() {
+  if [ -f "$1/manifest.json" ]; then
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$1/manifest.json"
+  elif [ -f "$1/package.json" ]; then
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$1/package.json"
+  else
+    echo 'unknown'
+  fi
+}
+
+ready() {
+  expected=$1
+  n=0
+  while [ "$n" -lt 30 ]; do
+    if systemctl is-active --quiet "$unit" &&
+      printf '%s\n' '{"protocolVersion":1,"action":"service-info","data":{}}' | "$entry" | python3 -c '
+import json, sys
+try:
+    resp = json.load(sys.stdin)
+    info = resp.get("data") if resp.get("ok") else {}
+    ok = (
+        resp.get("ok") is True
+        and info.get("protocolVersion") == 1
+        and bool(info.get("serverId"))
+        and (sys.argv[1] in ("", "unknown") or info.get("version") == sys.argv[1])
+    )
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)
+' "$expected"; then
+      return 0
+    fi
+    n=$((n + 1))
+    sleep 1
+  done
+  return 1
+}
+
+if [ "$action" = rollback ]; then
+  prev=$(readlink "$base/previous" || true)
+  if [ -z "$prev" ] || [ ! -d "$prev" ]; then
+    echo 'No previous release available for rollback' >&2
+    exit 1
+  fi
+  cur=$(readlink "$base/current" || true)
+  switch_symlink "$prev" "$base/current"
+  if [ -n "$cur" ] && [ "$cur" != "$prev" ]; then
+    switch_symlink "$cur" "$base/previous"
+  fi
+  if [ -f "$prev/dsh-server-ops" ]; then
+    replace_file "$prev/dsh-server-ops" "$entry" 0755
+  fi
+  for u in $all_units; do
+    if [ -f "$prev/units/$u" ]; then
+      replace_file "$prev/units/$u" "$systemd_dir/$u" 0644
+    fi
+  done
+  systemctl daemon-reload
+  systemctl restart "$unit"
+  systemctl restart "$jobs_path_unit" "$export_timer_unit" || true
+  prev_ver=$(version_of "$prev")
+  if ready "$prev_ver"; then
+    echo "Rolled back server-ops-agent to $prev_ver ($prev)"
+    exit 0
+  fi
+  echo 'Rollback restart failed readiness check' >&2
   exit 1
 fi
 
+old=$(readlink "$base/current" || true)
+if [ "$action" = upgrade ] && [ -z "$old" ]; then
+  echo 'server-ops-agent is not installed yet; run install first' >&2
+  exit 1
+fi
+
+# Create groups and least-privilege service user (privilege tri-partition)
 getent group server-ops-read >/dev/null || groupadd --system server-ops-read
-id server-ops >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir /var/lib/server-ops-agent --shell /usr/sbin/nologin server-ops
-install -d -o server-ops -g server-ops-read -m 0700 /var/lib/server-ops-agent
+getent group server-ops-admin >/dev/null || groupadd --system server-ops-admin
+id server-ops >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir "$state_dir" --shell /usr/sbin/nologin server-ops
+usermod -a -G server-ops-admin server-ops
+if getent group systemd-journal >/dev/null; then
+  usermod -a -G systemd-journal server-ops
+fi
+
+# Provision directory permissions
+install -d -o root -g root -m 0755 "$etc_dir"
+install -d -o root -g root -m 0700 "$etc_dir/vaults.d"
+install -d -o server-ops -g server-ops-read -m 0750 "$state_dir"
+install -d -o server-ops -g server-ops-read -m 0700 "$state_dir/jobs"
+install -d -o root -g server-ops-read -m 0750 "$state_dir/results"
+install -d -o root -g server-ops-read -m 0750 "$state_dir/catalog"
+install -d -o root -g server-ops-read -m 0750 "$state_dir/restores"
+
+compatible_node() {
+  [ -x "$1" ] || return 1
+  "$1" --input-type=module -e "
+    import { DatabaseSync } from 'node:sqlite';
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    if (major < 22 || (major === 22 && minor < 13)) process.exit(1);
+    new DatabaseSync(':memory:').close();
+  " >/dev/null 2>&1
+}
+
+select_node() {
+  system_node=$(command -v node || true)
+  if [ -n "$system_node" ] && compatible_node "$system_node"; then
+    # Ignore nvm paths under /root or /home which ProtectHome=true blocks
+    case "$system_node" in
+      /root/*|/home/*) ;;
+      *)
+        printf '%s\n' "$system_node"
+        return 0
+        ;;
+    esac
+  fi
+
+  # A1: Download verified official Node 22 LTS into /opt/server-ops-agent/node
+  version="${SERVER_OPS_NODE_VERSION:-22.23.5}"
+  case "$arch" in
+    arm64) digest="${SERVER_OPS_NODE_SHA256:-2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09}" ;;
+    x64) digest="${SERVER_OPS_NODE_SHA256:-cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8}" ;;
+  esac
+
+  name="node-v$version-linux-$arch"
+  runtime="$base/runtime/$name"
+  if ! compatible_node "$runtime/bin/node"; then
+    if [ "${SERVER_OPS_BOOTSTRAP_NODE:-1}" != "1" ]; then
+      echo 'Compatible Node 22.13+ runtime not found and SERVER_OPS_BOOTSTRAP_NODE=0' >&2
+      return 1
+    fi
+    archive="$source_dir/$name.tar.xz"
+    if [ ! -f "$archive" ]; then
+      command -v curl >/dev/null || { echo 'Missing curl and no offline Node 22 tarball provided' >&2; return 1; }
+      archive="$transaction/$name.tar.xz"
+      curl --fail --silent --show-error --location --proto '=https' --max-time 180 \
+        -o "$archive" "https://nodejs.org/dist/v$version/$name.tar.xz" || return 1
+    fi
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum -c --status || {
+      echo 'Official Node 22 LTS SHA-256 verification failed' >&2
+      return 1
+    }
+    tar -xJf "$archive" --no-same-owner -C "$transaction" || return 1
+    compatible_node "$transaction/$name/bin/node" || {
+      echo 'Downloaded Node 22 binary failed node:sqlite compatibility check (check glibc version)' >&2
+      return 1
+    }
+    install -d -m 0755 "$base/runtime" || return 1
+    rm -rf -- "$runtime"
+    mv -T "$transaction/$name" "$runtime" || return 1
+  fi
+
+  switch_symlink "$runtime" "$base/node"
+  printf '%s\n' "$base/node/bin/node"
+}
+
+generate_default_profile() {
+  if [ -f "$profile_path" ]; then
+    return 0
+  fi
+  python3 - "$profile_path" <<'PY'
+import os, re, sys
+
+dest = sys.argv[1]
+ignored = {
+    'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'securityfs',
+    'cgroup', 'cgroup2', 'pstore', 'efivarfs', 'bpf', 'autofs',
+    'mqueue', 'hugetlbfs', 'debugfs', 'tracefs', 'fusectl', 'configfs',
+    'ramfs', 'overlay', 'squashfs', 'nsfs', 'rpc_pipefs', 'binfmt_misc',
+}
+mounts = {'/'}
+try:
+    with open('/proc/mounts', 'r', encoding='utf-8') as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, mnt, fstype = parts[0], parts[1].replace('\\040', ' '), parts[2]
+            if fstype in ignored:
+                continue
+            if not dev.startswith('/dev/') and mnt != '/':
+                continue
+            if mnt.startswith('/snap/') or mnt.startswith('/boot/efi'):
+                continue
+            if re.fullmatch(r'/[A-Za-z0-9._/@+-]*(?:/[A-Za-z0-9._/@+-]+)*', mnt):
+                mounts.add(mnt)
+except OSError:
+    pass
+
+lines = [
+    '# Auto-generated read-only monitoring profile (root:root 0644)',
+    'schemaVersion: 1',
+    'timezone: Asia/Shanghai',
+    'dailyReportHour: 7',
+    'sampleIntervalSec: 60',
+    '',
+    'thresholds:',
+    '  defaultMountPct: 85',
+    '  mounts:',
+]
+for m in sorted(mounts):
+    lines.append(f'    {m}:')
+    lines.append('      warnPct: 80')
+    lines.append('      badPct: 85')
+lines.extend([
+    '  memAvailPct: 15',
+    '  loadPerCpu: 2.0',
+    '  inodePct: 85',
+    '  certReportDays: 30',
+    '  certAlertDays: 14',
+    '  sshFailures5m: 20',
+    '',
+    'containers: []',
+    'httpProbes: []',
+    'externalSampleDbs: []',
+    'supervisorChecks: []',
+    'vaults: []',
+    '',
+])
+with open(dest, 'w', encoding='utf-8') as out:
+    out.write('\n'.join(lines))
+os.chmod(dest, 0o644)
+PY
+}
 
 release=$(mktemp -d "$base/releases/release.XXXXXXXX")
 transaction=$(mktemp -d "$base/upgrade.XXXXXXXX")
@@ -53,117 +330,25 @@ enable_attempted=false
 if systemctl is-active --quiet "$unit"; then was_active=true; fi
 if systemctl is-enabled --quiet "$unit" 2>/dev/null; then was_enabled=true; fi
 
-switch_release() {
-  rm -f "$transaction/current-link" &&
-    ln -s "$1" "$transaction/current-link" &&
-    mv -Tf "$transaction/current-link" "$base/current"
-}
-
-replace_file() {
-  from=$1 to=$2
-  scratch=$(mktemp -d "$(dirname "$to")/.server-ops.XXXXXXXX") || return 1
-  if cp -a -- "$from" "$scratch/file" && mv -Tf "$scratch/file" "$to"; then
-    rmdir "$scratch"
+rollback_tx() {
+  systemctl stop "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
+  if "$enable_attempted"; then
+    systemctl disable "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
+  fi
+  if [ -n "$old" ]; then
+    switch_symlink "$old" "$base/current" || return 1
   else
-    rm -rf -- "$scratch"
-    return 1
+    rm -f "$base/current" || return 1
   fi
-}
-
-restore_file() {
-  if [ -e "$1" ] || [ -L "$1" ]; then
-    replace_file "$1" "$2"
-  else
-    rm -f -- "$2"
-  fi
-}
-
-version_of() {
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$1/package.json"
-}
-
-compatible_node() {
-  "$1" --input-type=module -e "
-    import {DatabaseSync} from 'node:sqlite';
-    const [major, minor] = process.versions.node.split('.').map(Number);
-    if (major < 22 || (major === 22 && minor < 13)) process.exit(1);
-    new DatabaseSync(':memory:').close();
-  " >/dev/null 2>&1
-}
-
-select_node() {
-  system_node=$(command -v node || true)
-  if [ -n "$system_node" ] && compatible_node "$system_node"; then
-    printf '%s\n' "$system_node"
-    return
-  fi
-
-  version=22.23.5
-  case "$arch" in
-    arm64) digest=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;;
-    x64) digest=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 ;;
-  esac
-  name=node-v$version-linux-$arch
-  runtime="$base/runtime/$name"
-  if ! compatible_node "$runtime/bin/node"; then
-    archive="$source_dir/$name.tar.xz"
-    if [ ! -f "$archive" ]; then
-      command -v curl >/dev/null || { echo '缺少 curl，或请在安装目录准备离线 Node 运行时' >&2; return 1; }
-      archive="$transaction/$name.tar.xz"
-      curl --fail --silent --show-error --location --proto '=https' --max-time 120 \
-        -o "$archive" "https://nodejs.org/dist/v$version/$name.tar.xz" || return 1
-    fi
-    printf '%s  %s\n' "$digest" "$archive" | sha256sum -c --status ||
-      { echo 'Node 运行时 SHA-256 校验失败' >&2; return 1; }
-    tar -xJf "$archive" --no-same-owner -C "$transaction" || return 1
-    compatible_node "$transaction/$name/bin/node" ||
-      { echo '此 Linux 无法运行发行版 Node，请检查 glibc' >&2; return 1; }
-    install -d -m 0755 "$base/runtime" || return 1
-    mv -T "$transaction/$name" "$runtime" || return 1
-  fi
-  printf '%s\n' "$runtime/bin/node"
-}
-
-ready() {
-  expected=$1
-  n=0
-  while [ "$n" -lt 30 ]; do
-    if systemctl is-active --quiet "$unit" &&
-      printf '%s\n' '{"action":"service-info"}' | "$entry" | python3 -c '
-import json, re, sys
-try:
-    info = json.load(sys.stdin)
-    ready = info.get("version") == sys.argv[1] and re.fullmatch(r"[a-f0-9]{64}", info.get("serverId", ""))
-except (ValueError, AttributeError, TypeError):
-    ready = False
-sys.exit(not ready)
-' "$expected"; then
-      return 0
-    fi
-    n=$((n + 1))
-    sleep 1
+  for u in $all_units; do
+    restore_file "$transaction/old-$u" "$systemd_dir/$u" || return 1
   done
-  return 1
-}
-
-rollback() {
-  # A malformed new unit may fail to stop or disable until its files are restored.
-  systemctl stop "$unit" || true
-  if "$enable_attempted"; then systemctl disable "$unit" || true; fi
-  if [ -n "$old" ]; then switch_release "$old" || return 1
-  else rm -f "$base/current" || return 1
-  fi
-  restore_file "$transaction/old-unit" "$unit_path" || return 1
   restore_file "$transaction/old-entry" "$entry" || return 1
   systemctl daemon-reload || return 1
-  if "$was_enabled"; then systemctl enable "$unit" || return 1
-  elif "$enable_attempted" && [ -n "$old" ]; then systemctl disable "$unit" || return 1
-  fi
+  if "$was_enabled"; then systemctl enable "$unit" || return 1; fi
   if "$was_active"; then
     systemctl reset-failed "$unit" 2>/dev/null || true
     systemctl restart "$unit" && ready "$old_version"
-  elif [ -e "$unit_path" ]; then
-    systemctl stop "$unit"
   fi
 }
 
@@ -172,10 +357,10 @@ cleanup() {
   trap - EXIT HUP INT TERM
   if "$touched" && ! "$committed"; then
     status=1
-    if rollback; then
-      echo 'Linux 运维服务安装失败，已恢复安装前的配置和服务状态' >&2
+    if rollback_tx; then
+      echo 'Installation failed; rolled back cleanly to previous state' >&2
     else
-      echo "Linux 运维服务回滚未通过，请检查 systemd 日志和备份目录 $transaction" >&2
+      echo "Rollback failed; inspect systemd logs and backup dir $transaction" >&2
       exit 1
     fi
   fi
@@ -187,42 +372,67 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 expected_version=$(version_of "$source_dir")
-if [ -n "$old" ] && [ "$1" = install ]; then
-  if [ "$(version_of "$old")" != "$expected_version" ]; then
-    echo '已安装其他版本，请用 upgrade 并确认升级版本' >&2
-    exit 1
-  fi
-  if ! ready "$expected_version"; then
-    systemctl restart "$unit"
-    ready "$expected_version"
-  fi
-  systemctl enable "$unit"
-  echo 'Linux 运维服务已就绪'
-  exit
-fi
-
 node_bin=$(select_node)
-ln -s "$node_bin" "$release/node"
 
-while IFS= read -r file; do
-  install -m 0644 "$source_dir/$file" "$release/$file"
-done < "$source_dir/linux-runtime.files"
-install -m 0644 "$source_dir/$unit" "$release/$unit"
+install -d -m 0755 "$release/probes" "$release/units"
+install -m 0644 "$source_dir/server.js" "$release/server.js"
 install -m 0755 "$source_dir/dsh-server-ops" "$release/dsh-server-ops"
+if [ -f "$source_dir/linux-bridge.py" ]; then
+  install -m 0644 "$source_dir/linux-bridge.py" "$release/linux-bridge.py"
+fi
+install -m 0755 "$source_dir/job-runner.py" "$release/job-runner.py"
+install -m 0755 "$source_dir/catalog-export.py" "$release/catalog-export.py"
+if [ -f "$source_dir/manifest.json" ]; then
+  install -m 0644 "$source_dir/manifest.json" "$release/manifest.json"
+fi
+for probe in linux-probe.py log-evidence.py retained-probe.py; do
+  if [ -f "$source_dir/probes/$probe" ]; then
+    install -m 0644 "$source_dir/probes/$probe" "$release/probes/$probe"
+  fi
+done
+for u in $all_units; do
+  install -m 0644 "$source_dir/units/$u" "$release/units/$u"
+done
+
+# Pin resolved absolute Node 22 path inside server-ops-agent.service
+python3 - "$release/units/$unit" "$node_bin" <<'PY'
+import sys
+unit_file, node_bin = sys.argv[1], sys.argv[2]
+text = open(unit_file, 'r', encoding='utf-8').read()
+text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
+with open(unit_file, 'w', encoding='utf-8') as fh:
+    fh.write(text)
+PY
+
 chmod 0755 "$release"
+generate_default_profile
+
 old_version=''
 if "$was_active" && [ -n "$old" ]; then old_version=$(version_of "$old"); fi
-if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then cp -a -- "$unit_path" "$transaction/old-unit"; fi
-if [ -e "$entry" ] || [ -L "$entry" ]; then cp -a -- "$entry" "$transaction/old-entry"; fi
+for u in $all_units; do
+  if [ -e "$systemd_dir/$u" ] || [ -L "$systemd_dir/$u" ]; then
+    cp -a -- "$systemd_dir/$u" "$transaction/old-$u"
+  fi
+done
+if [ -e "$entry" ] || [ -L "$entry" ]; then
+  cp -a -- "$entry" "$transaction/old-entry"
+fi
 
 touched=true
-replace_file "$release/$unit" "$unit_path"
-replace_file "$release/dsh-server-ops" "$entry"
-switch_release "$release"
+for u in $all_units; do
+  replace_file "$release/units/$u" "$systemd_dir/$u" 0644
+done
+replace_file "$release/dsh-server-ops" "$entry" 0755
+if [ -n "$old" ] && [ "$old" != "$release" ]; then
+  switch_symlink "$old" "$base/previous"
+fi
+switch_symlink "$release" "$base/current"
+
 systemctl daemon-reload
 systemctl restart "$unit"
 ready "$expected_version"
 enable_attempted=true
 systemctl enable "$unit"
+systemctl enable --now "$jobs_path_unit" "$export_timer_unit"
 committed=true
-echo 'Linux 运维服务已启动'
+echo "server-ops-agent $expected_version is active (node: $node_bin)"

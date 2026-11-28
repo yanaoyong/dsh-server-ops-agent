@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch server-ops-agent privileged job queue
+
+[Path]
+PathExistsGlob=/var/lib/server-ops-agent/jobs/*.json
+Unit=server-ops-jobs.service
+MakeDirectory=no
+
+[Install]
+WantedBy=multi-user.target

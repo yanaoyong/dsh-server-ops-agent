@@ -544,6 +544,7 @@ export interface DiffRequest {
   kinds?: ChangeKind[]
   limit?: number
   cursor?: string
+  vaultId?: string
 }
 
 export interface DiffEntry {

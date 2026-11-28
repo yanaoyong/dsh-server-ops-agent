@@ -1,121 +1,604 @@
-"""Read fixed Linux signals. Emit aggregates only. No log bodies leave the host."""
-import hashlib
-import http.client
-import ipaddress
-import json
-import math
+#!/usr/bin/python3 -I
+"""Profile-driven read-only Linux telemetry probe.
+
+Reads validated profile JSON from stdin and emits structured JSON aggregates on stdout.
+Zero raw log bodies leave the host. Zero hardcoded personal hosts, paths, or credentials.
+"""
+
+import collections
+import datetime
 import grp
+import hashlib
+import json
 import os
 import re
 import socket
+import sqlite3
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
-result = {}
+SQL_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+SAFE_UNIT_RE = re.compile(r'^[a-zA-Z0-9_.@-]+$')
+SAFE_HOST_RE = re.compile(r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$')
+
+IGNORED_FS_TYPES = frozenset((
+    'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'securityfs',
+    'cgroup', 'cgroup2', 'pstore', 'efivarfs', 'bpf', 'autofs',
+    'mqueue', 'hugetlbfs', 'debugfs', 'tracefs', 'fusectl', 'configfs',
+    'ramfs', 'overlay', 'squashfs', 'nsfs', 'rpc_pipefs', 'binfmt_misc',
+    'fuse.lxcfs', 'fuse.portal',
+))
 
 
-def command(*args):
+def run_cmd(args, timeout=5):
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=5)
-        return p.stdout if p.returncode == 0 else None
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        return proc.stdout if proc.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def signal(name, state, **facts):
-    result[name] = dict(state=state, facts=facts)
-
-
-def listener_addresses(listeners):
-    addresses = set()
-    for line in listeners.splitlines():
-        fields = line.split()
-        if len(fields) < 5:
-            continue
-        address = fields[3].rsplit(':', 1)[0].strip('[]')
-        if address == '*':
-            addresses.update(('127.0.0.1', '::1'))
-            continue
-        try:
-            parsed = ipaddress.ip_address(address)
-        except ValueError:
-            continue
-        addresses.add(('::1' if parsed.version == 6 else '127.0.0.1') if parsed.is_unspecified else address)
-    return sorted(addresses)
-
-
-def ssh_identification(address, port):
-    deadline = time.monotonic() + 1.25
+def read_machine_identity():
     try:
-        with socket.create_connection((address, port), timeout=1.25) as conn:
-            reply = b''
-            while len(reply) < 1024:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                conn.settimeout(remaining)
-                chunk = conn.recv(1024 - len(reply))
-                if not chunk:
-                    break
-                reply += chunk
-                if re.search(rb'(?:^|\n)SSH-(?:2\.0|1\.99)-[!-~]+(?: [\x20-\x7e]*)?\r?\n', reply):
-                    return True
+        raw = open('/etc/machine-id', 'rb').read().strip()
+        if re.fullmatch(rb'[0-9a-fA-F]{32}', raw) and raw != b'0' * 32:
+            return hashlib.sha256(raw).hexdigest()
     except OSError:
         pass
-    return False
+    return None
 
 
-# Check the enrolled Linux identity before reading service paths or logs.
-machine_id = open('/etc/machine-id', 'rb').read().strip()
-if not re.fullmatch(rb'[0-9a-fA-F]{32}', machine_id) or machine_id == b'0' * 32:
-    sys.exit(2)
-identity = hashlib.sha256(machine_id).hexdigest()
-if len(sys.argv) == 4 and sys.argv[3] not in ('unbound', identity):
-    print(json.dumps({'identity': identity, 'signals': {}}))
-    sys.exit(0)
+def collect_uptime():
+    try:
+        text = open('/proc/uptime', 'r', encoding='utf-8').read().split()[0]
+        return int(float(text))
+    except (OSError, ValueError, IndexError):
+        return 0
 
-if sys.argv[1:2] == ['--local']:
-    port = int(os.environ.get('SERVER_OPS_SSH_PORT', '22'))
-    listeners = command('ss', '-H', '-ltn', 'sport', '=', ':' + str(port))
-    listening = None if listeners is None else bool(listeners.strip())
-    addresses = listener_addresses(listeners or '')
-    if listening is None or (listening and not addresses):
-        identified = None
-    else:
-        identified = any(ssh_identification(address, port) for address in addresses[:8])
-    state = 'unknown' if identified is None else 'ok' if identified else 'bad'
-    signal('本机 SSH 服务', state, port=port, listening=listening, ssh_identification=identified)
 
-s = os.statvfs('/')
-pct = math.ceil(100 * (s.f_blocks - s.f_bfree) / max(1, s.f_blocks - s.f_bfree + s.f_bavail))
-inode = round(100 * (s.f_files - s.f_ffree) / max(1, s.f_files))
-mem = dict(re.findall(r'^(MemTotal|MemAvailable):\s*(\d+)', open('/proc/meminfo').read(), re.M))
-free_pct = round(100 * int(mem['MemAvailable']) / int(mem['MemTotal']))
-load15 = round(os.getloadavg()[2], 2)
-signal('主机容量', 'bad' if pct >= 85 or inode >= 90 or free_pct < 8 or load15 > os.cpu_count() * 1.5 else 'ok',
-       root_used_pct=pct, inode_used_pct=inode, available_memory_pct=free_pct, load15=load15,
-       logical_cpu=os.cpu_count(), available_bytes=s.f_bavail*s.f_frsize)
-end = int(time.time()) // 60 * 60
-start = end - 300
-lines, full = journal_lines(start, end, 2000)
-groups = {grp.getgrgid(i).gr_name for i in os.getgroups()}
-visible = os.geteuid() == 0 or bool(groups.intersection({'adm', 'systemd-journal'}))
-unit_active = bool(lines) or command('systemctl', 'is-active', '--quiet', 'ssh.service', 'sshd.service', 'ssh.socket', 'sshd.socket') is not None
-ban = command('fail2ban-client', 'status', 'sshd') or ''
-count = re.search(r'Currently banned:\s*(\d+)', ban)
-listed = re.search(r'Banned IP list:[ \t]*([^\r\n]*)', ban)
-banned = set(listed.group(1).split()) if listed else None
-if banned is not None and (not count or len(banned) != int(count.group(1))):
-    banned = None
-facts = ssh_failures(lines, start, end, full and visible and unit_active, banned)
-state = 'bad' if any(n >= 8 for _, n, _ in facts['top']) else 'ok' if facts['window_complete'] else 'unknown'
-signal('可疑 IP', state, **facts, journal_visible=visible, source='sshd journal', threshold=8, max_lines=2000)
-signal('fail2ban 既有策略', 'ok' if count else 'unknown', banned=int(count.group(1)) if count else None,
-       source='fail2ban sshd jail', checked_at=int(time.time()))
-oom = command('journalctl', '--quiet', '--no-pager', '-k', '--since=-5min', '-n', '1500', '-o', 'cat')
-oom_count = len(re.findall(r'Out of memory: Killed process|oom-kill:', oom or '', re.I))
-signal('内核 OOM', 'bad' if oom_count else 'ok' if oom is not None and visible else 'unknown', observations=oom_count, window_seconds=300)
-units = command('systemctl','list-units','--failed','--no-legend','--no-pager','--plain')
-signal('失败单元', 'unknown' if units is None else 'bad' if units.strip() else 'ok', count=len((units or '').splitlines()), units=[r.split()[0] for r in (units or '').splitlines()[:12] if r.split() and re.fullmatch(r'[a-zA-Z0-9_.@-]+',r.split()[0])])
-print(json.dumps({'identity':identity,'signals':result}))
+def collect_cpu():
+    cores = os.cpu_count() or 1
+    try:
+        load1, load5, load15 = os.getloadavg()
+    except OSError:
+        load1 = load5 = load15 = 0.0
+    return {
+        'load1': round(load1, 2),
+        'load5': round(load5, 2),
+        'load15': round(load15, 2),
+        'cores': cores,
+    }
+
+
+def collect_memory():
+    total = avail = swap_total = swap_free = 0
+    try:
+        with open('/proc/meminfo', 'r', encoding='utf-8') as fh:
+            for line in fh:
+                key, _, rest = line.partition(':')
+                parts = rest.strip().split()
+                if not parts:
+                    continue
+                val_kb = int(parts[0])
+                if key == 'MemTotal':
+                    total = val_kb * 1024
+                elif key == 'MemAvailable':
+                    avail = val_kb * 1024
+                elif key == 'SwapTotal':
+                    swap_total = val_kb * 1024
+                elif key == 'SwapFree':
+                    swap_free = val_kb * 1024
+    except (OSError, ValueError):
+        pass
+
+    used_pct = round(100.0 * max(0, total - avail) / max(1, total), 1) if total else 0.0
+    avail_pct = round(100.0 * avail / max(1, total), 1) if total else 0.0
+    out = {
+        'totalBytes': total,
+        'availableBytes': avail,
+        'usedPct': used_pct,
+        'availPct': avail_pct,
+    }
+    if swap_total > 0:
+        out['swapUsedPct'] = round(100.0 * max(0, swap_total - swap_free) / swap_total, 1)
+    return out
+
+
+def collect_mounts(profile):
+    discovered = {}
+    try:
+        with open('/proc/mounts', 'r', encoding='utf-8') as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                dev, mnt, fstype = parts[0], parts[1].replace('\\040', ' '), parts[2]
+                if fstype in IGNORED_FS_TYPES:
+                    continue
+                if not dev.startswith('/dev/') and mnt != '/':
+                    continue
+                if mnt.startswith('/snap/') or mnt.startswith('/boot/efi'):
+                    continue
+                discovered.setdefault(mnt, dev)
+    except OSError:
+        discovered['/'] = ''
+
+    configured_mounts = (profile.get('thresholds') or {}).get('mounts') or {}
+    for mnt in configured_mounts.keys():
+        if isinstance(mnt, str) and mnt.startswith('/'):
+            discovered.setdefault(mnt, '')
+    discovered.setdefault('/', '')
+
+    mounts = []
+    for mnt in sorted(discovered.keys()):
+        try:
+            st = os.statvfs(mnt)
+        except OSError:
+            continue
+        frsize = st.f_frsize or st.f_bsize or 4096
+        total_bytes = st.f_blocks * frsize
+        avail_bytes = st.f_bavail * frsize
+        used_bytes = max(0, (st.f_blocks - st.f_bfree) * frsize)
+        non_root_total = max(1, used_bytes + avail_bytes)
+        used_pct = round(100.0 * used_bytes / non_root_total, 1)
+        inode_pct = round(100.0 * max(0, st.f_files - st.f_ffree) / max(1, st.f_files), 1) if st.f_files > 0 else 0.0
+        entry = {
+            'mount': mnt,
+            'totalBytes': total_bytes,
+            'usedBytes': used_bytes,
+            'availBytes': avail_bytes,
+            'usedPct': used_pct,
+            'inodePct': inode_pct,
+        }
+        if discovered[mnt]:
+            entry['device'] = discovered[mnt]
+        mounts.append(entry)
+    return mounts
+
+
+def has_journal_visibility():
+    if os.geteuid() == 0:
+        return True
+    try:
+        names = {grp.getgrgid(g).gr_name for g in os.getgroups()}
+        return bool(names.intersection({'adm', 'systemd-journal'}))
+    except (OSError, KeyError):
+        return False
+
+
+def collect_oom(visible):
+    out = run_cmd(['journalctl', '--quiet', '--no-pager', '-k', '--since=-5min', '-n', '1500', '-o', 'cat'])
+    if out is None:
+        return {'observations': 0, 'windowSeconds': 300, 'visible': False}
+    count = len(re.findall(r'Out of memory: Killed process|oom-kill:', out, re.I))
+    return {'observations': count, 'windowSeconds': 300, 'visible': visible}
+
+
+def collect_failed_units():
+    out = run_cmd(['systemctl', 'list-units', '--failed', '--no-legend', '--no-pager', '--plain'])
+    if not out:
+        return []
+    units = []
+    for line in out.splitlines()[:24]:
+        parts = line.split(None, 4)
+        if len(parts) < 4:
+            continue
+        unit_name = parts[0]
+        if not SAFE_UNIT_RE.fullmatch(unit_name):
+            continue
+        units.append({
+            'unit': unit_name,
+            'loadState': parts[1],
+            'activeState': parts[2],
+            'subState': parts[3],
+            'description': parts[4].strip() if len(parts) > 4 else '',
+        })
+    return units
+
+
+def collect_ssh(now_ts, visible):
+    end = (now_ts // 60) * 60
+    start = end - 300
+    out = run_cmd([
+        'journalctl', '-q', '--no-pager', '-u', 'ssh.service', '-u', 'sshd.service',
+        '--since', '@' + str(start), '--until', '@' + str(end),
+        '-n', '2001', '-o', 'json', '--output-fields=MESSAGE',
+    ])
+    minutes = collections.Counter()
+    total = 0
+    complete = False
+    if out is not None:
+        lines = out.splitlines()
+        complete = visible and len(lines) <= 2000
+        pattern = re.compile(
+            r'^Failed (?:password|publickey|keyboard-interactive(?:/pam)?|none) for .+ from ([0-9a-fA-F:.]+) port [0-9]+\b'
+        )
+        for line in lines[:2000]:
+            try:
+                row = json.loads(line)
+                ts = int(row['__REALTIME_TIMESTAMP']) // 1000000
+                msg = row.get('MESSAGE', '')
+            except (ValueError, KeyError, TypeError):
+                continue
+            if start <= ts < end and isinstance(msg, str) and pattern.match(msg):
+                bucket = (ts // 60) * 60
+                minutes[bucket] += 1
+                total += 1
+
+    fail2ban_banned = None
+    f2b = run_cmd(['fail2ban-client', 'status', 'sshd'])
+    if f2b:
+        m = re.search(r'Currently banned:\s*(\d+)', f2b)
+        if m:
+            fail2ban_banned = int(m.group(1))
+
+    minute_list = [[m, minutes[m]] for m in range(start, end, 60)]
+    return {
+        'failures5m': total,
+        'windowComplete': complete,
+        'minuteFailures': minute_list,
+        'fail2banBanned': fail2ban_banned,
+    }
+
+
+def collect_containers(profile, now_ts):
+    configs = profile.get('containers') or []
+    if not configs:
+        return []
+    names = [c['name'] for c in configs if isinstance(c, dict) and isinstance(c.get('name'), str)]
+    if not names:
+        return []
+    out = run_cmd(['docker', 'inspect', *names], timeout=8)
+    inspected = {}
+    if out:
+        try:
+            for item in json.loads(out):
+                cname = str(item.get('Name', '')).lstrip('/')
+                inspected[cname] = item
+        except ValueError:
+            pass
+
+    results = []
+    for cfg in configs:
+        name = cfg.get('name')
+        if not isinstance(name, str):
+            continue
+        item = inspected.get(name)
+        if not item:
+            results.append({
+                'name': name,
+                **({'label': cfg['label']} if cfg.get('label') else {}),
+                'state': 'missing',
+                'health': 'none',
+                'restartCount': 0,
+            })
+            continue
+        st = item.get('State') or {}
+        status = str(st.get('Status', 'unknown')).lower()
+        if status not in ('running', 'restarting', 'exited', 'paused', 'dead'):
+            status = 'unknown'
+        health_raw = ((st.get('Health') or {}).get('Status') or 'none').lower()
+        if health_raw not in ('healthy', 'unhealthy', 'starting', 'none'):
+            health_raw = 'none'
+        uptime_sec = None
+        started_at = st.get('StartedAt')
+        if status == 'running' and isinstance(started_at, str) and not started_at.startswith('0001-'):
+            try:
+                clean = started_at.rstrip('Z').split('.')[0]
+                dt = datetime.datetime.strptime(clean, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+                uptime_sec = max(0, int(now_ts - dt.timestamp()))
+            except ValueError:
+                pass
+        entry = {
+            'name': name,
+            'image': (item.get('Config') or {}).get('Image', ''),
+            'state': status,
+            'health': health_raw,
+            'restartCount': int(item.get('RestartCount') or 0),
+        }
+        if cfg.get('label'):
+            entry['label'] = cfg['label']
+        if uptime_sec is not None:
+            entry['uptimeSec'] = uptime_sec
+        results.append(entry)
+    return results
+
+
+def collect_http_probes(profile, now_ts):
+    configs = profile.get('httpProbes') or []
+    results = []
+    for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
+        pid = cfg.get('id')
+        url = cfg.get('url')
+        if not isinstance(pid, str) or not isinstance(url, str):
+            continue
+        timeout_sec = max(0.2, min(30.0, float(cfg.get('timeoutMs', 5000)) / 1000.0))
+        started = time.monotonic()
+        status_code = None
+        error_text = None
+        try:
+            req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'server-ops-agent/0.4'})
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                status_code = int(resp.status)
+        except urllib.error.HTTPError as err:
+            status_code = int(err.code)
+        except Exception as err:
+            error_text = str(err)[:160]
+        latency_ms = int((time.monotonic() - started) * 1000)
+        item = {
+            'id': pid,
+            'url': url,
+            'statusCode': status_code,
+            'latencyMs': latency_ms,
+            'checkedAt': now_ts,
+        }
+        if cfg.get('label'):
+            item['label'] = cfg['label']
+        if error_text:
+            item['error'] = error_text
+        results.append(item)
+    return results
+
+
+def parse_caddyfile_hosts(caddyfile_path):
+    hosts = []
+    seen = set()
+    try:
+        with open(caddyfile_path, 'r', encoding='utf-8') as fh:
+            for raw_line in fh:
+                line = raw_line.split('#', 1)[0].strip()
+                if not line or line.startswith(('{', '}', '@', 'import', 'tls', 'reverse_proxy', 'handle', 'root', 'file_server', 'log', 'encode', 'header')):
+                    continue
+                if raw_line[:1].isspace():
+                    continue
+                head = line.rstrip('{').strip()
+                for token in head.split(','):
+                    host = token.strip()
+                    if host.startswith('https://'):
+                        host = host[len('https://'):]
+                    elif host.startswith('http://') or host.startswith(':'):
+                        continue
+                    host = host.split('/', 1)[0].split(':', 1)[0].lower()
+                    if host in ('localhost', '') or not SAFE_HOST_RE.fullmatch(host):
+                        continue
+                    if host not in seen:
+                        seen.add(host)
+                        hosts.append(host)
+    except OSError:
+        return []
+    return hosts[:20]
+
+
+def collect_tls_certs(profile, now_ts):
+    caddy_path = profile.get('caddyfilePath')
+    if not isinstance(caddy_path, str) or not caddy_path:
+        return []
+    hosts = parse_caddyfile_hosts(caddy_path)
+    certs = []
+    ctx = ssl.create_default_context()
+    for host in hosts:
+        try:
+            with socket.create_connection((host, 443), timeout=3.0) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
+                    cert = tls_sock.getpeercert()
+            not_after = cert.get('notAfter')
+            if not not_after:
+                continue
+            exp_ts = int(ssl.cert_time_to_seconds(not_after))
+            days_left = max(0, (exp_ts - now_ts) // 86400)
+            issuer_parts = dict(x[0] for x in cert.get('issuer', ()) if x)
+            issuer = issuer_parts.get('organizationName') or issuer_parts.get('commonName') or ''
+            certs.append({
+                'host': host,
+                'port': 443,
+                'expiresAt': exp_ts,
+                'daysLeft': int(days_left),
+                **({'issuer': issuer} if issuer else {}),
+            })
+        except Exception:
+            continue
+    return certs
+
+
+def collect_external_sample_dbs(profile, now_ts):
+    configs = profile.get('externalSampleDbs') or []
+    results = []
+    for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
+        eid = cfg.get('id')
+        label = cfg.get('label', eid)
+        db_path = cfg.get('dbPath')
+        table = cfg.get('table')
+        ts_col = cfg.get('tsColumn')
+        sig_col = cfg.get('signalColumn')
+        st_col = cfg.get('stateColumn')
+        val_col = cfg.get('valueColumn')
+        stale_after = int(cfg.get('staleAfterSec', 600))
+
+        idents = [table, ts_col, sig_col, st_col] + ([val_col] if val_col else [])
+        if not isinstance(db_path, str) or not all(isinstance(x, str) and SQL_IDENT_RE.fullmatch(x) for x in idents):
+            continue
+        if not os.path.isfile(db_path):
+            results.append({
+                'id': eid,
+                'label': label,
+                'signal': eid,
+                'observedAt': None,
+                'stale': True,
+                'state': 'unknown',
+                'summary': 'External sample DB not found',
+            })
+            continue
+        try:
+            uri = 'file:' + db_path + '?mode=ro'
+            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+                select_cols = f'"{ts_col}", "{sig_col}", "{st_col}"' + (f', "{val_col}"' if val_col else '')
+                sql = f'SELECT {select_cols} FROM "{table}" ORDER BY "{ts_col}" DESC LIMIT 1'
+                row = conn.execute(sql).fetchone()
+            if not row:
+                results.append({
+                    'id': eid,
+                    'label': label,
+                    'signal': eid,
+                    'observedAt': None,
+                    'stale': True,
+                    'state': 'unknown',
+                    'summary': 'No samples in external DB',
+                })
+                continue
+            obs_ts = int(row[0]) if row[0] is not None else None
+            signal = str(row[1])
+            raw_state = str(row[2]).lower()
+            state = raw_state if raw_state in ('ok', 'warn', 'bad', 'unknown') else 'unknown'
+            stale = obs_ts is None or (now_ts - obs_ts) > stale_after
+            facts = {}
+            if val_col and len(row) > 3 and row[3] is not None:
+                try:
+                    parsed = json.loads(row[3]) if isinstance(row[3], str) else row[3]
+                    facts = parsed if isinstance(parsed, dict) else {'value': parsed}
+                except ValueError:
+                    facts = {'value': str(row[3])[:200]}
+            results.append({
+                'id': eid,
+                'label': label,
+                'signal': signal,
+                'observedAt': obs_ts,
+                'stale': stale,
+                'state': state,
+                'summary': f'{signal}: {state}',
+                'facts': facts,
+            })
+        except sqlite3.Error as err:
+            results.append({
+                'id': eid,
+                'label': label,
+                'signal': eid,
+                'observedAt': None,
+                'stale': True,
+                'state': 'unknown',
+                'summary': f'External DB error: {str(err)[:120]}',
+            })
+    return results
+
+
+def collect_supervisor_checks(profile, now_ts):
+    configs = profile.get('supervisorChecks') or []
+    results = []
+    for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
+        sid = cfg.get('id')
+        label = cfg.get('label', sid)
+        container = cfg.get('container')
+        socket_path = cfg.get('socketPath')
+        expected = [p for p in (cfg.get('expectedPrograms') or []) if isinstance(p, str)]
+        task_dir = cfg.get('taskDir')
+
+        if container:
+            cmd = ['docker', 'exec', container, 'supervisorctl', 'status']
+        elif socket_path:
+            cmd = ['supervisorctl', '-s', 'unix://' + socket_path, 'status']
+        else:
+            cmd = ['supervisorctl', 'status']
+
+        out = run_cmd(cmd, timeout=5)
+        running = []
+        stopped = []
+        detail = None
+        if out is None:
+            stopped = list(expected)
+            detail = 'supervisorctl unavailable'
+        else:
+            status_map = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    status_map[parts[0]] = parts[1].upper()
+            targets = expected if expected else sorted(status_map.keys())
+            for prog in targets:
+                if status_map.get(prog) == 'RUNNING':
+                    running.append(prog)
+                else:
+                    stopped.append(prog)
+
+        last_task_age = None
+        if isinstance(task_dir, str) and os.path.isdir(task_dir):
+            newest = None
+            try:
+                with os.scandir(task_dir) as it:
+                    for idx, entry in enumerate(it):
+                        if idx >= 500:
+                            break
+                        try:
+                            mt = entry.stat(follow_symlinks=False).st_mtime
+                            if newest is None or mt > newest:
+                                newest = mt
+                        except OSError:
+                            continue
+                if newest is not None:
+                    last_task_age = max(0, int(now_ts - newest))
+            except OSError:
+                pass
+
+        item = {
+            'id': sid,
+            'label': label,
+            'runningPrograms': running,
+            'stoppedPrograms': stopped,
+            'checkedAt': now_ts,
+        }
+        if last_task_age is not None:
+            item['lastTaskAgeSec'] = last_task_age
+        if detail:
+            item['detail'] = detail
+        results.append(item)
+    return results
+
+
+def main():
+    raw_in = sys.stdin.read().strip()
+    try:
+        profile = json.loads(raw_in) if raw_in else {}
+        if not isinstance(profile, dict):
+            profile = {}
+    except ValueError:
+        profile = {}
+
+    now_ts = int(time.time())
+    visible = has_journal_visibility()
+
+    payload = {
+        'identity': read_machine_identity(),
+        'hostname': socket.gethostname(),
+        'uptimeSec': collect_uptime(),
+        'collectedAt': now_ts,
+        'cpu': collect_cpu(),
+        'memory': collect_memory(),
+        'oom': collect_oom(visible),
+        'mounts': collect_mounts(profile),
+        'failedUnits': collect_failed_units(),
+        'ssh': collect_ssh(now_ts, visible),
+        'certs': collect_tls_certs(profile, now_ts),
+        'containers': collect_containers(profile, now_ts),
+        'httpProbes': collect_http_probes(profile, now_ts),
+        'supervisors': collect_supervisor_checks(profile, now_ts),
+        'externalProbes': collect_external_sample_dbs(profile, now_ts),
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')
+
+
+if __name__ == '__main__':
+    main()

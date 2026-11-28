@@ -1,0 +1,1073 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type {
+  ActivityFeedItem,
+  ActivityKind,
+  ActivityListRequest,
+  ActivityListResponse,
+  AgentRecordResponse,
+  DirectoryUsageItem,
+  HealthState,
+  HistoryRange,
+  IncidentDetailResponse,
+  IncidentSampleEvidence,
+  ReportDetailRequest,
+  ReportDetailResponse,
+  ResourceHistoryRequest,
+  ResourceHistoryResponse,
+  ResourceSamplePoint
+} from '../shared/protocol.js'
+import { validateServerId } from '../shared/protocol.js'
+
+export const COLLECTOR_SIGNAL = '本机采集'
+export const LEGACY_SSH_SIGNAL = 'SSH 连接'
+
+export function nowSec(): number {
+  return Math.floor(Date.now() / 1000)
+}
+
+export function sha256Hex(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+export interface HostIdentity {
+  hostId: string
+  machineHash: string
+  serverId: string
+  hostname: string
+}
+
+export interface ObserveOptions {
+  source?: string
+  openCase?: boolean
+  minConsecutiveBad?: number
+  minConsecutiveOk?: number
+  title?: string
+  summary?: string
+  severity?: HealthState
+}
+
+export interface SampleRow {
+  id: number
+  host: string
+  signal: string
+  ts: number
+  state: HealthState
+  value: string
+  incident: string | null
+  source: string
+}
+
+export interface CaseRow {
+  id: string
+  host: string
+  signal: string
+  opened: number
+  closed: number | null
+  hits: number
+  severity: HealthState | null
+  title: string | null
+  summary: string | null
+  read_at: number | null
+}
+
+export interface MountDeltaResult {
+  delta24hBytes: number | null
+  estimatedDaysLeft: number | null
+}
+
+const RANGE_SECONDS: Record<HistoryRange, number> = {
+  '1h': 3600,
+  '6h': 6 * 3600,
+  '24h': 24 * 3600,
+  '7d': 7 * 86400
+}
+
+export class ServerLedger {
+  readonly db: DatabaseSync
+  readonly dbPath: string
+  private writeChain: Promise<unknown> = Promise.resolve()
+
+  constructor(stateDir: string) {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    this.dbPath = path.join(stateDir, 'ledger.sqlite')
+    this.db = new DatabaseSync(this.dbPath)
+    this.initSchema()
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  /**
+   * Single-writer queue to serialize concurrent async writes cleanly onto SQLite WAL.
+   */
+  enqueueWrite<T>(work: () => T): Promise<T> {
+    const next = this.writeChain.then(() => this.atomic(work))
+    this.writeChain = next.catch(() => undefined)
+    return next
+  }
+
+  atomic<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = work()
+      this.db.exec('COMMIT')
+      return value
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        // ignore rollback error when already rolled back
+      }
+      throw error
+    }
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA busy_timeout=5000;
+      PRAGMA foreign_keys=ON;
+
+      CREATE TABLE IF NOT EXISTS hosts(
+        id TEXT PRIMARY KEY,
+        joined INT,
+        alias TEXT
+      );
+      CREATE TABLE IF NOT EXISTS retired_hosts(host TEXT PRIMARY KEY);
+      CREATE VIEW IF NOT EXISTS workbench_hosts AS
+        SELECT * FROM hosts WHERE id NOT IN (SELECT host FROM retired_hosts);
+      CREATE TABLE IF NOT EXISTS identities(
+        host TEXT PRIMARY KEY REFERENCES hosts(id),
+        machine TEXT
+      );
+      CREATE TABLE IF NOT EXISTS enrolled(
+        host TEXT PRIMARY KEY REFERENCES hosts(id)
+      );
+      CREATE TABLE IF NOT EXISTS linux_service_identity(
+        slot INTEGER PRIMARY KEY CHECK(slot=1),
+        id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cases(
+        id TEXT PRIMARY KEY,
+        host TEXT REFERENCES hosts(id),
+        signal TEXT,
+        opened INT,
+        closed INT,
+        hits INT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS active_case ON cases(host, signal) WHERE closed IS NULL;
+
+      CREATE TABLE IF NOT EXISTS samples(
+        id INTEGER PRIMARY KEY,
+        host TEXT REFERENCES hosts(id),
+        signal TEXT,
+        ts INT,
+        state TEXT,
+        value TEXT,
+        incident TEXT REFERENCES cases(id)
+      );
+      CREATE INDEX IF NOT EXISTS series ON samples(host, signal, ts);
+
+      CREATE TABLE IF NOT EXISTS audit(
+        seq INTEGER PRIMARY KEY,
+        incident TEXT,
+        ts INT,
+        actor TEXT,
+        kind TEXT,
+        detail TEXT
+      );
+      CREATE TRIGGER IF NOT EXISTS audit_update BEFORE UPDATE ON audit
+        BEGIN SELECT RAISE(ABORT, 'append only'); END;
+      CREATE TRIGGER IF NOT EXISTS audit_delete BEFORE DELETE ON audit
+        BEGIN SELECT RAISE(ABORT, 'append only'); END;
+
+      CREATE TABLE IF NOT EXISTS reports(
+        host TEXT,
+        end INT,
+        created INT,
+        body TEXT,
+        PRIMARY KEY(host, end)
+      );
+      CREATE TABLE IF NOT EXISTS daily_reports(
+        id TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        date TEXT NOT NULL,
+        window_start INT NOT NULL,
+        window_end INT NOT NULL,
+        generated_at INT NOT NULL,
+        status TEXT NOT NULL,
+        body TEXT NOT NULL,
+        UNIQUE(host, date)
+      );
+      CREATE INDEX IF NOT EXISTS daily_reports_host_ts ON daily_reports(host, generated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS journal_gaps(
+        host TEXT,
+        start INT,
+        end INT,
+        cursor INT,
+        tries INT DEFAULT 0,
+        PRIMARY KEY(host, start, end)
+      );
+      CREATE TABLE IF NOT EXISTS journal_minutes(
+        host TEXT,
+        minute INT,
+        failures INT,
+        checked INT,
+        PRIMARY KEY(host, minute)
+      );
+      CREATE TABLE IF NOT EXISTS directory_sizes(
+        host TEXT,
+        source TEXT,
+        ts INT,
+        bytes INT,
+        reason TEXT,
+        PRIMARY KEY(host, source, ts)
+      );
+      CREATE TABLE IF NOT EXISTS alert_streaks(
+        host TEXT NOT NULL,
+        signal TEXT NOT NULL,
+        state TEXT NOT NULL,
+        count INT NOT NULL,
+        updated_at INT NOT NULL,
+        PRIMARY KEY(host, signal)
+      );
+      CREATE TABLE IF NOT EXISTS idempotency_keys(
+        request_id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        created_at INT NOT NULL
+      );
+    `)
+
+    // Backward-compatible column migrations for existing v0.2/v0.3 ledgers
+    this.ensureColumn('samples', 'source', "TEXT NOT NULL DEFAULT 'local'")
+    this.ensureColumn('cases', 'severity', "TEXT DEFAULT 'bad'")
+    this.ensureColumn('cases', 'title', 'TEXT')
+    this.ensureColumn('cases', 'summary', 'TEXT')
+    this.ensureColumn('cases', 'read_at', 'INT')
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS samples_host_source_ts ON samples(host, source, ts);
+      CREATE INDEX IF NOT EXISTS cases_host_opened ON cases(host, opened DESC);
+    `)
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const existing = this.db
+      .prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`)
+      .get(column)
+    if (!existing) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+    }
+  }
+
+  ensureHostIdentity(options: {
+    machineId?: string
+    configuredHost?: string
+    hostname?: string
+    serverId?: string
+  } = {}): HostIdentity {
+    let rawMachineId = options.machineId
+    if (!rawMachineId) {
+      if (existsSync('/etc/machine-id')) {
+        rawMachineId = readFileSync('/etc/machine-id', 'utf8').trim()
+      } else {
+        // Fallback for non-Linux test runs
+        rawMachineId = sha256Hex(`${os.hostname()}:${this.dbPath}`).slice(0, 32)
+      }
+    }
+    if (!/^[a-fA-F0-9]{32}$/.test(rawMachineId) || /^0+$/.test(rawMachineId)) {
+      throw new Error('Invalid Linux machine-id')
+    }
+    const machineHash = sha256Hex(rawMachineId)
+    const hostLabel = (options.hostname ?? os.hostname()).toLowerCase().split('.')[0] || 'linux-host'
+    const configuredHost = options.configuredHost
+    const validHost = (id: string) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/.test(id)
+    if (configuredHost !== undefined && !validHost(configuredHost)) {
+      throw new Error(`Invalid configured host id: ${configuredHost}`)
+    }
+
+    return this.atomic(() => {
+      const hosts = this.db
+        .prepare('SELECT h.id, i.machine FROM hosts h LEFT JOIN identities i ON i.host = h.id')
+        .all() as Array<{ id: string; machine: string | null }>
+      const existing = hosts[0]
+      if (existing && existing.machine && existing.machine !== machineHash) {
+        throw new Error('Ledger identity does not match local machine-id')
+      }
+      const savedRow = this.db
+        .prepare('SELECT id FROM linux_service_identity WHERE slot=1')
+        .get() as { id: string } | undefined
+
+      const serverId = validateServerId(
+        options.serverId ??
+          savedRow?.id ??
+          (existing ? sha256Hex(`server-ops-agent:${machineHash}`) : randomBytes(32).toString('hex'))
+      )
+      const hostId =
+        existing?.id ??
+        configuredHost ??
+        (validHost(hostLabel) ? hostLabel : `linux-${serverId.slice(0, 12)}`)
+
+      this.db
+        .prepare('INSERT OR IGNORE INTO linux_service_identity(slot, id) VALUES(1, ?)')
+        .run(serverId)
+      this.db
+        .prepare('INSERT OR IGNORE INTO hosts(id, joined, alias) VALUES(?, ?, NULL)')
+        .run(hostId, nowSec())
+      this.db
+        .prepare('INSERT OR IGNORE INTO identities(host, machine) VALUES(?, ?)')
+        .run(hostId, machineHash)
+      this.db.prepare('INSERT OR IGNORE INTO enrolled(host) VALUES(?)').run(hostId)
+
+      return {
+        hostId,
+        machineHash,
+        serverId,
+        hostname: options.hostname ?? os.hostname()
+      }
+    })
+  }
+
+  audit(incident: string | null, actor: string, kind: string, detail: unknown, ts = nowSec()): void {
+    this.db
+      .prepare('INSERT INTO audit(incident, ts, actor, kind, detail) VALUES(?, ?, ?, ?, ?)')
+      .run(incident, ts, actor, kind, JSON.stringify(detail))
+  }
+
+  observe(
+    host: string,
+    signal: string,
+    state: HealthState,
+    facts: Record<string, unknown>,
+    ts = nowSec(),
+    options: ObserveOptions = {}
+  ): string | null {
+    const source = options.source ?? 'local'
+    const openCase = options.openCase ?? true
+    const minConsecutiveBad = Math.max(1, options.minConsecutiveBad ?? 1)
+    const minConsecutiveOk = Math.max(1, options.minConsecutiveOk ?? 1)
+
+    const run = (): string | null => {
+      // Track streak for hysteresis / consecutive alert criteria
+      const prevStreak = this.db
+        .prepare('SELECT state, count FROM alert_streaks WHERE host=? AND signal=?')
+        .get(host, signal) as { state: string; count: number } | undefined
+
+      const nextCount = prevStreak && prevStreak.state === state ? prevStreak.count + 1 : 1
+      this.db
+        .prepare(
+          `INSERT INTO alert_streaks(host, signal, state, count, updated_at)
+           VALUES(?, ?, ?, ?, ?)
+           ON CONFLICT(host, signal) DO UPDATE SET state=excluded.state, count=excluded.count, updated_at=excluded.updated_at`
+        )
+        .run(host, signal, state, nextCount, ts)
+
+      let activeCase = this.db
+        .prepare('SELECT * FROM cases WHERE host=? AND signal=? AND closed IS NULL')
+        .get(host, signal) as CaseRow | undefined
+
+      const isAbnormal = state === 'bad'
+      if (isAbnormal && !activeCase && openCase && nextCount >= minConsecutiveBad) {
+        const id = `inc-${randomUUID().replace(/-/g, '').slice(0, 16)}`
+        const title = options.title ?? `${signal} 异常`
+        const summary = options.summary ?? summarizeFacts(signal, facts)
+        const severity = options.severity ?? 'bad'
+        this.db
+          .prepare(
+            'INSERT INTO cases(id, host, signal, opened, closed, hits, severity, title, summary, read_at) VALUES(?, ?, ?, ?, NULL, 0, ?, ?, ?, NULL)'
+          )
+          .run(id, host, signal, ts, severity, title, summary)
+        this.audit(id, 'collector', '告警', { host, signal, facts }, ts)
+        activeCase = {
+          id,
+          host,
+          signal,
+          opened: ts,
+          closed: null,
+          hits: 0,
+          severity,
+          title,
+          summary,
+          read_at: null
+        }
+      }
+
+      const result = this.db
+        .prepare(
+          'INSERT INTO samples(host, signal, ts, state, value, incident, source) VALUES(?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(host, signal, ts, state, JSON.stringify(facts), activeCase?.id ?? null, source)
+
+      if (activeCase && isAbnormal) {
+        const nextSummary = options.summary ?? summarizeFacts(signal, facts)
+        this.db
+          .prepare('UPDATE cases SET hits = hits + 1, summary = COALESCE(?, summary) WHERE id=?')
+          .run(nextSummary, activeCase.id)
+      }
+
+      if (activeCase && state === 'ok' && nextCount >= minConsecutiveOk) {
+        this.db.prepare('UPDATE cases SET closed=? WHERE id=?').run(ts, activeCase.id)
+        this.audit(
+          activeCase.id,
+          'collector',
+          '业务恢复',
+          { evidence: Number(result.lastInsertRowid), facts },
+          ts
+        )
+      }
+
+      return activeCase?.id ?? null
+    }
+
+    return this.db.isTransaction ? run() : this.atomic(run)
+  }
+
+  recordDirectorySize(host: string, dirPath: string, bytes: number, ts = nowSec(), reason = 'probe'): void {
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO directory_sizes(host, source, ts, bytes, reason) VALUES(?, ?, ?, ?, ?)'
+      )
+      .run(host, dirPath, ts, Math.max(0, Math.round(bytes)), reason)
+  }
+
+  recordSshMinute(host: string, minuteTs: number, failures: number, checked = nowSec()): void {
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO journal_minutes(host, minute, failures, checked) VALUES(?, ?, ?, ?)'
+      )
+      .run(host, minuteTs, Math.max(0, Math.trunc(failures)), checked)
+  }
+
+  getSshHourly24h(host: string, nowTs = nowSec()): { hourly: number[]; total24h: number } {
+    const endHour = Math.floor(nowTs / 3600) * 3600 + 3600
+    const startHour = endHour - 24 * 3600
+    const rows = this.db
+      .prepare(
+        'SELECT minute, failures FROM journal_minutes WHERE host=? AND minute>=? AND minute<?'
+      )
+      .all(host, startHour, endHour) as Array<{ minute: number; failures: number }>
+
+    const buckets = new Array<number>(24).fill(0)
+    let total = 0
+    for (const row of rows) {
+      const idx = Math.floor((row.minute - startHour) / 3600)
+      if (idx >= 0 && idx < 24) {
+        buckets[idx] += row.failures
+        total += row.failures
+      }
+    }
+    return { hourly: buckets, total24h: total }
+  }
+
+  getLatestSample(host: string, signal: string): SampleRow | undefined {
+    return this.db
+      .prepare(
+        'SELECT id, host, signal, ts, state, value, incident, source FROM samples WHERE host=? AND signal=? ORDER BY ts DESC, id DESC LIMIT 1'
+      )
+      .get(host, signal) as SampleRow | undefined
+  }
+
+  getSparkline(host: string, signal: string, field: string, limit = 24): number[] {
+    const rows = this.db
+      .prepare(
+        'SELECT value FROM samples WHERE host=? AND signal=? AND state != ? ORDER BY ts DESC, id DESC LIMIT ?'
+      )
+      .all(host, signal, 'unknown', limit) as Array<{ value: string }>
+    const values: number[] = []
+    for (let i = rows.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(rows[i].value) as Record<string, unknown>
+        const v = parsed[field]
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          values.push(Number(v.toFixed(2)))
+        }
+      } catch {
+        // skip invalid JSON
+      }
+    }
+    return values
+  }
+
+  computeMountDelta24h(host: string, mount: string, nowTs = nowSec()): MountDeltaResult {
+    const signal = mountSignalName(mount)
+    const fallbackLegacy = mount === '/' ? '主机容量' : `挂载容量 ${mount}`
+    const since = nowTs - 24 * 3600
+
+    let rows = this.db
+      .prepare(
+        `SELECT ts, value FROM samples
+         WHERE host=? AND signal=? AND ts>=? AND ts<=? AND state != 'unknown'
+         ORDER BY ts ASC, id ASC`
+      )
+      .all(host, signal, since, nowTs) as Array<{ ts: number; value: string }>
+
+    if (rows.length < 2) {
+      rows = this.db
+        .prepare(
+          `SELECT ts, value FROM samples
+           WHERE host=? AND signal IN (?, ?) AND ts>=? AND ts<=? AND state != 'unknown'
+           ORDER BY ts ASC, id ASC`
+        )
+        .all(host, signal, fallbackLegacy, since, nowTs) as Array<{ ts: number; value: string }>
+    }
+
+    const points: Array<{ ts: number; availBytes: number }> = []
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.value) as Record<string, unknown>
+        const avail =
+          typeof parsed.availBytes === 'number'
+            ? parsed.availBytes
+            : typeof parsed.available_bytes === 'number'
+              ? parsed.available_bytes
+              : null
+        if (avail !== null && Number.isFinite(avail) && avail >= 0) {
+          points.push({ ts: r.ts, availBytes: avail })
+        }
+      } catch {
+        // skip
+      }
+    }
+
+    if (points.length < 2) {
+      return { delta24hBytes: null, estimatedDaysLeft: null }
+    }
+
+    const first = points[0]
+    const last = points[points.length - 1]
+    const spanSec = last.ts - first.ts
+    if (spanSec < 3600) {
+      return { delta24hBytes: null, estimatedDaysLeft: null }
+    }
+
+    // Positive delta means used bytes increased (available bytes decreased)
+    const rawDelta = first.availBytes - last.availBytes
+    const delta24hBytes = Math.round((rawDelta * 86400) / spanSec)
+    const estimatedDaysLeft =
+      delta24hBytes > 0 ? Number((last.availBytes / delta24hBytes).toFixed(1)) : null
+
+    return { delta24hBytes, estimatedDaysLeft }
+  }
+
+  getContainerRestartDelta24h(host: string, containerName: string, currentRestarts: number, nowTs = nowSec()): number {
+    const since = nowTs - 24 * 3600
+    const row = this.db
+      .prepare(
+        `SELECT value FROM samples
+         WHERE host=? AND signal=? AND ts>=? AND state != 'unknown'
+         ORDER BY ts ASC, id ASC LIMIT 1`
+      )
+      .get(host, `container:${containerName}`, since) as { value: string } | undefined
+    if (!row) return 0
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>
+      const prev = typeof parsed.restartCount === 'number' ? parsed.restartCount : currentRestarts
+      return Math.max(0, currentRestarts - prev)
+    } catch {
+      return 0
+    }
+  }
+
+  getActiveIncidents(host: string): CaseRow[] {
+    return this.db
+      .prepare(
+        'SELECT id, host, signal, opened, closed, hits, severity, title, summary, read_at FROM cases WHERE host=? AND closed IS NULL ORDER BY opened DESC'
+      )
+      .all(host) as unknown as CaseRow[]
+  }
+
+  getUnreadAlertCount(host: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM cases WHERE host=? AND closed IS NULL AND read_at IS NULL')
+      .get(host) as { cnt: number }
+    return row.cnt
+  }
+
+  queryResourceHistory(
+    host: string,
+    req: ResourceHistoryRequest,
+    sampleIntervalSec = 60,
+    nowTs = nowSec()
+  ): ResourceHistoryResponse {
+    const range: HistoryRange = req.range in RANGE_SECONDS ? req.range : '24h'
+    const windowSec = RANGE_SECONDS[range]
+    const toTs = nowTs
+    const fromTs = toTs - windowSec
+    const resource = req.resource || 'mount:/'
+
+    const signals = resolveSignalsForResource(resource)
+    const placeholders = signals.map(() => '?').join(', ')
+    const rows = this.db
+      .prepare(
+        `SELECT ts, state, value FROM samples
+         WHERE host=? AND signal IN (${placeholders}) AND ts>=? AND ts<=?
+         ORDER BY ts ASC, id ASC`
+      )
+      .all(host, ...signals, fromTs, toTs) as Array<{ ts: number; state: string; value: string }>
+
+    const bucketSec = range === '7d' ? 3600 : range === '24h' ? 300 : sampleIntervalSec
+    const points: ResourceSamplePoint[] = []
+    const validTimestamps: number[] = []
+
+    // Downsample into buckets while keeping exact timestamps for gap detection
+    let lastBucket = -1
+    for (const row of rows) {
+      if (row.state === 'unknown') continue
+      validTimestamps.push(row.ts)
+      const bucket = Math.floor(row.ts / bucketSec)
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(row.value) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const pt = extractResourcePoint(row.ts, resource, parsed)
+      if (bucket === lastBucket && points.length > 0) {
+        points[points.length - 1] = { ...points[points.length - 1], ...pt }
+      } else {
+        points.push(pt)
+        lastBucket = bucket
+      }
+    }
+
+    const gaps = computeGaps(validTimestamps, fromTs, toTs, Math.max(sampleIntervalSec * 3, 180))
+
+    let topDirs: DirectoryUsageItem[] | undefined
+    if (req.includeTopDirs && (resource.startsWith('mount:') || resource.startsWith('/'))) {
+      const mountPrefix = resource.startsWith('mount:') ? resource.slice('mount:'.length) : resource
+      topDirs = this.queryTopDirs(host, mountPrefix, nowTs)
+    }
+
+    return {
+      resource,
+      range,
+      intervalSec: bucketSec,
+      fromTs,
+      toTs,
+      points,
+      gaps,
+      ...(topDirs !== undefined ? { topDirs } : {})
+    }
+  }
+
+  queryTopDirs(host: string, mountPrefix: string, nowTs = nowSec(), limit = 8): DirectoryUsageItem[] {
+    const latestRows = this.db
+      .prepare(
+        `SELECT d.source, d.bytes, d.ts
+         FROM directory_sizes d
+         INNER JOIN (
+           SELECT source, MAX(ts) AS max_ts FROM directory_sizes WHERE host=? GROUP BY source
+         ) latest ON latest.source = d.source AND latest.max_ts = d.ts
+         WHERE d.host=?
+         ORDER BY d.bytes DESC`
+      )
+      .all(host, host) as Array<{ source: string; bytes: number; ts: number }>
+
+    const prefix = mountPrefix === '/' ? '/' : `${mountPrefix.replace(/\/+$/, '')}/`
+    const filtered = latestRows.filter(
+      (r) => mountPrefix === '/' || r.source === mountPrefix || r.source.startsWith(prefix)
+    )
+
+    const since = nowTs - 24 * 3600
+    return filtered.slice(0, limit).map((row) => {
+      const older = this.db
+        .prepare(
+          'SELECT bytes FROM directory_sizes WHERE host=? AND source=? AND ts>=? AND ts<? ORDER BY ts ASC LIMIT 1'
+        )
+        .get(host, row.source, since, row.ts) as { bytes: number } | undefined
+      return {
+        path: row.source,
+        bytes: row.bytes,
+        delta24hBytes: older ? row.bytes - older.bytes : null
+      }
+    })
+  }
+
+  queryActivityList(host: string, req: ActivityListRequest = {}): ActivityListResponse {
+    const kindFilter = req.kind ?? 'all'
+    const stateFilter = req.state ?? 'all'
+    const limit = Math.min(100, Math.max(1, req.limit ?? 30))
+    const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
+
+    const items: ActivityFeedItem[] = []
+
+    if (kindFilter === 'all' || kindFilter === 'alert' || kindFilter === 'archive') {
+      const cases = this.db
+        .prepare(
+          'SELECT id, host, signal, opened, closed, hits, severity, title, summary, read_at FROM cases WHERE host=? ORDER BY opened DESC LIMIT 500'
+        )
+        .all(host) as unknown as CaseRow[]
+      for (const c of cases) {
+        const isClosed = c.closed !== null
+        if (stateFilter === 'open' && isClosed) continue
+        if (stateFilter === 'closed' && !isClosed) continue
+        const itemKind: ActivityKind = isClosed ? 'archive' : 'alert'
+        if (kindFilter !== 'all' && kindFilter !== itemKind) continue
+        items.push({
+          id: c.id,
+          kind: itemKind,
+          title: c.title || `${c.signal} 异常`,
+          summary: c.summary || `${c.signal} 触发 ${c.hits} 次告警`,
+          status: (c.severity ?? (isClosed ? 'ok' : 'bad')) as HealthState,
+          ts: c.opened,
+          closedAt: c.closed,
+          signal: c.signal,
+          unread: !isClosed && c.read_at === null
+        })
+      }
+    }
+
+    if (kindFilter === 'all' || kindFilter === 'report') {
+      const reports = this.db
+        .prepare(
+          'SELECT id, date, generated_at, status, body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT 200'
+        )
+        .all(host) as Array<{
+        id: string
+        date: string
+        generated_at: number
+        status: HealthState
+        body: string
+      }>
+      for (const rep of reports) {
+        let summary = `每日运维早报 · ${rep.date}`
+        try {
+          const parsed = JSON.parse(rep.body) as ReportDetailResponse
+          if (Array.isArray(parsed.summaryLines) && parsed.summaryLines.length > 0) {
+            summary = parsed.summaryLines[0]
+          }
+        } catch {
+          // keep fallback
+        }
+        items.push({
+          id: rep.id,
+          kind: 'report',
+          title: `每日运维早报 · ${rep.date}`,
+          summary,
+          status: rep.status,
+          ts: rep.generated_at,
+          unread: false
+        })
+      }
+    }
+
+    items.sort((a, b) => b.ts - a.ts || a.id.localeCompare(b.id))
+    const page = items.slice(offset, offset + limit)
+    const nextCursor = offset + page.length < items.length ? String(offset + page.length) : null
+
+    return {
+      items: page,
+      nextCursor,
+      unreadAlerts: this.getUnreadAlertCount(host)
+    }
+  }
+
+  queryIncidentDetail(host: string, id: string): IncidentDetailResponse | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, host, signal, opened, closed, hits, severity, title, summary, read_at FROM cases WHERE host=? AND id=?'
+      )
+      .get(host, id) as CaseRow | undefined
+    if (!row) return null
+
+    const sampleRows = this.db
+      .prepare(
+        'SELECT id, ts, signal, state, value FROM samples WHERE host=? AND incident=? ORDER BY ts DESC, id DESC LIMIT 50'
+      )
+      .all(host, id) as Array<{
+      id: number
+      ts: number
+      signal: string
+      state: HealthState
+      value: string
+    }>
+
+    const samples: IncidentSampleEvidence[] = sampleRows.reverse().map((s) => {
+      let facts: Record<string, unknown> = {}
+      try {
+        facts = JSON.parse(s.value) as Record<string, unknown>
+      } catch {
+        facts = {}
+      }
+      return {
+        id: s.id,
+        ts: s.ts,
+        signal: s.signal,
+        state: s.state,
+        facts
+      }
+    })
+
+    return {
+      id: row.id,
+      signal: row.signal,
+      title: row.title || `${row.signal} 异常`,
+      status: (row.severity ?? (row.closed ? 'ok' : 'bad')) as HealthState,
+      state: row.closed === null ? 'open' : 'closed',
+      openedAt: row.opened,
+      closedAt: row.closed,
+      summary: row.summary || `${row.signal} 累计触发 ${row.hits} 次采样异常`,
+      pendingChecks: buildPendingChecks(row.signal),
+      samples
+    }
+  }
+
+  saveDailyReport(host: string, report: ReportDetailResponse): boolean {
+    return this.atomic(() => {
+      const existing = this.db
+        .prepare('SELECT 1 FROM daily_reports WHERE host=? AND date=?')
+        .get(host, report.date)
+      if (existing) return false
+
+      const body = JSON.stringify(report)
+      this.db
+        .prepare(
+          `INSERT INTO daily_reports(id, host, date, window_start, window_end, generated_at, status, body)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          report.id,
+          host,
+          report.date,
+          report.windowStart,
+          report.windowEnd,
+          report.generatedAt,
+          report.status,
+          body
+        )
+
+      this.db
+        .prepare('INSERT OR IGNORE INTO reports(host, end, created, body) VALUES(?, ?, ?, ?)')
+        .run(host, report.windowEnd, report.generatedAt, body)
+      return true
+    })
+  }
+
+  queryReportDetail(host: string, req: ReportDetailRequest = {}): ReportDetailResponse | null {
+    let row: { body: string } | undefined
+    if (req.id) {
+      row = this.db
+        .prepare('SELECT body FROM daily_reports WHERE host=? AND id=?')
+        .get(host, req.id) as { body: string } | undefined
+    } else if (req.date) {
+      row = this.db
+        .prepare('SELECT body FROM daily_reports WHERE host=? AND date=?')
+        .get(host, req.date) as { body: string } | undefined
+    } else {
+      row = this.db
+        .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT 1')
+        .get(host) as { body: string } | undefined
+    }
+    if (!row) return null
+    try {
+      return JSON.parse(row.body) as ReportDetailResponse
+    } catch {
+      return null
+    }
+  }
+
+  queryAgentRecord(host: string, recordId: string): AgentRecordResponse {
+    const incident = this.queryIncidentDetail(host, recordId)
+    if (incident) {
+      return {
+        found: true,
+        recordId,
+        kind: 'incident',
+        incident
+      }
+    }
+    const report = this.queryReportDetail(host, { id: recordId })
+    if (report) {
+      return {
+        found: true,
+        recordId,
+        kind: 'report',
+        report
+      }
+    }
+    return {
+      found: false,
+      recordId
+    }
+  }
+
+  getIdempotentJobId(requestId: string, action: string): string | null {
+    const row = this.db
+      .prepare('SELECT action, job_id FROM idempotency_keys WHERE request_id=?')
+      .get(requestId) as { action: string; job_id: string } | undefined
+    if (!row) return null
+    if (row.action !== action) {
+      throw new Error(`requestId "${requestId}" already used by action "${row.action}"`)
+    }
+    return row.job_id
+  }
+
+  recordIdempotentJobId(requestId: string, action: string, jobId: string, ts = nowSec()): void {
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO idempotency_keys(request_id, action, job_id, created_at) VALUES(?, ?, ?, ?)'
+      )
+      .run(requestId, action, jobId, ts)
+  }
+
+  getWindowSamples(host: string, windowStart: number, windowEnd: number): SampleRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, host, signal, ts, state, value, incident, source
+         FROM samples
+         WHERE host=? AND ts>=? AND ts<?
+         ORDER BY ts ASC, id ASC`
+      )
+      .all(host, windowStart, windowEnd) as unknown as SampleRow[]
+  }
+
+  getWindowIncidents(
+    host: string,
+    windowStart: number,
+    windowEnd: number
+  ): Array<{ id: string; signal: string; status: HealthState; openedAt: number; closedAt: number | null }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, signal, severity, opened,
+                CASE WHEN closed IS NOT NULL AND closed < ? THEN closed ELSE NULL END AS closed_in_win
+         FROM cases
+         WHERE host=? AND opened < ? AND (closed IS NULL OR closed >= ?)
+         ORDER BY opened DESC`
+      )
+      .all(host === '' ? windowEnd : windowEnd, host, windowEnd, windowStart) as Array<{
+      id: string
+      signal: string
+      severity: HealthState | null
+      opened: number
+      closed_in_win: number | null
+    }>
+    return rows.map((r) => ({
+      id: r.id,
+      signal: r.signal,
+      status: (r.severity ?? 'bad') as HealthState,
+      openedAt: r.opened,
+      closedAt: r.closed_in_win
+    }))
+  }
+}
+
+export function mountSignalName(mount: string): string {
+  return `disk:${mount}`
+}
+
+function resolveSignalsForResource(resource: string): string[] {
+  if (resource === 'system') return ['cpu', 'memory', '主机容量']
+  if (resource === 'cpu') return ['cpu', '主机容量']
+  if (resource === 'memory') return ['memory', '主机容量']
+  if (resource === 'security') return ['security:ssh', '可疑 IP']
+  if (resource.startsWith('mount:')) {
+    const m = resource.slice('mount:'.length)
+    return m === '/' ? ['disk:/', '主机容量'] : [`disk:${m}`, `挂载容量 ${m}`]
+  }
+  if (resource.startsWith('/')) {
+    return resource === '/' ? ['disk:/', '主机容量'] : [`disk:${resource}`, `挂载容量 ${resource}`]
+  }
+  return [resource]
+}
+
+function extractResourcePoint(
+  ts: number,
+  resource: string,
+  parsed: Record<string, unknown>
+): ResourceSamplePoint {
+  const pt: ResourceSamplePoint = { ts }
+  if (typeof parsed.usedPct === 'number') pt.usedPct = parsed.usedPct
+  else if (typeof parsed.root_used_pct === 'number') pt.usedPct = parsed.root_used_pct
+
+  if (typeof parsed.availBytes === 'number') pt.availBytes = parsed.availBytes
+  else if (typeof parsed.available_bytes === 'number') pt.availBytes = parsed.available_bytes
+
+  if (typeof parsed.availPct === 'number') pt.memAvailPct = parsed.availPct
+  else if (typeof parsed.available_memory_pct === 'number') pt.memAvailPct = parsed.available_memory_pct
+
+  if (typeof parsed.load15 === 'number') pt.load15 = parsed.load15
+  if (typeof parsed.loadPerCpu === 'number') pt.loadPerCpu = parsed.loadPerCpu
+  else if (typeof parsed.load15 === 'number' && typeof parsed.logical_cpu === 'number' && parsed.logical_cpu > 0) {
+    pt.loadPerCpu = Number((parsed.load15 / parsed.logical_cpu).toFixed(2))
+  }
+
+  if (typeof parsed.inodePct === 'number') pt.inodePct = parsed.inodePct
+  else if (typeof parsed.inode_used_pct === 'number') pt.inodePct = parsed.inode_used_pct
+
+  if (typeof parsed.sshFailures5m === 'number') pt.sshFailures = parsed.sshFailures5m
+  else if (typeof parsed.observed_failures === 'number') pt.sshFailures = parsed.observed_failures
+
+  if (resource === 'memory' && pt.memAvailPct === undefined && typeof parsed.usedPct === 'number') {
+    pt.memAvailPct = Number((100 - parsed.usedPct).toFixed(1))
+  }
+  return pt
+}
+
+export function computeGaps(
+  timestamps: number[],
+  fromTs: number,
+  toTs: number,
+  maxGapSec: number
+): [number, number][] {
+  if (toTs <= fromTs) return []
+  if (timestamps.length === 0) return [[fromTs, toTs]]
+  const gaps: [number, number][] = []
+  let cursor = fromTs
+  for (const ts of timestamps) {
+    if (ts < fromTs) continue
+    if (ts > toTs) break
+    if (ts - cursor > maxGapSec) {
+      gaps.push([cursor, ts])
+    }
+    cursor = Math.max(cursor, ts)
+  }
+  if (toTs - cursor > maxGapSec) {
+    gaps.push([cursor, toTs])
+  }
+  return gaps
+}
+
+function summarizeFacts(signal: string, facts: Record<string, unknown>): string {
+  if (signal.startsWith('disk:')) {
+    const pct = facts.usedPct
+    const thresh = facts.thresholdPct
+    if (typeof pct === 'number' && typeof thresh === 'number') {
+      return `${signal.slice(5)} 使用率 ${pct}%（阈值 ${thresh}%）`
+    }
+  }
+  if (signal === 'memory' && typeof facts.availPct === 'number') {
+    return `可用内存降至 ${facts.availPct}%`
+  }
+  if (signal === 'cpu' && typeof facts.loadPerCpu === 'number') {
+    return `15 分钟每核负载 ${facts.loadPerCpu}`
+  }
+  if (signal === 'systemd-failed' && typeof facts.count === 'number') {
+    return `检测到 ${facts.count} 个失败的 systemd 单元`
+  }
+  return `${signal} 状态异常`
+}
+
+function buildPendingChecks(signal: string): string[] {
+  if (signal.startsWith('disk:')) {
+    const mount = signal.slice(5)
+    return [
+      `检查 ${mount} 下增长最快的一级目录与日志归档`,
+      '确认备份保留策略与临时构建产物是否可清理'
+    ]
+  }
+  if (signal === 'systemd-failed') {
+    return ['查看失败单元的 journalctl 摘要', '确认是否需要人工修复并执行 systemctl reset-failed']
+  }
+  if (signal === 'memory' || signal === 'oom') {
+    return ['核查常驻进程内存占用趋势', '核查内核 dmesg OOM 记录']
+  }
+  return ['在运维会话中结合观测快照做只读排查']
+}
