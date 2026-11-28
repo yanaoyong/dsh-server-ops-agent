@@ -1,0 +1,987 @@
+import { useEffect, useMemo, useState } from 'react'
+import type {
+  BrowseEntry,
+  BrowseResponse,
+  Capability,
+  DiffResponse,
+  JobStatus,
+  RestorePreviewResponse,
+  SnapshotListResponse,
+  SnapshotSummary,
+  VaultDescriptor,
+  VaultStatusResponse
+} from '../../shared/protocol.js'
+import { DEFAULT_BROWSE_LIMIT } from '../../shared/protocol.js'
+import { invalidateBridgeQuery, useApi, useBridgeQuery, useDebouncedValue } from '../hooks.js'
+import {
+  formatBeijingDate,
+  formatBeijingDateTime,
+  formatBeijingFull,
+  formatBeijingTime,
+  formatBytes,
+  healthLabel
+} from '../format.js'
+
+export interface TimeMachineInitialData {
+  vaultStatus?: VaultStatusResponse
+  snapshotList?: SnapshotListResponse
+  browse?: BrowseResponse
+  diff?: DiffResponse
+  jobs?: JobStatus[]
+  restorePreview?: RestorePreviewResponse
+}
+
+export interface TimeMachineTabProps {
+  serverId: string
+  capabilities: Capability[]
+  initialData?: TimeMachineInitialData
+  onOpenAgent: (topic?: string) => void
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  local: '本地',
+  baidu: '百度网盘',
+  'google-drive': 'Google Drive',
+  s3: '对象存储',
+  rclone: '远端存储'
+}
+
+function groupSnapshotsByBeijingDate(snapshots: SnapshotSummary[]): Array<{ date: string; items: SnapshotSummary[] }> {
+  const map = new Map<string, SnapshotSummary[]>()
+  for (const snap of snapshots) {
+    const date = formatBeijingDate(snap.ts)
+    const list = map.get(date)
+    if (list) list.push(snap)
+    else map.set(date, [snap])
+  }
+  return [...map.entries()].map(([date, items]) => ({ date, items }))
+}
+
+function changeLabel(change?: string): string {
+  switch (change) {
+    case 'added':
+      return '新增'
+    case 'modified':
+      return '变更'
+    case 'deleted':
+      return '已删除'
+    default:
+      return ''
+  }
+}
+
+export function TimeMachineTab({
+  serverId,
+  capabilities,
+  initialData,
+  onOpenAgent
+}: TimeMachineTabProps) {
+  const api = useApi()
+  const hasBackupCap = capabilities.includes('backup')
+
+  const [selectedVaultId, setSelectedVaultId] = useState<string>('')
+  const [onlyVerifiedOffsite, setOnlyVerifiedOffsite] = useState(false)
+  const [selectedPoint, setSelectedPoint] = useState<string>(() => initialData?.browse?.point ?? initialData?.snapshotList?.snapshots[0]?.point ?? '')
+  const [currentPath, setCurrentPath] = useState<string>(() => initialData?.browse?.path ?? '')
+  const [searchText, setSearchText] = useState('')
+  const debouncedQuery = useDebouncedValue(searchText.trim(), 300)
+  const [onlyChanged, setOnlyChanged] = useState(false)
+  const [cursor, setCursor] = useState<string | undefined>(undefined)
+
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([])
+  const [restoreSourceVault, setRestoreSourceVault] = useState<string>('')
+  const [previewModal, setPreviewModal] = useState<RestorePreviewResponse | null>(null)
+  const [emergencyOpen, setEmergencyOpen] = useState(false)
+
+  const [activeJob, setActiveJob] = useState<JobStatus | null>(
+    () => initialData?.jobs?.find((j) => j.state === 'running' || j.state === 'queued') ?? null
+  )
+  const [actionBusy, setActionBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [copiedPath, setCopiedPath] = useState(false)
+
+  const vaultQuery = useBridgeQuery<VaultStatusResponse>(
+    hasBackupCap ? `vault:${serverId}` : null,
+    () => api.getVaultStatus(serverId),
+    { enabled: hasBackupCap, initialData: initialData?.vaultStatus, staleTimeMs: 30_000 }
+  )
+
+  const snapQuery = useBridgeQuery<SnapshotListResponse>(
+    hasBackupCap ? `snapshots:${serverId}:${selectedVaultId || 'all'}` : null,
+    () => api.getSnapshotList({ vaultId: selectedVaultId || undefined, limit: 60 }, serverId),
+    { enabled: hasBackupCap, initialData: initialData?.snapshotList, staleTimeMs: 30_000 }
+  )
+
+  const jobsQuery = useBridgeQuery<{ jobs: JobStatus[] }>(
+    hasBackupCap ? `jobs:${serverId}` : null,
+    () => api.getJobList({ limit: 20 }, serverId),
+    {
+      enabled: hasBackupCap,
+      initialData: initialData?.jobs ? { jobs: initialData.jobs } : undefined,
+      staleTimeMs: 10_000
+    }
+  )
+
+  const snapshots = snapQuery.data?.snapshots ?? []
+  const filteredSnapshots = useMemo(() => {
+    if (!onlyVerifiedOffsite) return snapshots
+    return snapshots.filter((s) =>
+      s.copies.some((c) => c.provider !== 'local' && c.state === 'ok' && Boolean(c.verifiedAt))
+    )
+  }, [snapshots, onlyVerifiedOffsite])
+
+  const effectivePoint =
+    selectedPoint && filteredSnapshots.some((s) => s.point === selectedPoint)
+      ? selectedPoint
+      : filteredSnapshots[0]?.point ?? ''
+
+  const currentSnapIndex = filteredSnapshots.findIndex((s) => s.point === effectivePoint)
+  const previousPoint =
+    currentSnapIndex >= 0 && currentSnapIndex + 1 < filteredSnapshots.length
+      ? filteredSnapshots[currentSnapIndex + 1].point
+      : undefined
+
+  const browseKey =
+    hasBackupCap && effectivePoint
+      ? `browse:${serverId}:${effectivePoint}:${currentPath}:${debouncedQuery}:${onlyChanged ? '1' : '0'}:${cursor ?? ''}:${selectedVaultId}`
+      : null
+
+  const browseQuery = useBridgeQuery<BrowseResponse>(
+    browseKey,
+    () =>
+      api.browseSnapshots(
+        {
+          point: effectivePoint,
+          path: currentPath,
+          query: debouncedQuery || undefined,
+          onlyChanged,
+          compareToPoint: onlyChanged ? previousPoint : undefined,
+          cursor,
+          limit: DEFAULT_BROWSE_LIMIT,
+          vaultId: selectedVaultId || undefined
+        },
+        serverId
+      ),
+    {
+      enabled: Boolean(browseKey),
+      initialData:
+        initialData?.browse &&
+        initialData.browse.point === effectivePoint &&
+        initialData.browse.path === currentPath &&
+        !debouncedQuery &&
+        !onlyChanged &&
+        !cursor
+          ? initialData.browse
+          : undefined,
+      staleTimeMs: 20_000
+    }
+  )
+
+  const diffQuery = useBridgeQuery<DiffResponse>(
+    hasBackupCap && onlyChanged && effectivePoint && previousPoint
+      ? `diff:${serverId}:${previousPoint}:${effectivePoint}:${currentPath}:${debouncedQuery}`
+      : null,
+    () =>
+      api.diffSnapshots(
+        {
+          fromPoint: previousPoint,
+          toPoint: effectivePoint,
+          pathPrefix: currentPath || undefined,
+          query: debouncedQuery || undefined,
+          limit: DEFAULT_BROWSE_LIMIT
+        },
+        serverId
+      ),
+    {
+      enabled: Boolean(hasBackupCap && onlyChanged && effectivePoint && previousPoint),
+      initialData: initialData?.diff,
+      staleTimeMs: 20_000
+    }
+  )
+
+  // Poll active job status until done/failed
+  useEffect(() => {
+    if (!activeJob || activeJob.state === 'done' || activeJob.state === 'failed') return
+    let live = true
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.getJobStatus(activeJob.jobId, serverId)
+        if (!live) return
+        setActiveJob(next)
+        if (next.state === 'done' || next.state === 'failed') {
+          invalidateBridgeQuery(`jobs:${serverId}`)
+          invalidateBridgeQuery(`vault:${serverId}`)
+          invalidateBridgeQuery(`snapshots:${serverId}`)
+          void jobsQuery.refetch()
+          void vaultQuery.refetch()
+          void snapQuery.refetch()
+        }
+      } catch {
+        // Keep polling gracefully on transient error
+      }
+    }, 1800)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [activeJob, api, serverId, jobsQuery, vaultQuery, snapQuery])
+
+  const allJobs = useMemo(() => {
+    const list = [...(jobsQuery.data?.jobs ?? [])]
+    if (activeJob && !list.some((j) => j.jobId === activeJob.jobId)) {
+      list.unshift(activeJob)
+    }
+    return list
+  }, [jobsQuery.data?.jobs, activeJob])
+
+  const hasUrgentJobs = allJobs.some((j) => j.state === 'running' || j.state === 'queued' || j.state === 'failed')
+  const [jobsDrawerOpen, setJobsDrawerOpen] = useState<boolean>(hasUrgentJobs)
+
+  useEffect(() => {
+    if (hasUrgentJobs) setJobsDrawerOpen(true)
+  }, [hasUrgentJobs])
+
+  // Empty state when backup capability is absent or disabled
+  if (!hasBackupCap || (vaultQuery.data && !vaultQuery.data.enabled)) {
+    return (
+      <section className="ops-empty-card">
+        <div className="ops-empty-icon" aria-hidden="true">⏱</div>
+        <h2>该主机尚未启用时间机器备份</h2>
+        <p className="ops-muted">
+          启用通用 <code className="ops-mono">restic</code> 加密备份后，即可按时间点浏览目录历史、比对跨天文件变更，并一键安全恢复到隔离目录（绝不覆盖原工作区）。
+        </p>
+        <div className="ops-empty-actions">
+          <button
+            type="button"
+            className="ops-btn ops-btn-info"
+            onClick={() => onOpenAgent('setup-restic-backup')}
+          >
+            由运维 Agent 引导配置 restic 备份
+          </button>
+        </div>
+      </section>
+    )
+  }
+
+  const vaults = vaultQuery.data?.vaults ?? []
+  const emergency = vaultQuery.data?.emergencyRecovery
+  const groupedSnapshots = groupSnapshotsByBeijingDate(filteredSnapshots)
+
+  // Merge deleted entries from diff when onlyChanged is active
+  const displayEntries: BrowseEntry[] = useMemo(() => {
+    if (onlyChanged && diffQuery.data) {
+      return diffQuery.data.entries.map((d) => ({
+        name: d.name,
+        path: d.path,
+        kind: d.kind,
+        size: d.afterSize ?? d.beforeSize,
+        mtime: d.afterMtime ?? d.beforeMtime,
+        change: d.change
+      }))
+    }
+    return browseQuery.data?.entries ?? []
+  }, [onlyChanged, diffQuery.data, browseQuery.data?.entries])
+
+  const metadataComplete = onlyChanged
+    ? diffQuery.data?.metadataComplete ?? true
+    : browseQuery.data?.metadataComplete ?? true
+  const isApproximate = browseQuery.data?.approximate ?? false
+
+  const breadcrumbs = currentPath ? currentPath.split('/') : []
+
+  function togglePathSelection(path: string) {
+    setSelectedPaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    )
+  }
+
+  async function handleSnapshotNow() {
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      const job = await api.triggerSnapshotNow(
+        { vaultId: selectedVaultId || vaults.find((v) => v.canCaptureNow)?.id },
+        serverId
+      )
+      setActiveJob(job)
+      setJobsDrawerOpen(true)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '触发即时快照失败')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function handleRetryVault(vault: VaultDescriptor) {
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      const job = await api.retryVault({ vaultId: vault.id }, serverId)
+      setActiveJob(job)
+      setJobsDrawerOpen(true)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `重试 ${vault.label} 失败`)
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function handlePreviewRestore() {
+    if (!effectivePoint || selectedPaths.length === 0) return
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      const preview = await api.previewRestore(
+        {
+          point: effectivePoint,
+          paths: selectedPaths,
+          vaultId: restoreSourceVault || selectedVaultId || vaults[0]?.id
+        },
+        serverId
+      )
+      setPreviewModal(preview)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '生成恢复预览失败')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!previewModal) return
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      const job = await api.executeRestore(
+        {
+          confirmToken: previewModal.confirmToken,
+          point: previewModal.point,
+          paths: previewModal.paths,
+          vaultId: previewModal.vaultId
+        },
+        serverId
+      )
+      setPreviewModal(null)
+      setSelectedPaths([])
+      setActiveJob(job)
+      setJobsDrawerOpen(true)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '提交恢复任务失败')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function copyRestoredDir(dir: string) {
+    try {
+      await navigator.clipboard.writeText(dir)
+      setCopiedPath(true)
+      setTimeout(() => setCopiedPath(false), 2000)
+    } catch {
+      setActionError('复制失败，请手动选中路径复制。')
+    }
+  }
+
+  const restoredDirectory =
+    activeJob?.state === 'done' && typeof activeJob.result?.directory === 'string'
+      ? activeJob.result.directory
+      : null
+
+  return (
+    <div className="ops-tab-stack">
+      {/* Top Vault Status Bar */}
+      <section className="ops-card ops-vault-bar">
+        <div className="ops-vault-bar-top">
+          <div className="ops-vault-pills" role="group" aria-label="备份仓库状态">
+            <button
+              type="button"
+              className={`ops-vault-chip ${selectedVaultId === '' ? 'is-selected' : ''}`}
+              onClick={() => setSelectedVaultId('')}
+            >
+              全部存储端 ({vaults.length})
+            </button>
+            {vaults.map((v) => (
+              <div
+                key={v.id}
+                className={`ops-vault-chip is-${v.status} ${selectedVaultId === v.id ? 'is-selected' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="ops-vault-chip-main"
+                  onClick={() => setSelectedVaultId(v.id === selectedVaultId ? '' : v.id)}
+                  title={v.lastError ?? `${PROVIDER_LABELS[v.provider] ?? v.provider} · ${v.snapshotCount} 个快照`}
+                >
+                  <span className={`ops-dot is-${v.status}`} />
+                  <strong>[{v.code}] {v.label}</strong>
+                  <span className="ops-caption">
+                    {v.lastSuccessAt ? formatBeijingDateTime(v.lastSuccessAt) : healthLabel(v.status)}
+                  </span>
+                </button>
+                {v.canRetry && v.status !== 'ok' && (
+                  <button
+                    type="button"
+                    className="ops-btn ops-btn-secondary ops-btn-xs"
+                    disabled={actionBusy}
+                    onClick={() => void handleRetryVault(v)}
+                  >
+                    重试
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="ops-vault-actions">
+            <button
+              type="button"
+              className="ops-btn ops-btn-primary ops-btn-sm"
+              disabled={actionBusy}
+              onClick={() => void handleSnapshotNow()}
+            >
+              立即创建快照
+            </button>
+            <button
+              type="button"
+              className="ops-btn ops-btn-secondary ops-btn-sm"
+              onClick={() => setEmergencyOpen(true)}
+            >
+              应急恢复指引
+            </button>
+          </div>
+        </div>
+
+        {/* Display any vault warning inline */}
+        {vaults.some((v) => v.lastError) && (
+          <div className="ops-vault-warnings">
+            {vaults
+              .filter((v) => v.lastError)
+              .map((v) => (
+                <div key={v.id} className="ops-caption is-text-warn">
+                  [{v.code}] {v.label}：{v.lastError}
+                </div>
+              ))}
+          </div>
+        )}
+
+        {/* Active Job Progress Strip */}
+        {activeJob && (
+          <div className={`ops-job-progress is-${activeJob.state}`}>
+            <div className="ops-job-progress-head">
+              <strong>
+                {activeJob.kind === 'restore'
+                  ? '恢复任务'
+                  : activeJob.kind === 'snapshot'
+                    ? '即时快照'
+                    : '备份重试'}{' '}
+                · {activeJob.state === 'done' ? '已完成' : activeJob.state === 'failed' ? '失败' : '执行中'}
+              </strong>
+              <span className="ops-caption ops-mono">{activeJob.jobId}</span>
+            </div>
+            {activeJob.progress?.message && <div className="ops-caption">{activeJob.progress.message}</div>}
+            {activeJob.error && <div className="ops-caption is-text-bad">{activeJob.error}</div>}
+            {activeJob.progress?.percent !== undefined && activeJob.state !== 'done' && (
+              <div className="ops-meter-track">
+                <div
+                  className="ops-meter-fill is-ok"
+                  style={{ width: `${Math.min(100, Math.max(0, activeJob.progress.percent))}%` }}
+                />
+              </div>
+            )}
+            {restoredDirectory && (
+              <div className="ops-restored-receipt">
+                <span className="ops-mono">{restoredDirectory}</span>
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-secondary ops-btn-xs"
+                  onClick={() => void copyRestoredDir(restoredDirectory)}
+                >
+                  {copiedPath ? '已复制路径' : '复制路径'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {actionError && (
+          <div className="ops-inline-alert is-bad" role="alert">
+            {actionError}
+          </div>
+        )}
+      </section>
+
+      {/* Dual-Pane Time Machine Browser */}
+      <section className="ops-tm-grid">
+        {/* Left Pane: Beijing Date-Grouped Snapshot Timeline */}
+        <aside className="ops-card ops-tm-timeline" aria-label="快照时间轴">
+          <div className="ops-tm-pane-head">
+            <h3>快照时间轴</h3>
+            <div className="ops-segmented" role="group" aria-label="快照筛选">
+              <button
+                type="button"
+                className={`ops-seg-btn ${!onlyVerifiedOffsite ? 'is-active' : ''}`}
+                aria-pressed={!onlyVerifiedOffsite}
+                onClick={() => setOnlyVerifiedOffsite(false)}
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                className={`ops-seg-btn ${onlyVerifiedOffsite ? 'is-active' : ''}`}
+                aria-pressed={onlyVerifiedOffsite}
+                onClick={() => setOnlyVerifiedOffsite(true)}
+              >
+                仅异地已验真
+              </button>
+            </div>
+          </div>
+
+          <div className="ops-timeline-scroll">
+            {groupedSnapshots.length === 0 ? (
+              <div className="ops-empty-inline">当前筛选条件下暂无快照</div>
+            ) : (
+              groupedSnapshots.map((group) => (
+                <div key={group.date} className="ops-timeline-group">
+                  <div className="ops-timeline-date">{group.date}（北京时间）</div>
+                  <div className="ops-timeline-items">
+                    {group.items.map((snap) => {
+                      const active = snap.point === effectivePoint
+                      return (
+                        <button
+                          key={snap.point}
+                          type="button"
+                          className={`ops-snap-item ${active ? 'is-active' : ''}`}
+                          onClick={() => {
+                            // Preserve currentPath when switching snapshot points
+                            setSelectedPoint(snap.point)
+                            setCursor(undefined)
+                            setSelectedPaths([])
+                          }}
+                        >
+                          <div className="ops-snap-top">
+                            <strong className="ops-tabular">{formatBeijingTime(snap.ts)}</strong>
+                            <div className="ops-snap-copies">
+                              {snap.copies.map((c) => (
+                                <span
+                                  key={c.vaultId}
+                                  className={`ops-copy-badge is-${c.state}`}
+                                  title={`${PROVIDER_LABELS[c.provider] ?? c.provider}：${c.state}`}
+                                >
+                                  {c.code}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          {snap.changeSummary && (
+                            <div className="ops-snap-changes ops-tabular">
+                              <span className="is-chg-added">+{snap.changeSummary.added}</span>
+                              <span className="is-chg-modified">~{snap.changeSummary.modified}</span>
+                              <span className="is-chg-deleted">-{snap.changeSummary.deleted}</span>
+                            </div>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+
+        {/* Right Pane: Structured File Browser */}
+        <div className="ops-card ops-tm-browser">
+          {/* Breadcrumbs + Search + Toggle + Agent CTA */}
+          <div className="ops-tm-toolbar">
+            <nav className="ops-breadcrumbs" aria-label="当前目录路径">
+              <button
+                type="button"
+                className={`ops-crumb ${currentPath === '' ? 'is-current' : ''}`}
+                onClick={() => {
+                  setCurrentPath('')
+                  setCursor(undefined)
+                }}
+              >
+                根目录
+              </button>
+              {breadcrumbs.map((seg, idx) => {
+                const segPath = breadcrumbs.slice(0, idx + 1).join('/')
+                const isLast = idx === breadcrumbs.length - 1
+                return (
+                  <span key={segPath} className="ops-crumb-wrap">
+                    <span className="ops-crumb-sep">/</span>
+                    <button
+                      type="button"
+                      className={`ops-crumb ${isLast ? 'is-current' : ''}`}
+                      onClick={() => {
+                        setCurrentPath(segPath)
+                        setCursor(undefined)
+                      }}
+                    >
+                      {seg}
+                    </button>
+                  </span>
+                )
+              })}
+            </nav>
+
+            <div className="ops-tm-controls">
+              <input
+                type="search"
+                className="ops-search-input"
+                value={searchText}
+                onChange={(e) => {
+                  setSearchText(e.target.value)
+                  setCursor(undefined)
+                }}
+                placeholder="按文件名筛选（300ms 防抖）…"
+                aria-label="按文件名筛选"
+              />
+              <label className="ops-toggle-label">
+                <input
+                  type="checkbox"
+                  checked={onlyChanged}
+                  onChange={(e) => {
+                    setOnlyChanged(e.target.checked)
+                    setCursor(undefined)
+                  }}
+                />
+                <span>仅看较上一快照变化</span>
+              </label>
+              <button
+                type="button"
+                className="ops-btn ops-btn-info ops-btn-sm"
+                onClick={() => onOpenAgent(`find-deleted:${currentPath}`)}
+              >
+                ✨ 让 Agent 跨天找误删
+              </button>
+            </div>
+          </div>
+
+          {/* Metadata Notice */}
+          {(!metadataComplete || isApproximate) && (
+            <div className="ops-tm-meta-note">
+              {!metadataComplete
+                ? '部分历史快照索引未包含完整文件大小与修改时间，已以「—」优雅占位。'
+                : '当前列表来自增量索引目录，大小与修改时间为近似值。'}
+            </div>
+          )}
+
+          {/* Structured CSS Grid File Table (Zero naked <ul><li>) */}
+          <div className="ops-file-table" role="table" aria-label="快照文件列表">
+            <div className="ops-file-row is-header" role="row">
+              <span className="ops-file-col-check" role="columnheader" aria-label="选择" />
+              <span className="ops-file-col-name" role="columnheader">名称</span>
+              <span className="ops-file-col-change" role="columnheader">变化</span>
+              <span className="ops-file-col-size" role="columnheader">大小</span>
+              <span className="ops-file-col-mtime" role="columnheader">修改时间</span>
+            </div>
+
+            {browseQuery.loading ? (
+              <div className="ops-empty-inline">正在读取快照目录…</div>
+            ) : displayEntries.length === 0 ? (
+              <div className="ops-empty-inline">
+                {onlyChanged ? '较上一快照无新增、变更或删除文件' : '该目录下暂无匹配文件'}
+              </div>
+            ) : (
+              displayEntries.map((entry) => {
+                const checked = selectedPaths.includes(entry.path)
+                const isDeleted = entry.change === 'deleted'
+                return (
+                  <div
+                    key={entry.path}
+                    role="row"
+                    className={`ops-file-row ${checked ? 'is-checked' : ''} ${isDeleted ? 'is-deleted' : ''}`}
+                  >
+                    <span className="ops-file-col-check" role="cell">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={isDeleted && onlyChanged}
+                        aria-label={`选择 ${entry.name}`}
+                        onChange={() => togglePathSelection(entry.path)}
+                      />
+                    </span>
+                    <span className="ops-file-col-name" role="cell">
+                      <span className="ops-file-icon" aria-hidden="true">
+                        {entry.kind === 'dir' ? '📁' : entry.kind === 'symlink' ? '🔗' : '📄'}
+                      </span>
+                      {entry.kind === 'dir' && !isDeleted ? (
+                        <button
+                          type="button"
+                          className="ops-file-dir-btn ops-truncate"
+                          onClick={() => {
+                            setCurrentPath(entry.path)
+                            setCursor(undefined)
+                            setSelectedPaths([])
+                          }}
+                        >
+                          {entry.name}
+                        </button>
+                      ) : (
+                        <span className="ops-truncate" title={entry.path}>
+                          {entry.name}
+                        </span>
+                      )}
+                    </span>
+                    <span className="ops-file-col-change" role="cell">
+                      {entry.change && entry.change !== 'unchanged' ? (
+                        <span className={`ops-change-pill is-${entry.change}`}>
+                          {changeLabel(entry.change)}
+                        </span>
+                      ) : (
+                        <span className="ops-caption">—</span>
+                      )}
+                    </span>
+                    <span
+                      className="ops-file-col-size ops-tabular"
+                      role="cell"
+                      title={metadataComplete ? undefined : '索引元数据未完整'}
+                    >
+                      {entry.kind === 'dir'
+                        ? '—'
+                        : metadataComplete && entry.size !== undefined
+                          ? formatBytes(entry.size)
+                          : '—'}
+                    </span>
+                    <span
+                      className="ops-file-col-mtime ops-tabular"
+                      role="cell"
+                      title={metadataComplete ? undefined : '索引元数据未完整'}
+                    >
+                      {metadataComplete && entry.mtime ? formatBeijingDateTime(entry.mtime) : '—'}
+                    </span>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {/* Pagination Footer */}
+          {browseQuery.data && (browseQuery.data.nextCursor || browseQuery.data.totalCount !== undefined) && (
+            <div className="ops-table-footer">
+              <span className="ops-caption ops-tabular">
+                当前显示 {displayEntries.length} 项
+                {browseQuery.data.totalCount !== undefined ? ` / 共 ${browseQuery.data.totalCount} 项` : ''}
+                （每页上限 {DEFAULT_BROWSE_LIMIT} 条）
+              </span>
+              {browseQuery.data.nextCursor && (
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-secondary ops-btn-xs"
+                  onClick={() => setCursor(browseQuery.data?.nextCursor ?? undefined)}
+                >
+                  加载下一页
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Floating Safe Restore Bar */}
+          {selectedPaths.length > 0 && (
+            <div className="ops-restore-bar" role="region" aria-label="安全恢复操作条">
+              <div className="ops-restore-bar-left">
+                <strong>已勾选 {selectedPaths.length} 项</strong>
+                <select
+                  aria-label="选择恢复来源"
+                  value={restoreSourceVault}
+                  onChange={(e) => setRestoreSourceVault(e.target.value)}
+                >
+                  <option value="">自动优先（本地优先）</option>
+                  {vaults.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      [{v.code}] {v.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="ops-restore-bar-right">
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-ghost ops-btn-sm"
+                  onClick={() => setSelectedPaths([])}
+                >
+                  取消选择
+                </button>
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-primary ops-btn-sm"
+                  disabled={actionBusy}
+                  onClick={() => void handlePreviewRestore()}
+                >
+                  确认恢复到新目录
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Bottom Collapsible Restore & Job History Drawer */}
+      <section className="ops-card ops-jobs-drawer">
+        <button
+          type="button"
+          className="ops-jobs-toggle"
+          aria-expanded={jobsDrawerOpen}
+          onClick={() => setJobsDrawerOpen((v) => !v)}
+        >
+          <span>
+            <strong>恢复与备份任务记录</strong>
+            <span className="ops-caption ops-sep">
+              共 {allJobs.length} 条{hasUrgentJobs ? ' · 有进行中或异常任务' : ''}
+            </span>
+          </span>
+          <span className="ops-caption">{jobsDrawerOpen ? '收起 ▲' : '展开 ▾'}</span>
+        </button>
+
+        {jobsDrawerOpen && (
+          <div className="ops-jobs-list">
+            {allJobs.length === 0 ? (
+              <div className="ops-caption">暂无近期备份或恢复任务记录。</div>
+            ) : (
+              allJobs.map((job) => (
+                <div key={job.jobId} className="ops-job-row">
+                  <div className="ops-job-row-main">
+                    <span
+                      className={`ops-dot is-${job.state === 'done' ? 'ok' : job.state === 'failed' ? 'bad' : 'warn'}`}
+                    />
+                    <span className="ops-mono">{job.jobId}</span>
+                    <span className="ops-pill is-idle">{job.kind}</span>
+                    {job.progress?.message && <span className="ops-caption">{job.progress.message}</span>}
+                    {job.error && <span className="ops-caption is-text-bad">{job.error}</span>}
+                  </div>
+                  <div className="ops-job-row-right ops-tabular">
+                    <span className="ops-caption">{formatBeijingFull(job.createdAt)}</span>
+                    <span
+                      className={`ops-pill is-${job.state === 'done' ? 'ok' : job.state === 'failed' ? 'bad' : 'warn'}`}
+                    >
+                      {job.state === 'running' && job.progress?.percent !== undefined
+                        ? `${job.progress.percent}%`
+                        : job.state}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Restore Secondary Confirmation Modal */}
+      {previewModal && (
+        <div className="ops-modal-backdrop" role="presentation" onClick={() => setPreviewModal(null)}>
+          <div
+            className="ops-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认安全恢复到隔离目录"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ops-modal-head">
+              <h3>确认恢复到全新隔离目录</h3>
+              <button type="button" className="ops-icon-btn" onClick={() => setPreviewModal(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="ops-modal-body">
+              <div className="ops-inline-alert is-ok">
+                安全承诺：仅恢复到全新隔离目录，绝不覆盖当前工作区中的任何原文件。
+              </div>
+              <dl className="ops-preview-dl">
+                <dt>恢复来源</dt>
+                <dd>{previewModal.sourceLabel}</dd>
+                <dt>隔离目标目录</dt>
+                <dd className="ops-mono">{previewModal.directory}</dd>
+                <dt>空间预检</dt>
+                <dd className="ops-tabular">
+                  {previewModal.spaceCheckPassed ? '通过' : '空间不足'}
+                  {previewModal.availableSpaceBytes !== null && `（剩余 ${formatBytes(previewModal.availableSpaceBytes)}）`}
+                </dd>
+              </dl>
+              <div className="ops-preview-paths">
+                <div className="ops-caption">待恢复路径（共 {previewModal.paths.length} 项）：</div>
+                <ul>
+                  {previewModal.paths.map((p) => (
+                    <li key={p} className="ops-mono">
+                      {p}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              {previewModal.warnings.map((w, i) => (
+                <p key={i} className="ops-caption is-text-warn">
+                  {w}
+                </p>
+              ))}
+            </div>
+            <div className="ops-modal-foot">
+              <button type="button" className="ops-btn ops-btn-ghost" onClick={() => setPreviewModal(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="ops-btn ops-btn-primary"
+                disabled={actionBusy || !previewModal.spaceCheckPassed}
+                onClick={() => void handleConfirmRestore()}
+              >
+                {actionBusy ? '提交恢复任务…' : '确认提交恢复'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Emergency Offline Recovery Drawer */}
+      {emergencyOpen && emergency && (
+        <div className="ops-drawer-backdrop" role="presentation" onClick={() => setEmergencyOpen(false)}>
+          <aside
+            className="ops-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="脱机应急恢复指引"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ops-drawer-head">
+              <h2>脱机应急恢复指引</h2>
+              <button type="button" className="ops-icon-btn" onClick={() => setEmergencyOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <div className="ops-drawer-body">
+              <div className="ops-inline-alert is-ok">
+                零密钥明文承诺：本指引仅展示仓库位置与脱机步骤，绝不包含或存储任何解密口令。
+              </div>
+              <section className="ops-drawer-section">
+                <h3>仓库位置核对清单</h3>
+                <div className="ops-server-list">
+                  {emergency.repoLocations.map((loc) => (
+                    <div key={loc.id} className="ops-server-item">
+                      <div className="ops-server-meta">
+                        <strong>{PROVIDER_LABELS[loc.provider] ?? loc.provider}</strong>
+                        <span className="ops-mono ops-caption">{loc.locatorHint}</span>
+                      </div>
+                      <span className="ops-pill is-ok">{loc.encrypted ? '已加密' : '未加密'}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+              <section className="ops-drawer-section">
+                <h3>脱机恢复步骤</h3>
+                <pre className="ops-pre-block">{emergency.instructionsMarkdown}</pre>
+              </section>
+              {emergency.notes.length > 0 && (
+                <section className="ops-drawer-section">
+                  <h3>注意事项</h3>
+                  <ul className="ops-bullet-list">
+                    {emergency.notes.map((n, i) => (
+                      <li key={i}>{n}</li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
+  )
+}
