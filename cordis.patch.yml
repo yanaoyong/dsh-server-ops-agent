@@ -7,6 +7,6 @@
       config:
         id: server-ops-chat
         name: 运维 Agent
-        description: 使用主机采样进行只读排查
+        description: 使用主机观测、备份时间机器与受控恢复/部署工具协助运维
         plugins:
           - name: 'dsh-server-ops-agent/workspace-tool'
