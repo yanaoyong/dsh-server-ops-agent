@@ -1,33 +1,69 @@
-# DSH 服务器运维插件公开分发方案
+# DSH 服务器运维插件公开分发方案（`v0.4.0-beta.1`）
 
-首版采用 **npm 分发 DSH 插件、GitHub Releases 分发 Linux 服务、DSH 索引用于发现**。两端产物使用同一版本号，Linux 服务通过既有 SSH 连接接入。公开预览以通用 Linux 巡检、日报、事件证据和 DSH 原生运维会话为范围。
+本插件采用 **单 npm 包分发 DSH 插件、GitHub Releases 分发同版本离线包与 Linux 服务端包、公开 `index.json` 用于 DSH 发现**。两端产物严格绑定同一版本号与 `protocolVersion: 1`，零公网端口，完全复用已有 SSH 通道。
 
-## 安装与首次连接
+---
 
-| 用户操作 | 插件或安装器的行为 |
+## 一、构建产物与包边界
+
+单一仓库（`dsh-server-ops-agent`）通过 `tsdown` 构建出 4 个明确入口，且 Linux 服务端发行包保持零外部 npm 依赖、严格小于 **1 MiB**：
+
+| 产物 | 目标运行时 | 职责 |
+| --- | --- | --- |
+| `dist/plugin.js` | DSH Node 宿主 | 注册 `/server-operations/api` 路由、SSH 连接复用（5min 空闲回收）、KV 快照缓存与部署引擎 |
+| `dist/workspace-tool.js` | DSH 原生会话 | 注册 13 个授权运维工具（观测 1 + 备份 6 + 恢复 3 + 部署 3），按工作区动态绑定主机 |
+| `dist/client.js` | DSH Webview（`--dsw-alias-*`） | 注册侧栏入口与 3 Tab 工作台（总览 / 时间机器 / 动态与日报）+ 空态引导与设置抽屉 |
+| `generated/linux-release.tgz` | Linux ARM64 / x86_64 | 内嵌 `server.js`、`install-linux.sh`、`dsh-server-ops`、`job-runner.py`、`catalog-export.py`、`systemd` 单元与只读探针（`< 1 MiB`） |
+
+`package.json` 通过以下字段声明 DSH 兼容性与加载入口：
+- `engines.dsh`: `>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`
+- `dsh.bundle.patch`: `./cordis.patch.yml`（同时注入工作台插件与 `server-ops-chat` 运维 Agent 预设）
+- `dsh.client`: `{ platform: "web", immediately: true, inject: [...] }`
+- `dsh.compatibility.dshReleases`: 声明各 RC / 正式版兼容状态，并与 `index.json` 保持同步
+
+---
+
+## 二、安装与首次连接流程
+
+| 阶段 | 插件 / 服务端行为 |
 | --- | --- |
-| 在 DSH 查找并安装插件 | npm 产物包含前端、服务端适配层和 SSH 客户端。包声明已验证的 DSH 版本。 |
-| 配置 SSH | 使用现有 SSH 身份并核对主机指纹。插件读取服务器服务状态、版本和能力。 |
-| 确认首次部署 | 插件展示目标服务器、版本及所需权限。具备权限时，通过 SSH 上传匹配版本的安装包，校验发行包并运行固定安装入口。安装器初始化 systemd 服务和读取权限。如果账号权限不足，界面提供管理员可以执行的命令。 |
-| 打开值班页 | 安装成功后重新建立 SSH 连接，显示首条容量采样、服务器本机 SSH 状态和最近一次 DSH 同步时间。用户可打开本机事件或原生会话。 |
+| 1. 发现与安装 | 从 DSH 插件市场（`dsh-server-ops-agent@beta`）、公开索引 `index.json` 或 GitHub Release 离线 `.tgz` 安装。 |
+| 2. 指纹校验与只读探测 | 核对管理员提供的 SHA-256 主机指纹，探测目标 Linux 的架构、`systemd`、Node 22 兼容性、挂载点与 `restic` 状态（也可在原生会话通过 `deploy_probe` 完成）。 |
+| 3. 确认并部署 | 在界面或通过 `deploy_install` 真人确认卡明确展示指纹、Node 22 LTS 自拉需求、权限组（`server-ops-read` / `server-ops-admin`）与只读 `profile.yaml` 范围；确认后上传内置同版 Linux 包、校验 SHA-256、启动权限三分服务并自动重连 SSH。 |
+| 4. 日常运维与恢复 | 桌面端以 <500ms KV 缓存呈现总览，通过双 Unix Socket 区分只读与管理操作；所有恢复强制落入隔离目录，绝不覆盖原文件。 |
 
-预编译的 Linux 安装包在 Release 页面提供离线下载。安装器检查架构和依赖，在缺少兼容 Node 时使用服务专用运行时，重复安装沿用原账本。升级失败时恢复旧版本和启动配置，并复验固定入口。
+---
 
-## 发布渠道与版本
+## 三、架构不变量与 V2 边界
 
-1. 源码仓库保存公开代码、兼容矩阵、安装文档和变更记录。包使用 `dsh.bundle.patch` 和 `engines.dsh` 声明。 [DSH 打包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
-2. 从一个版本标签构建 DSH npm 包、支持架构的 Linux 安装包和 SHA-256 清单。先把同版本两端产物上传 GitHub 预发布，再将已验收的插件 tarball 发布到 npm 的 `beta` 标签。 [GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) · [npm 分发标签](https://docs.npmjs.com/cli/v11/commands/npm-dist-tag/)
-3. npm 可安装性验证通过后，将精确版本加入 DSH 的公开插件索引。社区用户也可在「添加插件」中按包名安装。 [DSH 插件索引规范](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)
+1. **DSH 关闭行为不变**：DSH 退出或离线不影响 Linux 服务端采样、纯函数 07:00 日报与定时备份，桌面端零常驻守护进程。
+2. **界面清单封闭**：严格收敛在「总览 / 时间机器 / 动态与日报」3 个核心 Tab 与设置抽屉，对话交互统一走 DSH 原生工作区。
+3. **不做清单（V2 范围）**：不做自动自愈执行引擎、不做服务端 LLM 归因、不在 `profile.yaml` 中允许未知键或密钥、不在 V1 扩展除 `restic` 一等引擎与只读历史归档适配之外的新备份栈。
 
-## 社区插件参考
+---
 
-- **dsh-context** 的版本页提供 npm 安装、更新入口和版本说明。每个服务器运维 Release 也把两端安装指引、兼容范围和变更放在一起。 [dsh-context Releases](https://github.com/bowenliang123/dsh-context/releases)
-- **dsh-lark** 的安装与配置在 DSH 内完成，其发布流程把验证、打包和 npm 分发关联到 GitHub Release。服务器运维插件沿用一个标签和可追溯产物，后续可用 npm Trusted Publishing。 [dsh-lark](https://github.com/sugarforever/dsh-lark#版本与发布) · [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
-- **开放插件市场** 提供 DSH 社区发现入口。公开包先支持按包名直接安装，再进入索引。 [开放插件市场](https://github.com/polang233/dsh-plugin-index)
+## 四、发布渠道与版本流程
 
-## 首版发布验收
+1. **源码与索引仓库**：维护公开源码、兼容矩阵、安装文档与 DSH 公开插件索引 [index.json](https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json)。 [DSH 打包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [DSH 插件索引规范](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)
+2. **单标签双产物发布**：从版本标签（如 `v0.4.0-beta.1`）一次构建：
+   - DSH 插件包：`dsh-server-ops-agent-<version>.tgz`
+   - Linux 服务端包：`server-ops-agent-linux-<version>.tgz`（与插件内嵌 `generated/linux-release.tgz` 逐字节一致）
+   - 校验文件：`SHA256SUMS`
+   三份产物同步上传至 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases)（`--prerelease` 对应 `beta`），再将插件包发布至 npm `beta` 标签（`npm publish --tag beta --access public`）。
+3. **索引更新**：在版本验证完成后更新仓库根目录 `index.json` 的 `versions` 列表、兼容范围与发布时间戳。
 
-- 用干净 DSH 配置和新 Linux 完成首次安装，确认可配置 SSH、看到真实采样并打开原生会话。
-- 复验普通账号权限不足的指引、主机指纹不符、重复安装、断线恢复和服务升级失败回滚。
-- 对实际 GitHub 附件和 npm tarball 检查文件白名单、许可和校验值。演示仅使用隔离环境与合成数据。源码、包、日志和截图排除真实连接信息、凭据、内部路径和账本。
-- 从公开 npm 安装指定版本，从公开索引核对发现结果和安装来源，记录已验证的 DSH 与 Linux 版本。
+---
+
+## 五、公开脱敏与发布验收清单
+
+每次发布前必须全部通过以下核验：
+
+- **构建与测试全绿**：`corepack pnpm typecheck && corepack pnpm run build && corepack pnpm run pack:linux && corepack pnpm test` 零失败。
+- **三层脱敏审计（0 命中）**：
+  1. 公开仓库工作树及发布 diff 零私人主机名、私人域名/IP、本机绝对路径与凭据残留；
+  2. 解压 `dsh-server-ops-agent-<version>.tgz` 逐文件扫描零敏感词、无测试文件、无私钥/凭据；
+  3. 解压 `server-ops-agent-linux-<version>.tgz` 逐文件扫描零敏感词，且体积严格 `< 1 MiB`。
+- **干净环境实测验收**：
+  - 在独立隔离临时目录从打包产物 `.tgz` 解压校验 `package.json` 声明、`cordis.patch.yml`、Node 22 ESM 加载 `dist/plugin.js` 与 `dist/workspace-tool.js`（确认 13 个工具与 `/server-operations/api` 路由注册）；
+  - 在隔离 VM 沙箱内通过 `window.__ModuleLoader__.load` 加载 `dist/client.js`，验证 `main` / `sidebar.panellist` 注册及无主机空态 `OnboardingView` 零报错渲染；
+  - 端到端验证双 Unix Socket 权限边界、只读/管理动词路由、`restic` 通用目录索引与 `job-runner.py` 隔离目录恢复校验。

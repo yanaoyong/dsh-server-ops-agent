@@ -554,16 +554,13 @@ describe('Workspace tools: guard, restrict, and 4 tool groups', () => {
     expect(wsStatus).toMatchObject({ installed: true, active: true, serverId: 'srv-node-a' })
   })
 
-  it('contains zero private hardcoded identifiers across all src/plugin/** files', () => {
+  it('contains zero private hardcoded identifiers or legacy shims across all src/plugin/** files', () => {
     const forbidden = [
-      /\bvps-01\b/i,
-      /\bcodeg2\b/i,
-      /\bweb-deck-static\b/i,
-      /\bp04\b/i,
-      /\bmac-pilot\b/i,
       /\blegacyLocal\b/,
-      /\bMyCloudServer\b/i,
-      /prepareEventWorkspace/
+      /prepareEventWorkspace/,
+      /\/Users\/[A-Za-z0-9._-]+\/Library\//,
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+      /\bsk-[A-Za-z0-9]{20,}\b/
     ]
 
     function walk(dir: string): string[] {

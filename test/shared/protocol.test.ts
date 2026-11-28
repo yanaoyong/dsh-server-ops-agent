@@ -326,7 +326,7 @@ describe('UI scenario fixtures integrity', () => {
     expect(Object.keys(UI_FIXTURES)).toEqual(expectedIds)
 
     const serialized = JSON.stringify(UI_FIXTURES)
-    expect(serialized).not.toMatch(/MyCloudServer|codeg2|appnode|nightwarden|yanaoyong/i)
+    expect(serialized).not.toMatch(/\/Users\/|\/home\/[a-z]+\/\.ssh|PRIVATE KEY|-----BEGIN/i)
 
     for (const id of expectedIds) {
       const fx = UI_FIXTURES[id]

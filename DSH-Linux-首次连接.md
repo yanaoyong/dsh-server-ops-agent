@@ -1,33 +1,95 @@
-# 在 DSH 连接 Linux
+# 在 DSH 连接并部署 Linux 服务器（`v0.4.0-beta.1`）
 
-公开 beta 为 `0.3.0-beta.1`。DSH 兼容版本为 `0.2.2-rc.5`。Linux 需要 systemd、OpenSSH、Python 3、`flock`、`ss` 及可运行 Node.js 的 glibc 环境。安装器接受 Linux ARM64 与 x64。两端使用同一个发行版本。
+本指南适用于公开 beta `0.4.0-beta.1`。
 
-## 使用 DSH 安装
+- **DSH 兼容范围**：`>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`（已在 `0.2.2-rc.5` 验收）。
+- **Linux 服务端要求**：`systemd`、OpenSSH、Python 3、`flock`、`tar`、`sha256sum` 及可运行 Node.js 22 的 glibc 环境（支持 Linux `arm64` 与 `x86_64`）。两端保持相同版本号。
 
-在 DSH 添加插件 `dsh-server-ops-agent@0.3.0-beta.1`。使用 GitHub 预发布中的插件包离线安装时，将下载路径传给 DSH CLI。
+---
+
+## 一、在 DSH 安装插件
+
+任选以下一种方式安装 `dsh-server-ops-agent`：
+
+1. **通过插件市场 / 包名安装**：在 DSH 添加 `dsh-server-ops-agent@beta`。
+2. **通过公开插件索引安装**：在 DSH 启用「自定义插件索引」，添加：
+   ```text
+   https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json
+   ```
+3. **通过 GitHub Release 离线 `.tgz` 安装**：从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.4.0-beta.1.tgz` 并核对 `SHA256SUMS` 后运行：
+   ```sh
+   dsh plugin --profile <你的profile> add "file:/path/to/dsh-server-ops-agent-0.4.0-beta.1.tgz" --offline
+   ```
+
+---
+
+## 二、首次连接与 Agent 引导部署
+
+### 方式 A：在「服务器运维」界面直接连接 / 部署
+1. 打开侧栏「服务器运维」，在空态引导页或设置抽屉填写 SSH 主机地址、端口、用户名，以及服务器管理员核对过的 `SHA256:...` 主机指纹（可先在服务器执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 获取）。
+2. SSH 私钥可填写本机未加密私钥绝对路径；留空时插件会自动尝试 SSH Agent 及默认私钥（私钥始终保留在 DSH 宿主，不上传至服务器）。
+3. 点击「验证并连接」：
+   - 若服务器已安装同版守护进程，将直接接入并展示「总览 / 时间机器 / 动态与日报」3 个 Tab；
+   - 若尚未部署且当前 SSH 账号具备 root 或免密 `sudo`，确认目标主机、版本与权限组后即可一键上传内置校验包、完成安装并自动重连 SSH；
+   - 若为普通无 `sudo` 账号，页面会给出可直接交由管理员执行的标准安装命令。
+
+### 方式 B：通过原生运维会话的 3 个部署工具引导安装
+你也可以在 DSH 原生运维会话中直接让 Agent 协助接入新服务器：
+1. **`deploy_probe`**：只读探测目标 Linux 的发行版、架构、`systemd`、Node 版本、Docker、挂载点、`restic` 与 `sudo` 能力；首次未传指纹时会先探测并返回 `SHA256:...` 主机指纹供你核对。
+2. **`deploy_install`**：弹出 DSH 真人确认卡，逐项列出主机指纹、是否需要自拉官方 Node 22 LTS、授予的用户组与初始只读 `/etc/server-ops-agent/profile.yaml` 挂载点范围；仅在你点击「确认安装」后上传安装包、执行部署并强制重连 SSH 使新用户组生效。
+3. **`deploy_status`**：随时复核目标主机的守护进程、`read.sock`/`admin.sock` 与 root 任务执行器就绪态。
+
+---
+
+## 三、手工离线安装、升级与回滚
+
+从 GitHub Release 下载 `server-ops-agent-linux-0.4.0-beta.1.tgz` 与 `SHA256SUMS`，核对 SHA-256 校验值后解压至服务器临时目录：
 
 ```sh
-dsh plugin --profile ops-workbench add "file:/path/to/dsh-server-ops-agent-0.3.0-beta.1.tgz" --offline
-```
+sha256sum -c SHA256SUMS --ignore-missing
+mkdir -p /tmp/server-ops-release && tar -xzf server-ops-agent-linux-0.4.0-beta.1.tgz -C /tmp/server-ops-release
+cd /tmp/server-ops-release
 
-1. 打开侧栏的「服务器运维」，填写 SSH 主机、端口和用户。使用服务器管理员核对过的 SHA256 主机指纹。
-2. 选择「验证并连接」。已有服务会直接连接。首次部署时，有 root 或免密 sudo 的账号可在核对目标与版本后选择「确认部署并连接」。普通账号可将页面上的命令交给管理员。
-3. DSH 在 SSH 会话中上传并校验内置的同版发行包。安装后会重新连接，让 SSH 用户取得运维读取组权限。值班页显示真实容量采样、本机 SSH 服务状态和最近同步时间。「运维 Agent」可打开绑定该主机的原生会话。
-
-SSH 私钥可使用本机未加密私钥的绝对路径。留空时，插件尝试 SSH agent 及默认私钥。加密私钥可先加入 SSH agent。私钥保留在 DSH 宿主。
-
-## 手工安装与升级
-
-从 GitHub 预发布下载 `server-ops-agent-linux-0.3.0-beta.1.tgz` 和 `SHA256SUMS`。核对该文件的 SHA-256 后解压。服务器上执行以下命令，将 `opslogin` 替换为实际 SSH 用户。
-
-```sh
+# 1. 首次安装
 sudo sh install-linux.sh install
+
+# 2. 按需授予 SSH 登录用户权限组（将 opslogin 替换为实际 SSH 用户名；root 无需授组）
 sudo usermod -aG server-ops-read -- opslogin
+# 若需要从 DSH 触发立即快照、远端重试与隔离目录恢复，再授予管理组：
+sudo usermod -aG server-ops-admin -- opslogin
+
+# 3. 查看主机指纹供 DSH 连接核对
 sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-已安装旧版本时，使用新版安装包中的 `sudo sh install-linux.sh upgrade`。安装器在升级失败时恢复旧版本、systemd 单元与 SSH 入口，并复查原服务。重复执行同版 `install` 会沿用现有安装与 SQLite 账本。使用 `start` 或 `stop` 启动或停止服务。
+> 授予新用户组后，须**断开并重新建立 SSH 连接**才能生效。团队协作场景下，可为只读值班成员仅授予 `server-ops-read`，管理员授予 `server-ops-read` + `server-ops-admin`。
 
-安装器优先使用带 SQLite 的 Node.js 22.13 或新版，否则在专用目录安装通过 SHA-256 校验的官方 Node.js 22.23.5。离线安装可以预装兼容 Node，或将对应架构的 [官方 Node.js tar.xz](https://nodejs.org/dist/v22.23.5/) 放到安装器旁边。安装器不会更改系统默认 Node。
+### 常用维护命令
+- **升级**：`sudo sh install-linux.sh upgrade`（自动备份旧版本、`systemd` 单元与 `/usr/local/bin/dsh-server-ops`；若新版本健康检查失败，自动回滚至升级前状态，原 SQLite 账本与 DSH 工作区保持不变）。
+- **回滚**：`sudo sh install-linux.sh rollback`（原子切回 `/opt/server-ops-agent/previous` 并校验就绪态）。
+- **启停 / 卸载**：`sudo sh install-linux.sh start | stop | uninstall`（卸载保留 `/var/lib/server-ops-agent` 与 `/etc/server-ops-agent` 数据目录）。
 
-服务账户为 `server-ops`，账本目录为 `/var/lib/server-ops-agent`，SSH 入口为 `/usr/local/bin/dsh-server-ops`。可在 `/etc/server-ops-agent.conf` 设置 `SERVER_OPS_HOST_ID` 和 `SERVER_OPS_SSH_PORT`。默认观察服务器本地的 SSH 端口 22。更改配置后运行 `sudo systemctl restart server-ops-agent`。升级后 DSH 会继续使用已登记的服务器标识和工作区。
+---
+
+## 四、运行时、安全边界与 `restic` 备份配置
+
+### 1. Node.js 22 运行时（零污染系统环境）
+安装器优先复用系统全局可用的带 `node:sqlite` 的 Node.js `>=22.13`（自动忽略 `/root/` 或 `/home/` 下的 `nvm` 路径以避免被 `ProtectHome=true` 拦截）。若系统未安装兼容 Node，安装器会在 `/opt/server-ops-agent/node` 按固定 SHA-256 下载校验官方 **Node.js 22.23.5 LTS**。离线服务器可将对应架构的 [官方 Node.js tar.xz](https://nodejs.org/dist/v22.23.5/) 提前放到 `install-linux.sh` 同目录下。
+
+### 2. 权限三分与关键路径
+| 路径 / 单元 | 权限 / 属主 | 职责与安全边界 |
+| --- | --- | --- |
+| `/usr/local/bin/dsh-server-ops` | `0755 root:root` | SSH 唯一执行入口，按动词转发至 `read.sock` 或 `admin.sock` |
+| `server-ops-agent.service` | `User=server-ops` | 低权限守护进程（`ProtectSystem=strict`、`NoNewPrivileges`），60s 采样、SQLite WAL、07:00 纯函数早报，**永不接触备份密钥** |
+| `server-ops-jobs.path` / `.service` | `root` (`oneshot`) | 监控 `/var/lib/server-ops-agent/jobs/` 中 `0600` 任务文件，校验 `O_NOFOLLOW`、UID 与白名单动词后执行快照/重试/隔离恢复 |
+| `server-ops-catalog-export.timer` | `root` (`oneshot`) | 定期导出备份快照只读目录索引至 `/var/lib/server-ops-agent/catalog/` |
+| `/etc/server-ops-agent/profile.yaml` | `0644 root:root` | 只读监测配置（挂载点阈值、容器、HTTP 探针、日报时区与备份库元数据路径）；拒绝未知键、自动修复键与凭据键 |
+| `/etc/server-ops-agent/vaults.d/` | `0700 root:root` | 仅 root 可读的备份库凭据/环境配置目录，`server-ops` 守护进程无权访问 |
+| `/var/lib/server-ops-agent/restores/` | `0750 root:server-ops-read` | 所有恢复任务强制落盘至 `<jobId>/files` 隔离目录，绝不覆盖原工作区文件 |
+
+### 3. 配置 `restic` 一等时间机器
+1. 参考安装目录内的 `profile.example.yaml`，在 `/etc/server-ops-agent/profile.yaml` 的 `vaults:` 中声明本地与远端 `restic` 备份库元数据（不写入任何密码或 Token）。
+2. 将 `restic` 仓库路径与密码文件配置在仅 root 可读的 `/etc/server-ops-agent/vaults.d/<vaultId>.json`（`chmod 0600`），并确保主机已安装 `restic`（兼容 `0.12+` v1 与 v2 仓库，插件绝不自动触发 `migrate upgrade_repo_v2`）。
+3. 修改配置后运行 `sudo systemctl restart server-ops-agent`，并可手动执行一次 `sudo systemctl start server-ops-catalog-export.service` 立即刷新时间机器快照索引。
+
+> **架构不变量提醒**：关闭 DSH 桌面端不会中断服务器采样、07:00 日报或定时备份；所有恢复均写入独立隔离目录，需人工核对后再决定是否合回业务目录。

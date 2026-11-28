@@ -9,6 +9,21 @@
     "url": "git+https://github.com/yanaoyong/dsh-server-ops-agent.git"
   },
   "homepage": "https://github.com/yanaoyong/dsh-server-ops-agent",
+  "bugs": {
+    "url": "https://github.com/yanaoyong/dsh-server-ops-agent/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "linux",
+    "server-ops",
+    "monitoring",
+    "restic",
+    "backup",
+    "ssh",
+    "systemd"
+  ],
   "engines": {
     "node": ">=22.13",
     "dsh": ">=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1"
@@ -65,7 +80,8 @@
         "0.2.0-rc.2+": "compatible",
         "0.2.1-rc.2+": "compatible",
         "0.2.2-rc.1+": "compatible",
-        "0.2.2-rc.3+": "compatible"
+        "0.2.2-rc.3+": "compatible",
+        "0.2.2-rc.5+": "compatible"
       }
     }
   },

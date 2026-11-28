@@ -197,13 +197,10 @@ describe('P2 Client Static Hygiene · CSS Tokens, Redlines & VM Bundle', () => {
       '--dsw-font-sans'
     ]
     const forbiddenTerms = [
-      /\bvps-01\b/i,
-      /\bcodeg2\b/i,
-      /\bweb-deck-static\b/i,
-      /\bp04\b/i,
-      /\bmac-pilot\b/i,
-      /\bMyCloudServer\b/i,
-      /\bbase-backup\b/i
+      /\bbase-backup\b/i,
+      /\/Users\/[A-Za-z0-9._-]+\/Library\//,
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+      /\bsk-[A-Za-z0-9]{20,}\b/
     ]
 
     const files = collectClientFiles(clientDir)
