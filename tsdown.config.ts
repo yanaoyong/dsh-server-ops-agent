@@ -10,7 +10,8 @@ function inlineCssPlugin() {
     resolveId(source: string, importer?: string) {
       if (!source.endsWith('.css') || !importer) return null
       const fullPath = path.resolve(path.dirname(importer), source)
-      const virtualId = `${prefix}${fullPath}.js`
+      const relPath = path.relative(process.cwd(), fullPath).split(path.sep).join('/')
+      const virtualId = `${prefix}${relPath}.js`
       resolvedPaths.set(virtualId, fullPath)
       return virtualId
     },

@@ -1,4 +1,4 @@
-# DSH 服务器运维插件公开分发方案（`v0.4.0-beta.1`）
+# DSH 服务器运维插件公开分发方案（`v0.4.0-beta.2`）
 
 本插件采用 **单 npm 包分发 DSH 插件、GitHub Releases 分发同版本离线包与 Linux 服务端包、公开 `index.json` 用于 DSH 发现**。两端产物严格绑定同一版本号与 `protocolVersion: 1`，零公网端口，完全复用已有 SSH 通道。
 
@@ -13,7 +13,7 @@
 | `dist/plugin.js` | DSH Node 宿主 | 注册 `/server-operations/api` 路由、SSH 连接复用（5min 空闲回收）、KV 快照缓存与部署引擎 |
 | `dist/workspace-tool.js` | DSH 原生会话 | 注册 13 个授权运维工具（观测 1 + 备份 6 + 恢复 3 + 部署 3），按工作区动态绑定主机 |
 | `dist/client.js` | DSH Webview（`--dsw-alias-*`） | 注册侧栏入口与 3 Tab 工作台（总览 / 时间机器 / 动态与日报）+ 空态引导与设置抽屉 |
-| `generated/linux-release.tgz` | Linux ARM64 / x86_64 | 内嵌 `server.js`、`install-linux.sh`、`dsh-server-ops`、`job-runner.py`、`catalog-export.py`、`systemd` 单元与只读探针（`< 1 MiB`） |
+| `generated/linux-release.tgz` | Linux ARM64 / x86_64 | 内嵌 `server.js`、`install-linux.sh`、`dsh-server-ops`、`job-runner.py`、`catalog-export.py`、`container-probe.py`、`systemd` 单元与只读探针（`< 1 MiB`） |
 
 `package.json` 通过以下字段声明 DSH 兼容性与加载入口：
 - `engines.dsh`: `>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`
@@ -45,12 +45,18 @@
 ## 四、发布渠道与版本流程
 
 1. **源码与索引仓库**：维护公开源码、兼容矩阵、安装文档与 DSH 公开插件索引 [index.json](https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json)。 [DSH 打包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [DSH 插件索引规范](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)
-2. **单标签双产物发布**：从版本标签（如 `v0.4.0-beta.1`）一次构建：
+2. **单标签双产物发布**：从版本标签（如 `v0.4.0-beta.2`）一次构建：
    - DSH 插件包：`dsh-server-ops-agent-<version>.tgz`
    - Linux 服务端包：`server-ops-agent-linux-<version>.tgz`（与插件内嵌 `generated/linux-release.tgz` 逐字节一致）
    - 校验文件：`SHA256SUMS`
-   三份产物同步上传至 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases)（`--prerelease` 对应 `beta`），再将插件包发布至 npm `beta` 标签（`npm publish --tag beta --access public`）。
-3. **索引更新**：在版本验证完成后更新仓库根目录 `index.json` 的 `versions` 列表、兼容范围与发布时间戳。
+   三份产物同步上传至 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases)（`--prerelease` 对应 `beta`），再在登录 npm 后发布至 `beta` 标签。
+3. **诚实的 `index.json` 索引更新**：`index.json` **严禁宣告 npm registry 上尚不存在的版本**。完成 `npm login` 后，直接执行一键脚本完成扫描、发布到 `@beta`、核验 `npm view` 并同步更新 `index.json`：
+   ```sh
+   npm login
+   node scripts/publish-beta.mjs
+   git add index.json && git commit -m "chore: advertise 0.4.0-beta.2 in index.json" && git push
+   ```
+   （若已手动运行 `npm publish --tag beta --access public`，可执行 `node scripts/publish-beta.mjs --sync-index` 校验并更新 `index.json`。）
 
 ---
 
@@ -58,11 +64,11 @@
 
 每次发布前必须全部通过以下核验：
 
-- **构建与测试全绿**：`corepack pnpm typecheck && corepack pnpm run build && corepack pnpm run pack:linux && corepack pnpm test` 零失败。
+- **构建与测试全绿**：`corepack pnpm typecheck && corepack pnpm run build && corepack pnpm run pack:linux && corepack pnpm test && corepack pnpm run verify:release` 零失败。
 - **三层脱敏审计（0 命中）**：
   1. 公开仓库工作树及发布 diff 零私人主机名、私人域名/IP、本机绝对路径与凭据残留；
-  2. 解压 `dsh-server-ops-agent-<version>.tgz` 逐文件扫描零敏感词、无测试文件、无私钥/凭据；
-  3. 解压 `server-ops-agent-linux-<version>.tgz` 逐文件扫描零敏感词，且体积严格 `< 1 MiB`。
+  2. 解压 `dsh-server-ops-agent-<version>.tgz` 逐文件扫描零 `/Users/` 或 `/home/` 本机绝对路径、零敏感词、无测试文件、无私钥/凭据；
+  3. 解压 `server-ops-agent-linux-<version>.tgz` 逐文件扫描零 `/Users/` 或 `/home/` 绝对路径、零敏感词，且体积严格 `< 1 MiB`。
 - **干净环境实测验收**：
   - 在独立隔离临时目录从打包产物 `.tgz` 解压校验 `package.json` 声明、`cordis.patch.yml`、Node 22 ESM 加载 `dist/plugin.js` 与 `dist/workspace-tool.js`（确认 13 个工具与 `/server-operations/api` 路由注册）；
   - 在隔离 VM 沙箱内通过 `window.__ModuleLoader__.load` 加载 `dist/client.js`，验证 `main` / `sidebar.panellist` 注册及无主机空态 `OnboardingView` 零报错渲染；

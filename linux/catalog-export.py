@@ -3,9 +3,13 @@
 
 Exports backup status, snapshot metadata, and normalized SQLite file indexes:
   files(parent TEXT, name TEXT, path TEXT, kind TEXT, size INTEGER, mtime INTEGER)
-into /var/lib/server-ops-agent/catalog/<vaultId>/ (0750 root:server-ops-read, files 0640).
+into /var/lib/server-ops-agent-root/catalog/<vaultId>/ (0750 root:server-ops-read, files 0640).
 
-NEVER copies any credentials, passphrases, GPG keys, or rclone tokens!
+Security properties (B2 / F5):
+- NEVER copies any credentials, passphrases, GPG keys, or rclone tokens!
+- NEVER calls chmod/chown on any directory at runtime (root parent dir provisioned at install time).
+- Strictly opens catalog root and subdirectories using O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+  with owner UID validation; writes JSON and SQLite files via verified dirfd + O_NOFOLLOW + O_EXCL.
 Supports:
   1. duplicity-legacy: converts legacy file-history/*.sqlite + receipts/sealed JSON,
      optionally attaching approximate size/mtime from a warm metadata manifest or live dir.
@@ -19,7 +23,10 @@ import grp
 import json
 import os
 import re
+import secrets
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +35,14 @@ from pathlib import Path
 
 STAMP_RE = re.compile(r'duplicity-(?:full\.|inc\.[0-9]{8}T[0-9]{6}Z\.to\.)([0-9]{8}T[0-9]{6}Z)\.manifest\.gpg')
 VAULT_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$')
+SNAP_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$')
+
+
+def resolve_root_dir_uid():
+    override = os.environ.get('SERVER_OPS_ROOT_UID')
+    if override is not None and override.strip() != '':
+        return int(override)
+    return 0 if os.geteuid() == 0 else os.geteuid()
 
 
 def resolve_read_gid():
@@ -38,47 +53,112 @@ def resolve_read_gid():
         return os.getegid()
 
 
-def ensure_readable_dir(path: Path, read_gid: int):
-    path.mkdir(parents=True, exist_ok=True)
+def open_verified_dir(dir_path: Path, expected_uid: int) -> int:
+    if not dir_path.is_absolute():
+        raise ValueError(f'Directory path must be absolute: {dir_path}')
+    parent = dir_path.parent
+    name = dir_path.name
+    if not name or name in ('.', '..'):
+        raise ValueError(f'Invalid directory path: {dir_path}')
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        os.chmod(path, 0o750)
-        if os.geteuid() == 0:
-            os.chown(path, 0, read_gid)
-    except OSError:
+        parent_fd = os.open(str(parent), flags)
+    except OSError as err:
+        raise ValueError(f'Refusing to open parent directory {parent}: {err.strerror or err}') from err
+
+    try:
+        pst = os.fstat(parent_fd)
+        if not stat.S_ISDIR(pst.st_mode):
+            raise ValueError(f'Parent path is not a directory: {parent}')
+        if pst.st_uid != expected_uid:
+            raise ValueError(f'Parent directory {parent} uid {pst.st_uid} != expected {expected_uid}')
+        if expected_uid == 0 and (pst.st_mode & 0o022) != 0:
+            raise ValueError(f'Parent directory {parent} is group/world writable')
+
+        try:
+            dir_fd = os.open(name, flags, dir_fd=parent_fd)
+        except OSError as err:
+            raise ValueError(f'Refusing to open directory {dir_path} (symlink or missing): {err.strerror or err}') from err
+    finally:
+        os.close(parent_fd)
+
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'Path is not a directory: {dir_path}')
+        if st.st_uid != expected_uid:
+            raise ValueError(f'Directory {dir_path} uid {st.st_uid} != expected {expected_uid}')
+        if expected_uid == 0 and (st.st_mode & 0o022) != 0:
+            raise ValueError(f'Directory {dir_path} is group/world writable')
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def open_or_create_verified_subdir(parent_fd: int, name: str, expected_uid: int) -> int:
+    if not isinstance(name, str) or not name or '/' in name or name in ('.', '..'):
+        raise ValueError(f'Invalid subdirectory name: {name!r}')
+    try:
+        os.mkdir(name, 0o750, dir_fd=parent_fd)
+    except FileExistsError:
         pass
 
-
-def atomic_write_json(dest: Path, data, read_gid: int):
-    ensure_readable_dir(dest.parent, read_gid)
-    fd, tmp_name = tempfile.mkstemp(prefix='.tmp-json-', dir=dest.parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write('\n')
+        dfd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as err:
+        raise ValueError(f'Refusing to open subdirectory {name} (symlink or invalid): {err.strerror or err}') from err
+
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'Subdirectory {name} is not a directory')
+        if st.st_uid != expected_uid:
+            raise ValueError(f'Subdirectory {name} uid {st.st_uid} != expected {expected_uid}')
+        if expected_uid == 0 and (st.st_mode & 0o022) != 0:
+            raise ValueError(f'Subdirectory {name} is group/world writable')
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def atomic_write_json_dirfd(dir_fd: int, filename: str, data, read_gid: int):
+    if '/' in filename or filename in ('', '.', '..'):
+        raise ValueError(f'Invalid filename: {filename}')
+    body = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    tmp_name = f'.tmp-json-{os.getpid()}-{secrets.token_hex(6)}'
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(tmp_name, open_flags, 0o640, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_name, 0o640)
-        if os.geteuid() == 0:
-            try:
-                os.chown(tmp_name, 0, read_gid)
-            except OSError:
-                pass
-        os.replace(tmp_name, dest)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+            os.fchmod(fh.fileno(), 0o640)
+            if os.geteuid() == 0:
+                try:
+                    os.fchown(fh.fileno(), 0, read_gid)
+                except OSError:
+                    pass
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
 
 
-def create_normalized_sqlite(dest: Path, rows_iter, read_gid: int) -> int:
-    ensure_readable_dir(dest.parent, read_gid)
-    fd, tmp_name = tempfile.mkstemp(prefix='.tmp-cat-', dir=dest.parent)
-    os.close(fd)
+def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_gid: int) -> int:
+    if '/' in filename or filename in ('', '.', '..'):
+        raise ValueError(f'Invalid SQLite filename: {filename}')
     count = 0
-    try:
-        with sqlite3.connect(tmp_name) as conn:
+    with tempfile.TemporaryDirectory(prefix='server-ops-cat-') as work_dir:
+        stage_path = Path(work_dir) / 'stage.sqlite'
+        with sqlite3.connect(str(stage_path)) as conn:
             conn.execute('PRAGMA journal_mode=OFF')
             conn.execute('PRAGMA synchronous=OFF')
             conn.execute(
@@ -107,20 +187,29 @@ def create_normalized_sqlite(dest: Path, rows_iter, read_gid: int) -> int:
                     batch,
                 )
             conn.commit()
-        os.chmod(tmp_name, 0o640)
-        if os.geteuid() == 0:
+
+        tmp_name = f'.tmp-cat-{os.getpid()}-{secrets.token_hex(6)}'
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        dst_fd = os.open(tmp_name, open_flags, 0o640, dir_fd=dir_fd)
+        try:
+            with stage_path.open('rb') as src_fh, os.fdopen(dst_fd, 'wb') as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+                os.fchmod(dst_fh.fileno(), 0o640)
+                if os.geteuid() == 0:
+                    try:
+                        os.fchown(dst_fh.fileno(), 0, read_gid)
+                    except OSError:
+                        pass
+            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return count
+        except Exception:
             try:
-                os.chown(tmp_name, 0, read_gid)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-        os.replace(tmp_name, dest)
-        return count
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+            raise
 
 
 def normalize_kind(raw_kind: str) -> str:
@@ -140,7 +229,17 @@ def decode_blob(val) -> str:
     return str(val or '')
 
 
-def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
+def stat_regular_in_dirfd(dir_fd: int, filename: str):
+    try:
+        st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode):
+            return st
+    except OSError:
+        pass
+    return None
+
+
+def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, expected_uid: int, read_gid: int):
     """Export keyless snapshots + normalized SQLite catalogs from a legacy duplicity backup dir."""
     vault_id = vault_cfg['id']
     base_dir = Path(vault_cfg['baseDir'])
@@ -188,83 +287,91 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
             pass
 
     snaps_out = out_dir / 'snapshots'
-    ensure_readable_dir(snaps_out, read_gid)
-    snapshots = []
+    snaps_fd = open_or_create_verified_subdir(out_dir_fd, 'snapshots', expected_uid)
+    try:
+        snapshots = []
+        baidu_vault_id = vault_cfg.get('baiduVaultId', 'baidu-cloud')
+        google_vault_id = vault_cfg.get('googleVaultId', 'google-drive')
+        google_receipts = Path(vault_cfg['googleReceiptsDir']) if vault_cfg.get('googleReceiptsDir') else None
 
-    baidu_vault_id = vault_cfg.get('baiduVaultId', 'baidu-cloud')
-    google_vault_id = vault_cfg.get('googleVaultId', 'google-drive')
-    google_receipts = Path(vault_cfg['googleReceiptsDir']) if vault_cfg.get('googleReceiptsDir') else None
-
-    # Also support direct file-history sqlite files when receipts/manifests are minimal (e.g. test fixtures)
-    matched_versions = set()
-    for started, row in sorted(records.items(), reverse=True):
-        packed_at = int(row.get('packed_at') or started + 3600)
-        versions = [v for ts, v in manifests if started <= ts <= packed_at]
-        version = versions[0] if len(versions) == 1 else row.get('version')
-        if not version:
-            continue
-        matched_versions.add(version)
-        baidu_ok = (base_dir / 'receipts' / f'{started}.json').is_file()
-        google_ok = False
-        if google_receipts and (google_receipts / f'{started}.json').is_file():
-            try:
-                gdata = json.loads((google_receipts / f'{started}.json').read_text(encoding='utf-8'))
-                google_ok = gdata.get('version') == version
-            except (OSError, ValueError):
-                google_ok = False
-
-        src_db = file_history_dir / f'{version}.sqlite'
-        has_db = src_db.is_file()
-        total_files = 0
-        if has_db:
-            total_files = convert_legacy_sqlite(src_db, snaps_out / f'{version}.sqlite', approx_meta, read_gid)
-
-        copies = [
-            {'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': packed_at},
-            {'vaultId': baidu_vault_id, 'code': 'B', 'provider': 'baidu', 'state': 'ok' if baidu_ok else 'pending', 'verifiedAt': packed_at if baidu_ok else None},
-            {'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': packed_at if google_ok else None},
-        ]
-        snapshots.append({
-            'point': version,
-            'version': version,
-            'ts': started,
-            'labels': ['duplicity-legacy'],
-            'copies': copies,
-            'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
-            'metadataComplete': bool(has_db and approx_meta),
-        })
-
-    # Fallback: export standalone *.sqlite catalogs if present without manifests
-    if not snapshots and file_history_dir.is_dir():
-        for src_db in sorted(file_history_dir.glob('*.sqlite'), reverse=True):
-            version = src_db.stem
-            if version in matched_versions:
+        matched_versions = set()
+        for started, row in sorted(records.items(), reverse=True):
+            packed_at = int(row.get('packed_at') or started + 3600)
+            versions = [v for ts, v in manifests if started <= ts <= packed_at]
+            version = versions[0] if len(versions) == 1 else row.get('version')
+            if not version or not SNAP_ID_RE.fullmatch(str(version)):
                 continue
-            total_files = convert_legacy_sqlite(src_db, snaps_out / f'{version}.sqlite', approx_meta, read_gid)
-            ts = int(src_db.stat().st_mtime)
+            matched_versions.add(version)
+            baidu_ok = (base_dir / 'receipts' / f'{started}.json').is_file()
+            google_ok = False
+            if google_receipts and (google_receipts / f'{started}.json').is_file():
+                try:
+                    gdata = json.loads((google_receipts / f'{started}.json').read_text(encoding='utf-8'))
+                    google_ok = gdata.get('version') == version
+                except (OSError, ValueError):
+                    google_ok = False
+
+            src_db = file_history_dir / f'{version}.sqlite'
+            has_db = src_db.is_file()
+            total_files = 0
+            if has_db:
+                total_files = convert_legacy_sqlite(
+                    src_db, snaps_out, snaps_fd, f'{version}.sqlite', approx_meta, read_gid
+                )
+
+            copies = [
+                {'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': packed_at},
+                {'vaultId': baidu_vault_id, 'code': 'B', 'provider': 'baidu', 'state': 'ok' if baidu_ok else 'pending', 'verifiedAt': packed_at if baidu_ok else None},
+                {'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': packed_at if google_ok else None},
+            ]
             snapshots.append({
                 'point': version,
                 'version': version,
-                'ts': ts,
+                'ts': started,
                 'labels': ['duplicity-legacy'],
-                'copies': [{'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': ts}],
+                'copies': copies,
                 'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
-                'metadataComplete': bool(approx_meta),
+                'metadataComplete': bool(has_db and approx_meta),
             })
 
-    # Prune stale exported snapshot SQLites beyond maxIndexedSnapshots to cap disk usage
-    max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
-    exported_dbs = sorted(snaps_out.glob('*.sqlite'), key=lambda p: p.name, reverse=True)
-    for stale_db in exported_dbs[max_indexed:]:
-        try:
-            stale_db.unlink()
-        except OSError:
-            pass
+        if not snapshots and file_history_dir.is_dir():
+            for src_db in sorted(file_history_dir.glob('*.sqlite'), reverse=True):
+                version = src_db.stem
+                if version in matched_versions or not SNAP_ID_RE.fullmatch(version):
+                    continue
+                total_files = convert_legacy_sqlite(
+                    src_db, snaps_out, snaps_fd, f'{version}.sqlite', approx_meta, read_gid
+                )
+                ts = int(src_db.stat().st_mtime)
+                snapshots.append({
+                    'point': version,
+                    'version': version,
+                    'ts': ts,
+                    'labels': ['duplicity-legacy'],
+                    'copies': [{'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': ts}],
+                    'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
+                    'metadataComplete': bool(approx_meta),
+                })
+
+        # Prune stale exported snapshot SQLites beyond maxIndexedSnapshots to cap disk usage
+        max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
+        exported_names = sorted(
+            [n for n in os.listdir(snaps_fd) if n.endswith('.sqlite') and not n.startswith('.')],
+            reverse=True,
+        )
+        for stale_name in exported_names[max_indexed:]:
+            try:
+                os.unlink(stale_name, dir_fd=snaps_fd)
+            except OSError:
+                pass
+    finally:
+        os.close(snaps_fd)
 
     now_ts = int(time.time())
     last_success = snapshots[0]['ts'] if snapshots else None
-    atomic_write_json(
-        out_dir / 'snapshots.json',
+    atomic_write_json_dirfd(
+        out_dir_fd,
+        'snapshots.json',
         {
             'vaultId': vault_id,
             'engine': 'duplicity-legacy',
@@ -274,8 +381,9 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
         },
         read_gid,
     )
-    atomic_write_json(
-        out_dir / 'status.json',
+    atomic_write_json_dirfd(
+        out_dir_fd,
+        'status.json',
         {
             'vaultId': vault_id,
             'engine': 'duplicity-legacy',
@@ -292,10 +400,12 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, read_gid: int):
     return {'vaultId': vault_id, 'engine': 'duplicity-legacy', 'snapshots': len(snapshots)}
 
 
-def convert_legacy_sqlite(src_db: Path, dest_db: Path, approx_meta: dict, read_gid: int) -> int:
-    if dest_db.is_file() and not approx_meta:
+def convert_legacy_sqlite(src_db: Path, snaps_out: Path, snaps_fd: int, dest_name: str, approx_meta: dict, read_gid: int) -> int:
+    existing_st = stat_regular_in_dirfd(snaps_fd, dest_name)
+    if existing_st is not None and not approx_meta:
         try:
-            if dest_db.stat().st_mtime >= src_db.stat().st_mtime:
+            if existing_st.st_mtime >= src_db.stat().st_mtime:
+                dest_db = snaps_out / dest_name
                 with sqlite3.connect(f'file:{dest_db}?mode=ro', uri=True) as existing:
                     cnt = existing.execute('SELECT COUNT(*) FROM files').fetchone()[0]
                     if cnt > 0:
@@ -328,7 +438,7 @@ def convert_legacy_sqlite(src_db: Path, dest_db: Path, approx_meta: dict, read_g
                     mtime = meta.get('mtime') if isinstance(meta, dict) else None
                     yield (parent, name, rel_path, normalize_kind(decode_blob(kind_raw)), size, mtime)
 
-    return create_normalized_sqlite(dest_db, row_stream(), read_gid)
+    return create_normalized_sqlite_dirfd(snaps_fd, dest_name, row_stream(), read_gid)
 
 
 def parse_restic_iso_ts(text: str) -> int:
@@ -370,7 +480,7 @@ def parse_restic_ls_json_lines(lines):
     return rows
 
 
-def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
+def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid: int):
     """Export keyless snapshots + normalized SQLite catalogs from restic (0.12.1 compatible).
 
     Never executes `restic migrate upgrade_repo_v2`.
@@ -385,7 +495,6 @@ def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
     if vault_cfg.get('cacheDir'):
         env['RESTIC_CACHE_DIR'] = str(vault_cfg['cacheDir'])
 
-    # Support offline JSON fixtures for unit tests without needing restic binary
     if vault_cfg.get('snapshotsJsonFile'):
         snaps_raw = json.loads(Path(vault_cfg['snapshotsJsonFile']).read_text(encoding='utf-8'))
     else:
@@ -401,72 +510,77 @@ def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
             raise RuntimeError(f'restic snapshots failed: {proc.stderr.strip()[:200]}')
         snaps_raw = json.loads(proc.stdout or '[]')
 
-    snaps_out = out_dir / 'snapshots'
-    ensure_readable_dir(snaps_out, read_gid)
-    max_index_snapshots = int(vault_cfg.get('maxIndexedSnapshots', 12))
-    provider = vault_cfg.get('provider', 'local')
-    role = vault_cfg.get('role', 'local')
-    code = 'L' if role == 'local' or provider == 'local' else 'R'
+    snaps_fd = open_or_create_verified_subdir(out_dir_fd, 'snapshots', expected_uid)
+    try:
+        max_index_snapshots = int(vault_cfg.get('maxIndexedSnapshots', 12))
+        provider = vault_cfg.get('provider', 'local')
+        role = vault_cfg.get('role', 'local')
+        code = 'L' if role == 'local' or provider == 'local' else 'R'
 
-    sorted_raw = sorted(snaps_raw, key=lambda s: parse_restic_iso_ts(s.get('time', '')), reverse=True)
-    snapshots = []
+        sorted_raw = sorted(snaps_raw, key=lambda s: parse_restic_iso_ts(s.get('time', '')), reverse=True)
+        snapshots = []
 
-    for idx, snap in enumerate(sorted_raw):
-        short_id = str(snap.get('short_id') or str(snap.get('id', ''))[:8])
-        full_id = str(snap.get('id') or short_id)
-        ts = parse_restic_iso_ts(snap.get('time', ''))
-        tags = [str(t) for t in (snap.get('tags') or []) if isinstance(t, str)]
-        dest_db = snaps_out / f'{short_id}.sqlite'
-        total_files = 0
-        metadata_complete = dest_db.is_file()
+        for idx, snap in enumerate(sorted_raw):
+            short_id = str(snap.get('short_id') or str(snap.get('id', ''))[:8])
+            if not SNAP_ID_RE.fullmatch(short_id):
+                continue
+            full_id = str(snap.get('id') or short_id)
+            ts = parse_restic_iso_ts(snap.get('time', ''))
+            tags = [str(t) for t in (snap.get('tags') or []) if isinstance(t, str)]
+            dest_name = f'{short_id}.sqlite'
+            total_files = 0
+            has_existing = stat_regular_in_dirfd(snaps_fd, dest_name) is not None
+            metadata_complete = has_existing
 
-        if idx < max_index_snapshots and not dest_db.is_file():
-            ls_lines = None
-            if vault_cfg.get('lsJsonDir'):
-                ls_file = Path(vault_cfg['lsJsonDir']) / f'{short_id}.jsonl'
-                if ls_file.is_file():
-                    ls_lines = ls_file.read_text(encoding='utf-8').splitlines()
-            else:
-                ls_proc = subprocess.run(
-                    ['restic', '-r', repo, 'ls', '--json', full_id],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    stdin=subprocess.DEVNULL,
-                )
-                if ls_proc.returncode == 0:
-                    ls_lines = ls_proc.stdout.splitlines()
+            if idx < max_index_snapshots and not has_existing:
+                ls_lines = None
+                if vault_cfg.get('lsJsonDir'):
+                    ls_file = Path(vault_cfg['lsJsonDir']) / f'{short_id}.jsonl'
+                    if ls_file.is_file():
+                        ls_lines = ls_file.read_text(encoding='utf-8').splitlines()
+                else:
+                    ls_proc = subprocess.run(
+                        ['restic', '-r', repo, 'ls', '--json', full_id],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        stdin=subprocess.DEVNULL,
+                    )
+                    if ls_proc.returncode == 0:
+                        ls_lines = ls_proc.stdout.splitlines()
 
-            if ls_lines is not None:
-                rows = parse_restic_ls_json_lines(ls_lines)
-                create_normalized_sqlite(dest_db, rows, read_gid)
-                total_files = len(rows)
-                metadata_complete = True
+                if ls_lines is not None:
+                    rows = parse_restic_ls_json_lines(ls_lines)
+                    create_normalized_sqlite_dirfd(snaps_fd, dest_name, rows, read_gid)
+                    total_files = len(rows)
+                    metadata_complete = True
 
-        snapshots.append({
-            'point': short_id,
-            'version': full_id,
-            'ts': ts,
-            'labels': tags or ['restic'],
-            'copies': [{'vaultId': vault_id, 'code': code, 'provider': provider, 'state': 'ok', 'verifiedAt': ts}],
-            'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
-            'metadataComplete': metadata_complete,
-        })
+            snapshots.append({
+                'point': short_id,
+                'version': full_id,
+                'ts': ts,
+                'labels': tags or ['restic'],
+                'copies': [{'vaultId': vault_id, 'code': code, 'provider': provider, 'state': 'ok', 'verifiedAt': ts}],
+                'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
+                'metadataComplete': metadata_complete,
+            })
 
-    # Prune stale exported restic snapshot SQLites beyond max_index_snapshots
-    keep_names = {f"{s['point']}.sqlite" for s in snapshots[:max_index_snapshots]}
-    for stale_db in snaps_out.glob('*.sqlite'):
-        if stale_db.name not in keep_names:
-            try:
-                stale_db.unlink()
-            except OSError:
-                pass
+        keep_names = {f"{s['point']}.sqlite" for s in snapshots[:max_index_snapshots]}
+        for stale_name in os.listdir(snaps_fd):
+            if stale_name.endswith('.sqlite') and not stale_name.startswith('.') and stale_name not in keep_names:
+                try:
+                    os.unlink(stale_name, dir_fd=snaps_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(snaps_fd)
 
     now_ts = int(time.time())
     last_success = snapshots[0]['ts'] if snapshots else None
-    atomic_write_json(
-        out_dir / 'snapshots.json',
+    atomic_write_json_dirfd(
+        out_dir_fd,
+        'snapshots.json',
         {
             'vaultId': vault_id,
             'engine': 'restic',
@@ -476,8 +590,9 @@ def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
         },
         read_gid,
     )
-    atomic_write_json(
-        out_dir / 'status.json',
+    atomic_write_json_dirfd(
+        out_dir_fd,
+        'status.json',
         {
             'vaultId': vault_id,
             'engine': 'restic',
@@ -496,36 +611,47 @@ def export_restic(vault_cfg: dict, out_dir: Path, read_gid: int):
 
 
 def main():
+    os.umask(0o027)
     parser = argparse.ArgumentParser(description='Export keyless backup catalogs for server-ops-agent')
     parser.add_argument('--vaults-dir', default=os.environ.get('SERVER_OPS_VAULTS_DIR', '/etc/server-ops-agent/vaults.d'))
-    parser.add_argument('--catalog-root', default=os.environ.get('SERVER_OPS_CATALOG_ROOT', '/var/lib/server-ops-agent/catalog'))
+    parser.add_argument('--catalog-root', default=os.environ.get('SERVER_OPS_CATALOG_ROOT', '/var/lib/server-ops-agent-root/catalog'))
     args = parser.parse_args()
 
     vaults_dir = Path(args.vaults_dir)
     catalog_root = Path(args.catalog_root)
+    expected_uid = resolve_root_dir_uid()
     read_gid = resolve_read_gid()
-    ensure_readable_dir(catalog_root, read_gid)
 
+    # Strictly verify catalog_root and its parent before touching anything (rejects symlinks)
+    catalog_root_fd = open_verified_dir(catalog_root, expected_uid)
     results = []
-    if vaults_dir.is_dir():
-        for cfg_file in sorted(vaults_dir.glob('*.json')):
-            try:
-                cfg = json.loads(cfg_file.read_text(encoding='utf-8'))
-                if not isinstance(cfg, dict):
+    try:
+        if vaults_dir.is_dir() and not vaults_dir.is_symlink():
+            for cfg_file in sorted(vaults_dir.glob('*.json')):
+                if cfg_file.is_symlink():
                     continue
-                vault_id = cfg.get('id') or cfg_file.stem
-                if not VAULT_ID_RE.fullmatch(vault_id):
-                    continue
-                cfg['id'] = vault_id
-                out_dir = catalog_root / vault_id
-                ensure_readable_dir(out_dir, read_gid)
-                engine = cfg.get('engine')
-                if engine == 'duplicity-legacy':
-                    results.append(export_duplicity_legacy(cfg, out_dir, read_gid))
-                elif engine == 'restic':
-                    results.append(export_restic(cfg, out_dir, read_gid))
-            except Exception as err:
-                results.append({'vault': cfg_file.stem, 'error': str(err)[:200]})
+                try:
+                    cfg = json.loads(cfg_file.read_text(encoding='utf-8'))
+                    if not isinstance(cfg, dict):
+                        continue
+                    vault_id = cfg.get('id') or cfg_file.stem
+                    if not VAULT_ID_RE.fullmatch(vault_id):
+                        continue
+                    cfg['id'] = vault_id
+                    out_dir = catalog_root / vault_id
+                    out_dir_fd = open_or_create_verified_subdir(catalog_root_fd, vault_id, expected_uid)
+                    try:
+                        engine = cfg.get('engine')
+                        if engine == 'duplicity-legacy':
+                            results.append(export_duplicity_legacy(cfg, out_dir, out_dir_fd, expected_uid, read_gid))
+                        elif engine == 'restic':
+                            results.append(export_restic(cfg, out_dir_fd, expected_uid, read_gid))
+                    finally:
+                        os.close(out_dir_fd)
+                except Exception as err:
+                    results.append({'vault': cfg_file.stem, 'error': str(err)[:200]})
+    finally:
+        os.close(catalog_root_fd)
 
     sys.stdout.write(json.dumps({'exported': results}, ensure_ascii=False) + '\n')
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-server-ops-agent",
-  "version": "0.4.0-beta.1",
+  "version": "0.4.0-beta.2",
   "description": "Linux 巡检、备份时间机器与原生运维会话的 DeepSeek Harness 插件",
   "license": "MIT",
   "type": "module",
@@ -55,8 +55,9 @@
     "DSH-Linux-首次连接.md"
   ],
   "scripts": {
-    "build": "tsdown && node scripts/generate-ssh-licenses.mjs",
+    "build": "tsdown && node scripts/strip-dist-paths.mjs && node scripts/generate-ssh-licenses.mjs",
     "pack:linux": "node scripts/pack-linux.mjs",
+    "verify:release": "node scripts/publish-beta.mjs --check",
     "prepack": "npm run build && npm run pack:linux",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

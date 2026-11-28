@@ -92,9 +92,9 @@ export class JobManager {
     this.minFreeBytes = options.minFreeBytes ?? MIN_RESTORE_FREE_BYTES
     this.nowFn = options.nowFn ?? nowSec
 
+    // Only jobsDir is writable by the unprivileged daemon; resultsDir and restoreRoot
+    // live under root-owned /var/lib/server-ops-agent-root and are strictly read-only here.
     mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 })
-    mkdirSync(this.resultsDir, { recursive: true, mode: 0o750 })
-    mkdirSync(this.restoreRoot, { recursive: true, mode: 0o750 })
   }
 
   private pruneExpiredTokens(now: number): void {

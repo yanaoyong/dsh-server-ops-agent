@@ -28,7 +28,7 @@ import {
  * First-class restic read adapter compatible with restic 0.12.1 JSON output baseline
  * (`snapshots --json`, `ls --json`, `diff`, `find`, `restore --include`, `check --read-data-subset`).
  * Never runs or schedules `restic migrate upgrade_repo_v2`.
- * Reads strictly from keyless exported catalogs under `/var/lib/server-ops-agent/catalog/<vaultId>/`.
+ * Reads strictly from keyless exported catalogs under `/var/lib/server-ops-agent-root/catalog/<vaultId>/`.
  */
 export const RESTIC_MIN_COMPAT_VERSION = '0.12.1'
 export const RESTIC_NEVER_AUTO_MIGRATE_V2 = true

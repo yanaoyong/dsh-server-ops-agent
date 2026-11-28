@@ -160,14 +160,22 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
       ssh: { failures5m: 0, windowComplete: true }
     }
 
+    const stateDir = path.join(tmp, 'state')
+    const rootStateDir = path.join(tmp, 'root-state')
+    const resultsDir = path.join(rootStateDir, 'results')
+    const restoreRoot = path.join(rootStateDir, 'restores')
+    mkdirSync(resultsDir, { recursive: true })
+    mkdirSync(restoreRoot, { recursive: true })
+
     const daemon = new ServerOpsDaemon({
-      stateDir: path.join(tmp, 'state'),
+      stateDir,
+      rootStateDir,
       runtimeDir: path.join(tmp, 'run'),
       profilePath,
       catalogRoot,
-      jobsDir: path.join(tmp, 'state/jobs'),
-      resultsDir: path.join(tmp, 'state/results'),
-      restoreRoot: path.join(tmp, 'state/restores'),
+      jobsDir: path.join(stateDir, 'jobs'),
+      resultsDir,
+      restoreRoot,
       machineId: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
       hostname: 'app-node-01',
       probeRunner: async () => mockProbe,
@@ -175,7 +183,7 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
       nowFn: () => nowRef.value
     })
     openDaemons.push(daemon)
-    return { daemon, tmp }
+    return { daemon, tmp, resultsDir }
   }
 
   it('enforces read.sock vs admin.sock verb isolation and serves overview from memory <10ms', async () => {
@@ -280,7 +288,7 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
 
   it('enforces single-use bound confirmToken, 15m TTL, requestId idempotency, and 0600 job files', async () => {
     const nowRef = { value: 1764374400 }
-    const { daemon, tmp } = createTestDaemon(nowRef)
+    const { daemon, tmp, resultsDir } = createTestDaemon(nowRef)
     await daemon.start()
 
     // 1. Preview generates bound confirmToken
@@ -370,14 +378,14 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
 
     // 7. job.status reads results/<jobId>.json once runner finishes
     writeFileSync(
-      path.join(tmp, 'state/results', `${job.jobId}.json`),
+      path.join(resultsDir, `${job.jobId}.json`),
       JSON.stringify({
         jobId: job.jobId,
         kind: 'restore',
         state: 'done',
         createdAt: 1764374400,
         finishedAt: 1764374410,
-        result: { directory: '/var/lib/server-ops-agent/restores/mock/files', count: 2 }
+        result: { directory: '/var/lib/server-ops-agent-root/restores/mock/files', count: 2 }
       })
     )
     const stResp = await sendNdjson(daemon.readSocketPath, {

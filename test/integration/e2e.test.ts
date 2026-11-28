@@ -198,16 +198,23 @@ describe('End-to-End Integration: dist/server.js <-> linux/dsh-server-ops <-> jo
     tempDirs.push(tmp)
 
     const stateDir = path.join(tmp, 'state')
+    const rootStateDir = path.join(tmp, 'root-state')
     const runtimeDir = path.join(tmp, 'run')
-    const catalogRoot = path.join(stateDir, 'catalog')
+    const jobsRuntimeDir = path.join(tmp, 'run-jobs')
+    const catalogRoot = path.join(rootStateDir, 'catalog')
     const jobsDir = path.join(stateDir, 'jobs')
-    const resultsDir = path.join(stateDir, 'results')
-    const restoreRoot = path.join(stateDir, 'restores')
+    const resultsDir = path.join(rootStateDir, 'results')
+    const restoreRoot = path.join(rootStateDir, 'restores')
+    const probesDir = path.join(rootStateDir, 'probes')
     const profilePath = path.join(tmp, 'profile.yaml')
-    const lockFile = path.join(runtimeDir, 'job-runner.lock')
+    const lockFile = path.join(jobsRuntimeDir, 'job-runner.lock')
 
     mkdirSync(stateDir, { recursive: true })
     mkdirSync(runtimeDir, { recursive: true })
+    mkdirSync(jobsRuntimeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(resultsDir, { recursive: true })
+    mkdirSync(restoreRoot, { recursive: true })
+    mkdirSync(probesDir, { recursive: true })
 
     const nowTs = Math.floor(Date.now() / 1000)
     seedTwoSnapshotCatalog(catalogRoot, 'local-restic', nowTs)
@@ -248,12 +255,14 @@ describe('End-to-End Integration: dist/server.js <-> linux/dsh-server-ops <-> jo
       env: {
         ...process.env,
         SERVER_OPS_STATE: stateDir,
+        SERVER_OPS_ROOT_STATE: rootStateDir,
         SERVER_OPS_RUNTIME: runtimeDir,
         SERVER_OPS_PROFILE: profilePath,
         SERVER_OPS_CATALOG: catalogRoot,
         SERVER_OPS_JOBS: jobsDir,
         SERVER_OPS_RESULTS: resultsDir,
         SERVER_OPS_RESTORES: restoreRoot,
+        SERVER_OPS_PROBES_DIR: probesDir,
         SERVER_OPS_HOST_ID: 'e2e-node-01'
       },
       stdio: ['ignore', 'pipe', 'pipe']

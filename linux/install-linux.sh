@@ -11,12 +11,15 @@ jobs_path_unit=server-ops-jobs.path
 jobs_svc_unit=server-ops-jobs.service
 export_timer_unit=server-ops-catalog-export.timer
 export_svc_unit=server-ops-catalog-export.service
-all_units="$unit $jobs_path_unit $jobs_svc_unit $export_timer_unit $export_svc_unit"
+probe_timer_unit=server-ops-container-probe.timer
+probe_svc_unit=server-ops-container-probe.service
+all_units="$unit $jobs_path_unit $jobs_svc_unit $export_timer_unit $export_svc_unit $probe_timer_unit $probe_svc_unit"
 
 systemd_dir=/etc/systemd/system
 entry=/usr/local/bin/dsh-server-ops
 base=/opt/server-ops-agent
 state_dir=/var/lib/server-ops-agent
+root_state_dir=/var/lib/server-ops-agent-root
 etc_dir=/etc/server-ops-agent
 profile_path=$etc_dir/profile.yaml
 
@@ -30,11 +33,11 @@ flock -x 9
 action="${1:-}"
 case "$action" in
   start)
-    systemctl enable --now "$unit" "$jobs_path_unit" "$export_timer_unit"
+    systemctl enable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
     exit 0
     ;;
   stop)
-    systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit"
+    systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
     exit 0
     ;;
   install|upgrade|rollback|uninstall)
@@ -46,14 +49,14 @@ case "$action" in
 esac
 
 if [ "$action" = uninstall ]; then
-  systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
-  systemctl stop "$jobs_svc_unit" "$export_svc_unit" 2>/dev/null || true
+  systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
+  systemctl stop "$jobs_svc_unit" "$export_svc_unit" "$probe_svc_unit" 2>/dev/null || true
   for u in $all_units; do
     rm -f "$systemd_dir/$u"
   done
   rm -f "$entry" "$base/current" "$base/previous"
   systemctl daemon-reload || true
-  echo 'server-ops-agent uninstalled (state directory /var/lib/server-ops-agent and /etc/server-ops-agent preserved)'
+  echo 'server-ops-agent uninstalled (state directories /var/lib/server-ops-agent, /var/lib/server-ops-agent-root and /etc/server-ops-agent preserved)'
   exit 0
 fi
 
@@ -155,7 +158,7 @@ if [ "$action" = rollback ]; then
   done
   systemctl daemon-reload
   systemctl restart "$unit"
-  systemctl restart "$jobs_path_unit" "$export_timer_unit" || true
+  systemctl restart "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" || true
   prev_ver=$(version_of "$prev")
   if ready "$prev_ver"; then
     echo "Rolled back server-ops-agent to $prev_ver ($prev)"
@@ -171,7 +174,7 @@ if [ "$action" = upgrade ] && [ -z "$old" ]; then
   exit 1
 fi
 
-# Create groups and least-privilege service user (privilege tri-partition)
+# Create groups and least-privilege service user (privilege tri-partition; NEVER grant docker group)
 getent group server-ops-read >/dev/null || groupadd --system server-ops-read
 getent group server-ops-admin >/dev/null || groupadd --system server-ops-admin
 id server-ops >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir "$state_dir" --shell /usr/sbin/nologin server-ops
@@ -179,20 +182,42 @@ usermod -a -G server-ops-admin server-ops
 if getent group systemd-journal >/dev/null; then
   usermod -a -G systemd-journal server-ops
 fi
-has_docker_group=0
-if getent group docker >/dev/null; then
-  usermod -a -G docker server-ops
-  has_docker_group=1
+# B1 remediation: explicitly revoke docker group membership if previously granted
+if getent group docker >/dev/null && id -nG server-ops 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  gpasswd -d server-ops docker >/dev/null 2>&1 || true
 fi
 
-# Provision directory permissions
+# Provision directory permissions (root-written dirs live strictly under root-owned parent)
 install -d -o root -g root -m 0755 "$etc_dir"
 install -d -o root -g root -m 0700 "$etc_dir/vaults.d"
 install -d -o server-ops -g server-ops-read -m 0750 "$state_dir"
 install -d -o server-ops -g server-ops-read -m 0700 "$state_dir/jobs"
-install -d -o root -g server-ops-read -m 0750 "$state_dir/results"
-install -d -o root -g server-ops-read -m 0750 "$state_dir/catalog"
-install -d -o root -g server-ops-read -m 0750 "$state_dir/restores"
+
+install -d -o root -g root -m 0755 "$root_state_dir"
+install -d -o root -g server-ops-read -m 0750 "$root_state_dir/results"
+install -d -o root -g server-ops-read -m 0750 "$root_state_dir/restores"
+install -d -o root -g server-ops-read -m 0750 "$root_state_dir/catalog"
+install -d -o root -g server-ops-read -m 0750 "$root_state_dir/probes"
+
+# B2 upgrade cleanup: safely migrate/remove legacy root-written subdirs & lock from server-ops-owned dirs
+if [ -e /run/server-ops-agent/job-runner.lock ] || [ -L /run/server-ops-agent/job-runner.lock ]; then
+  rm -f /run/server-ops-agent/job-runner.lock
+fi
+for legacy_sub in results restores catalog; do
+  legacy_path="$state_dir/$legacy_sub"
+  if [ -L "$legacy_path" ]; then
+    rm -f "$legacy_path"
+  elif [ -d "$legacy_path" ]; then
+    if [ "$legacy_sub" = results ]; then
+      for rf in "$legacy_path"/*.json; do
+        if [ -f "$rf" ] && [ ! -L "$rf" ]; then
+          install -o root -g server-ops-read -m 0640 "$rf" "$root_state_dir/results/$(basename "$rf")" || true
+        fi
+      done
+    fi
+    rm -rf -- "$legacy_path"
+  fi
+done
 
 compatible_node() {
   [ -x "$1" ] || return 1
@@ -336,9 +361,9 @@ if systemctl is-active --quiet "$unit"; then was_active=true; fi
 if systemctl is-enabled --quiet "$unit" 2>/dev/null; then was_enabled=true; fi
 
 rollback_tx() {
-  systemctl stop "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
+  systemctl stop "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   if "$enable_attempted"; then
-    systemctl disable "$unit" "$jobs_path_unit" "$export_timer_unit" 2>/dev/null || true
+    systemctl disable "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   fi
   if [ -n "$old" ]; then
     switch_symlink "$old" "$base/current" || return 1
@@ -387,6 +412,7 @@ if [ -f "$source_dir/linux-bridge.py" ]; then
 fi
 install -m 0755 "$source_dir/job-runner.py" "$release/job-runner.py"
 install -m 0755 "$source_dir/catalog-export.py" "$release/catalog-export.py"
+install -m 0755 "$source_dir/container-probe.py" "$release/container-probe.py"
 if [ -f "$source_dir/manifest.json" ]; then
   install -m 0644 "$source_dir/manifest.json" "$release/manifest.json"
 fi
@@ -399,17 +425,12 @@ for u in $all_units; do
   install -m 0644 "$source_dir/units/$u" "$release/units/$u"
 done
 
-# Pin resolved absolute Node 22 path (and optional docker supplementary group) inside server-ops-agent.service
-python3 - "$release/units/$unit" "$node_bin" "$has_docker_group" <<'PY'
+# Pin resolved absolute Node 22 path inside server-ops-agent.service (never inject docker group)
+python3 - "$release/units/$unit" "$node_bin" <<'PY'
 import sys
-unit_file, node_bin, has_docker = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
+unit_file, node_bin = sys.argv[1], sys.argv[2]
 text = open(unit_file, 'r', encoding='utf-8').read()
 text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
-if has_docker and 'SupplementaryGroups=server-ops-admin systemd-journal\n' in text:
-    text = text.replace(
-        'SupplementaryGroups=server-ops-admin systemd-journal\n',
-        'SupplementaryGroups=server-ops-admin systemd-journal docker\n',
-    )
 with open(unit_file, 'w', encoding='utf-8') as fh:
     fh.write(text)
 PY
@@ -439,10 +460,13 @@ fi
 switch_symlink "$release" "$base/current"
 
 systemctl daemon-reload
+# Seed sanitized container/supervisor snapshot and backup catalogs before restarting daemon
+systemctl start "$probe_svc_unit" 2>/dev/null || true
+systemctl start "$export_svc_unit" 2>/dev/null || true
 systemctl restart "$unit"
 ready "$expected_version"
 enable_attempted=true
 systemctl enable "$unit"
-systemctl enable --now "$jobs_path_unit" "$export_timer_unit"
+systemctl enable --now "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
 committed=true
 echo "server-ops-agent $expected_version is active (node: $node_bin)"

@@ -1,4 +1,4 @@
-# DSH 服务器运维 Agent (`v0.4.0-beta.1`)
+# DSH 服务器运维 Agent (`v0.4.0-beta.2`)
 
 面向 DeepSeek Harness（DSH）的 Linux 运维、备份时间机器与原生运维会话插件。通过既有 SSH 连接直连服务器上的低权限守护进程，**零公网监听端口、桌面端零常驻后台**，在 DSH 内提供统一的监控总览、时间机器恢复与绑定主机的原生运维 Agent 工作区。
 
@@ -14,15 +14,17 @@
 
 ### 2. 权限三分 + 零公网端口架构
 - **SSH 瘦身转发入口（`/usr/local/bin/dsh-server-ops`）**：通过 DSH 单 SSH 连接复用（5 分钟空闲自动回收、强制 SHA-256 主机指纹校验），每次请求按 RPC 动词路由至对应 Unix Socket，读完即退无孤儿进程。
-- **双 Unix Socket 低权限守护进程（`server-ops-daemon`）**：以低权限 `User=server-ops` 运行（开启 `ProtectSystem=strict` 与 `NoNewPrivileges`），负责 60 秒采样、SQLite WAL 账本与纯函数 07:00 日报，**永不持有任何备份凭据或密钥**：
+- **双 Unix Socket 低权限守护进程（`server-ops-daemon`）**：以低权限 `User=server-ops` 运行（开启 `ProtectSystem=strict` 与 `NoNewPrivileges`，**绝不加入 `docker` 组**），负责 60 秒采样、SQLite WAL 账本（含 30 天自动留存清理）与纯函数 07:00 日报，**永不持有任何备份凭据或密钥**：
   - `read.sock`（`server-ops-read` 组）：仅允许只读观测、快照目录浏览与任务状态查询；
   - `admin.sock`（`server-ops-admin` 组）：仅允许写入经 schema 校验的 `0600` 异步任务请求文件（如立即快照、远端重试、安全隔离恢复）。
-- **Root 白名单任务执行器（`server-ops-jobs.path` → `server-ops-jobs.service`）**：`oneshot` 触发执行，强制校验 `O_NOFOLLOW`、属主 UID 与 `0600` 权限，仅接受白名单动词与固定 `argv`，执行恢复前强制执行磁盘可用空间保护（`check_space`），并将回执写入只读组可读的 `results/`。
+- **Root 只读探测与白名单任务执行器**：所有 root 写入目录统一隔离在 root 所有父目录 `/var/lib/server-ops-agent-root/` 下（`results/`、`restores/`、`catalog/`、`probes/` 均为 `0750 root:server-ops-read`，`server-ops` 仅只读），并通过 `O_NOFOLLOW` + `dirfd` 彻底杜绝符号链接劫持：
+  - `server-ops-container-probe.timer` → `.service`：每 60s 以 root 执行只读容器/supervisor 探测并导出脱敏快照；
+  - `server-ops-jobs.path` → `server-ops-jobs.service`：`oneshot` 触发执行，独占 `RuntimeDirectory=server-ops-agent-jobs` 锁文件，校验 `O_NOFOLLOW`、UID 与 `0600` 权限后按白名单动词与 8 GiB 空间预留执行任务。
 
 ### 3. `restic` 一等通用时间机器与安全隔离恢复
 - 将 **`restic`** 作为公开版一等通用备份引擎，默认支持「本地仓库 + 远端存储（S3 / rclone 等）」，向后兼容 `restic 0.12+` v1 与 v2 仓库（绝不自动执行破坏性仓库格式迁移）。
 - 通过定时只读索引导出（`catalog-export.py`）生成轻量快照目录索引，实现毫秒级目录浏览、关键词检索与跨快照差异对比（`diff`）。
-- **绝对不覆盖原文件**：无论是 UI 操作还是 Agent 调用，所有恢复均强制先预览目标路径与空间检查、生成一次性 `confirmToken` 并经真人确认，再由 root 执行器恢复到独立的隔离目录 `/var/lib/server-ops-agent/restores/<jobId>/files`。
+- **绝对不覆盖原文件**：无论是 UI 操作还是 Agent 调用，所有恢复均强制先预览目标路径与空间检查、生成一次性 `confirmToken` 并经真人确认，再由 root 执行器恢复到独立的隔离目录 `/var/lib/server-ops-agent-root/restores/<jobId>/files`。
 
 ### 4. 13 个原生运维会话工具（含 3 个 Agent 引导部署工具）
 在 DSH 原生运维工作区中，Agent 自动受限于以下 13 个授权工具（按当前工作区 `serverId` 动态绑定目标主机）：
@@ -60,8 +62,8 @@
    `https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json`
 3. **GitHub Release 离线包与服务端包**：
    从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载同版本产物并对照 `SHA256SUMS` 校验：
-   - DSH 插件离线包：`dsh-server-ops-agent-0.4.0-beta.1.tgz`
-   - Linux 服务端离线包：`server-ops-agent-linux-0.4.0-beta.1.tgz`
+   - DSH 插件离线包：`dsh-server-ops-agent-0.4.0-beta.2.tgz`
+   - Linux 服务端离线包：`server-ops-agent-linux-0.4.0-beta.2.tgz`
    - 校验清单：`SHA256SUMS`
 
 更多配置细节见：
@@ -81,8 +83,8 @@ corepack pnpm run build
 corepack pnpm run pack:linux
 corepack pnpm test
 npm pack
-cp generated/linux-release.tgz server-ops-agent-linux-0.4.0-beta.1.tgz
-shasum -a 256 dsh-server-ops-agent-0.4.0-beta.1.tgz server-ops-agent-linux-0.4.0-beta.1.tgz > SHA256SUMS
+cp generated/linux-release.tgz server-ops-agent-linux-0.4.0-beta.2.tgz
+shasum -a 256 dsh-server-ops-agent-0.4.0-beta.2.tgz server-ops-agent-linux-0.4.0-beta.2.tgz > SHA256SUMS
 ```
 
 `corepack pnpm run pack:linux` 会生成小于 1 MiB 的零依赖 Linux 服务端发行包并内置到 DSH 插件中；发布时将该 Linux 包、插件 `.tgz` 与 `SHA256SUMS` 同步上传至 GitHub Release，并将插件包发布至 npm `beta` 标签。

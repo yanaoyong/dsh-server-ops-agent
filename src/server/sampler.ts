@@ -85,6 +85,7 @@ export interface ProbeResultRaw {
     health?: ContainerStatus['health']
     uptimeSec?: number
     restartCount?: number
+    stale?: boolean
   }>
   httpProbes?: Array<{
     id: string
@@ -102,6 +103,7 @@ export interface ProbeResultRaw {
     stoppedPrograms: string[]
     lastTaskAgeSec?: number | null
     checkedAt: number
+    stale?: boolean
     detail?: string
   }>
   externalProbes?: Array<{
@@ -128,13 +130,17 @@ export interface SamplerOptions {
   profile: OpsProfile
   backupManager: BackupCatalogManager
   probeScriptPath?: string
+  probesDir?: string
   probeRunner?: ProbeRunner
+  retentionDays?: number
   nowFn?: () => number
 }
 
 const DEFAULT_HYSTERESIS_PCT = 2
+const DEFAULT_RETENTION_DAYS = 30
+const PRUNE_INTERVAL_SEC = 86400
 
-export function createDefaultProbeRunner(probeScriptPath?: string): ProbeRunner {
+export function createDefaultProbeRunner(probeScriptPath?: string, probesDir?: string): ProbeRunner {
   const candidates = [
     probeScriptPath,
     process.env.SERVER_OPS_PROBE_SCRIPT,
@@ -150,8 +156,13 @@ export function createDefaultProbeRunner(probeScriptPath?: string): ProbeRunner 
     }
 
     return new Promise<ProbeResultRaw>((resolve, reject) => {
+      const childEnv = {
+        ...process.env,
+        ...(probesDir ? { SERVER_OPS_PROBES_DIR: probesDir } : {})
+      }
       const child = spawn('/usr/bin/python3', ['-I', script], {
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: childEnv
       })
 
       const chunks: Buffer[] = []
@@ -252,6 +263,7 @@ export class OpsSampler {
   private readonly profile: OpsProfile
   private readonly backupManager: BackupCatalogManager
   private readonly probeRunner: ProbeRunner
+  private readonly retentionDays: number
   private readonly nowFn: () => number
 
   private timer: NodeJS.Timeout | null = null
@@ -259,6 +271,7 @@ export class OpsSampler {
   private running = false
   private latestOverview: OverviewResponse
   private lastSampleTs = 0
+  private lastPruneTs = 0
   private readonly mountAlarmState = new Map<string, boolean>()
   private memoryAlarmActive = false
 
@@ -267,7 +280,9 @@ export class OpsSampler {
     this.identity = options.identity
     this.profile = options.profile
     this.backupManager = options.backupManager
-    this.probeRunner = options.probeRunner ?? createDefaultProbeRunner(options.probeScriptPath)
+    this.probeRunner =
+      options.probeRunner ?? createDefaultProbeRunner(options.probeScriptPath, options.probesDir)
+    this.retentionDays = options.retentionDays ?? DEFAULT_RETENTION_DAYS
     this.nowFn = options.nowFn ?? nowSec
     this.latestOverview = this.buildEmptyOverview(this.nowFn())
   }
@@ -448,7 +463,9 @@ export class OpsSampler {
       const restartCount = c.restartCount ?? 0
       const restartDelta24h = this.ledger.getContainerRestartDelta24h(host, c.name, restartCount, ts)
       let status: HealthState = 'ok'
-      if (c.state !== 'running') {
+      if (c.stale || c.state === 'unknown') {
+        status = 'unknown'
+      } else if (c.state !== 'running') {
         status = cfg?.required === false ? 'warn' : 'bad'
       } else if (c.health === 'unhealthy') {
         status = 'bad'
@@ -491,7 +508,8 @@ export class OpsSampler {
     const supervisors: SupervisorCheckStatus[] = (raw.supervisors ?? []).map((s) => {
       const cfg = supCfgById.get(s.id)
       let status: HealthState = 'ok'
-      if (s.stoppedPrograms.length > 0) status = 'bad'
+      if (s.stale) status = 'unknown'
+      else if (s.stoppedPrograms.length > 0) status = 'bad'
       else if (
         cfg?.maxTaskAgeSec !== undefined &&
         s.lastTaskAgeSec !== null &&
@@ -656,6 +674,11 @@ export class OpsSampler {
 
       for (const d of raw.directorySizes ?? []) {
         this.ledger.recordDirectorySize(host, d.path, d.bytes, ts)
+      }
+
+      if (this.lastPruneTs === 0 || ts - this.lastPruneTs >= PRUNE_INTERVAL_SEC) {
+        this.ledger.pruneOldSamples(this.retentionDays, ts)
+        this.lastPruneTs = ts
       }
     })
 

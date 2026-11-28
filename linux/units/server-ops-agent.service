@@ -10,6 +10,11 @@ SupplementaryGroups=server-ops-admin systemd-journal
 EnvironmentFile=-/etc/server-ops-agent.conf
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=SERVER_OPS_STATE=/var/lib/server-ops-agent
+Environment=SERVER_OPS_ROOT_STATE=/var/lib/server-ops-agent-root
+Environment=SERVER_OPS_CATALOG=/var/lib/server-ops-agent-root/catalog
+Environment=SERVER_OPS_RESULTS=/var/lib/server-ops-agent-root/results
+Environment=SERVER_OPS_RESTORES=/var/lib/server-ops-agent-root/restores
+Environment=SERVER_OPS_PROBES_DIR=/var/lib/server-ops-agent-root/probes
 Environment=SERVER_OPS_RUNTIME=/run/server-ops-agent
 Environment=SERVER_OPS_PROFILE=/etc/server-ops-agent/profile.yaml
 StateDirectory=server-ops-agent
@@ -17,6 +22,7 @@ StateDirectoryMode=0750
 RuntimeDirectory=server-ops-agent
 RuntimeDirectoryMode=0750
 ReadWritePaths=/var/lib/server-ops-agent /run/server-ops-agent
+ReadOnlyPaths=-/var/lib/server-ops-agent-root
 UMask=0077
 ExecStart=/usr/bin/flock --no-fork /var/lib/server-ops-agent/service.lock /opt/server-ops-agent/node/bin/node /opt/server-ops-agent/current/server.js --serve
 Restart=on-failure

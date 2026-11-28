@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -313,5 +313,219 @@ describe('catalog-export.py, backup read adapters (duplicity-legacy & restic), a
     const spaceRes = runRunner({ SERVER_OPS_MIN_FREE_BYTES: String(1024 ** 6) })
     expect(spaceRes.processed[0].state).toBe('failed')
     expect(spaceRes.processed[0].error).toMatch(/space/i)
+
+    // 8. N2: Failed non-restore jobs preserve accurate action kind in receipt (never hardcoded 'restore')
+    const failSnapFile = path.join(jobsDir, 'job-snap-fail01.json')
+    writeFileSync(
+      failSnapFile,
+      JSON.stringify({
+        jobId: 'job-snap-fail01',
+        action: 'snapshot.now',
+        vaultId: 'nonexistent-vault'
+      })
+    )
+    chmodSync(failSnapFile, 0o600)
+    const snapFailRes = runRunner({ SERVER_OPS_DRY_RUN: '0', SERVER_OPS_VAULTS_DIR: path.join(tmp, 'empty-vaults') })
+    expect(snapFailRes.processed[0].state).toBe('failed')
+    const snapFailReceipt = JSON.parse(readFileSync(path.join(resultsDir, 'job-snap-fail01.json'), 'utf8'))
+    expect(snapFailReceipt.kind).toBe('snapshot')
+
+    const failRetryFile = path.join(jobsDir, 'job-retry-fail01.json')
+    writeFileSync(
+      failRetryFile,
+      JSON.stringify({
+        jobId: 'job-retry-fail01',
+        action: 'vault.retry',
+        vaultId: 'nonexistent-vault'
+      })
+    )
+    chmodSync(failRetryFile, 0o600)
+    runRunner({ SERVER_OPS_DRY_RUN: '0', SERVER_OPS_VAULTS_DIR: path.join(tmp, 'empty-vaults') })
+    const retryFailReceipt = JSON.parse(readFileSync(path.join(resultsDir, 'job-retry-fail01.json'), 'utf8'))
+    expect(retryFailReceipt.kind).toBe('vault-retry')
+  })
+
+  it('B2 symlink attack defense: job-runner.py, catalog-export.py, and container-probe.py refuse symlinked results/restores/catalog/probes/lock without altering trap targets', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-symlink-'))
+    dirs.push(tmp)
+
+    const myUid = process.getuid ? process.getuid() : 0
+    const runnerScript = path.join(rootDir, 'linux/job-runner.py')
+    const catalogScript = path.join(rootDir, 'linux/catalog-export.py')
+    const containerProbeScript = path.join(rootDir, 'linux/container-probe.py')
+
+    // Trap directory with distinctive 0700 mode & sentinel file
+    const trapDir = path.join(tmp, 'trap-etc')
+    mkdirSync(trapDir, { mode: 0o700 })
+    chmodSync(trapDir, 0o700)
+    const sentinel = path.join(trapDir, 'sentinel.txt')
+    writeFileSync(sentinel, 'untouched')
+
+    const makeBaseEnv = (caseDir: string) => {
+      const jobsDir = path.join(caseDir, 'jobs')
+      const resultsDir = path.join(caseDir, 'results')
+      const restoreRoot = path.join(caseDir, 'restores')
+      const lockDir = path.join(caseDir, 'lockdir')
+      mkdirSync(jobsDir, { recursive: true })
+      mkdirSync(resultsDir, { recursive: true })
+      mkdirSync(restoreRoot, { recursive: true })
+      mkdirSync(lockDir, { recursive: true })
+      const jobFile = path.join(jobsDir, 'job-restore-sym1.json')
+      writeFileSync(
+        jobFile,
+        JSON.stringify({
+          jobId: 'job-restore-sym1',
+          action: 'restore',
+          vaultId: 'local-restic',
+          point: 'snap-001',
+          paths: ['docs/guide.md']
+        })
+      )
+      chmodSync(jobFile, 0o600)
+      return { jobsDir, resultsDir, restoreRoot, lockFile: path.join(lockDir, 'job-runner.lock') }
+    }
+
+    const assertTrapUntouched = () => {
+      expect(statSync(trapDir).mode & 0o777).toBe(0o700)
+      expect(readdirSync(trapDir)).toEqual(['sentinel.txt'])
+      expect(readFileSync(sentinel, 'utf8')).toBe('untouched')
+    }
+
+    // Attack 1: results/ replaced by symlink -> trapDir
+    {
+      const c1 = path.join(tmp, 'case-results')
+      const env = makeBaseEnv(c1)
+      rmSync(env.resultsDir, { recursive: true, force: true })
+      symlinkSync(trapDir, env.resultsDir)
+
+      const res = spawnSync('/usr/bin/python3', ['-I', runnerScript], {
+        env: {
+          ...process.env,
+          SERVER_OPS_JOBS_DIR: env.jobsDir,
+          SERVER_OPS_RESULTS_DIR: env.resultsDir,
+          SERVER_OPS_RESTORE_ROOT: env.restoreRoot,
+          SERVER_OPS_LOCK_FILE: env.lockFile,
+          SERVER_OPS_EXPECTED_UID: String(myUid),
+          SERVER_OPS_MIN_FREE_BYTES: '1024',
+          SERVER_OPS_DRY_RUN: '1'
+        },
+        encoding: 'utf8'
+      })
+      expect(res.status).not.toBe(0)
+      assertTrapUntouched()
+    }
+
+    // Attack 2: restores/ replaced by symlink -> trapDir
+    {
+      const c2 = path.join(tmp, 'case-restores')
+      const env = makeBaseEnv(c2)
+      rmSync(env.restoreRoot, { recursive: true, force: true })
+      symlinkSync(trapDir, env.restoreRoot)
+
+      const res = spawnSync('/usr/bin/python3', ['-I', runnerScript], {
+        env: {
+          ...process.env,
+          SERVER_OPS_JOBS_DIR: env.jobsDir,
+          SERVER_OPS_RESULTS_DIR: env.resultsDir,
+          SERVER_OPS_RESTORE_ROOT: env.restoreRoot,
+          SERVER_OPS_LOCK_FILE: env.lockFile,
+          SERVER_OPS_EXPECTED_UID: String(myUid),
+          SERVER_OPS_MIN_FREE_BYTES: '1024',
+          SERVER_OPS_DRY_RUN: '1'
+        },
+        encoding: 'utf8'
+      })
+      expect(res.status).not.toBe(0)
+      assertTrapUntouched()
+    }
+
+    // Attack 3: lock file replaced by symlink -> nonexistent trapDir/nologin
+    {
+      const c3 = path.join(tmp, 'case-lock')
+      const env = makeBaseEnv(c3)
+      const trapNologin = path.join(trapDir, 'nologin')
+      symlinkSync(trapNologin, env.lockFile)
+
+      const res = spawnSync('/usr/bin/python3', ['-I', runnerScript], {
+        env: {
+          ...process.env,
+          SERVER_OPS_JOBS_DIR: env.jobsDir,
+          SERVER_OPS_RESULTS_DIR: env.resultsDir,
+          SERVER_OPS_RESTORE_ROOT: env.restoreRoot,
+          SERVER_OPS_LOCK_FILE: env.lockFile,
+          SERVER_OPS_EXPECTED_UID: String(myUid),
+          SERVER_OPS_MIN_FREE_BYTES: '1024',
+          SERVER_OPS_DRY_RUN: '1'
+        },
+        encoding: 'utf8'
+      })
+      expect(res.status).not.toBe(0)
+      expect(existsSync(trapNologin)).toBe(false)
+      assertTrapUntouched()
+    }
+
+    // Attack 4: catalog/ replaced by symlink -> trapDir
+    {
+      const c4 = path.join(tmp, 'case-catalog')
+      mkdirSync(c4, { recursive: true })
+      const vaultsDir = path.join(c4, 'vaults.d')
+      mkdirSync(vaultsDir, { recursive: true })
+      const catalogLink = path.join(c4, 'catalog')
+      symlinkSync(trapDir, catalogLink)
+
+      const res = spawnSync(
+        '/usr/bin/python3',
+        ['-I', catalogScript, '--vaults-dir', vaultsDir, '--catalog-root', catalogLink],
+        { encoding: 'utf8' }
+      )
+      expect(res.status).not.toBe(0)
+      assertTrapUntouched()
+    }
+
+    // Attack 5: probes/ replaced by symlink -> trapDir
+    {
+      const c5 = path.join(tmp, 'case-probes')
+      mkdirSync(c5, { recursive: true })
+      const profileFile = path.join(c5, 'profile.yaml')
+      writeFileSync(profileFile, 'schemaVersion: 1\ncontainers: []\nsupervisorChecks: []\n')
+      const probesLink = path.join(c5, 'probes')
+      symlinkSync(trapDir, probesLink)
+
+      const res = spawnSync(
+        '/usr/bin/python3',
+        ['-I', containerProbeScript, '--profile', profileFile, '--probes-dir', probesLink],
+        { encoding: 'utf8' }
+      )
+      expect(res.status).not.toBe(0)
+      assertTrapUntouched()
+    }
+  })
+
+  it('B1 privilege tri-partition invariants: no docker group granted to server-ops and linux-probe.py never invokes docker', () => {
+    const installScript = readFileSync(path.join(rootDir, 'linux/install-linux.sh'), 'utf8')
+    const agentUnit = readFileSync(path.join(rootDir, 'linux/units/server-ops-agent.service'), 'utf8')
+    const jobsUnit = readFileSync(path.join(rootDir, 'linux/units/server-ops-jobs.service'), 'utf8')
+    const linuxProbe = readFileSync(path.join(rootDir, 'linux/probes/linux-probe.py'), 'utf8')
+
+    // install-linux.sh must NEVER add server-ops to docker group, and MUST actively revoke it if present
+    expect(installScript).not.toMatch(/usermod\s+.*docker/)
+    expect(installScript).not.toMatch(/SupplementaryGroups=.*docker/)
+    expect(installScript).toContain('gpasswd -d server-ops docker')
+    expect(installScript).toContain('/var/lib/server-ops-agent-root')
+
+    // server-ops-agent.service must NEVER reference docker group and keeps root state read-only
+    expect(agentUnit).not.toMatch(/\bdocker\b/)
+    expect(agentUnit).toContain('ReadOnlyPaths=-/var/lib/server-ops-agent-root')
+    expect(agentUnit).toContain('ReadWritePaths=/var/lib/server-ops-agent /run/server-ops-agent')
+
+    // server-ops-jobs.service must use its own root-owned RuntimeDirectory for lock file
+    expect(jobsUnit).toContain('RuntimeDirectory=server-ops-agent-jobs')
+    expect(jobsUnit).toContain('RuntimeDirectoryMode=0700')
+    expect(jobsUnit).toContain('SERVER_OPS_LOCK_FILE=/run/server-ops-agent-jobs/job-runner.lock')
+    expect(jobsUnit).toContain('SERVER_OPS_RESULTS_DIR=/var/lib/server-ops-agent-root/results')
+    expect(jobsUnit).toContain('SERVER_OPS_RESTORE_ROOT=/var/lib/server-ops-agent-root/restores')
+
+    // linux-probe.py must NEVER invoke docker directly
+    expect(linuxProbe).not.toMatch(/['"]docker['"]/)
   })
 })

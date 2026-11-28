@@ -24,6 +24,7 @@ import { validateServerId } from '../shared/protocol.js'
 
 export const COLLECTOR_SIGNAL = '本机采集'
 export const LEGACY_SSH_SIGNAL = 'SSH 连接'
+export const DEFAULT_SAMPLE_RETENTION_DAYS = 30
 
 export function nowSec(): number {
   return Math.floor(Date.now() / 1000)
@@ -956,6 +957,48 @@ export class ServerLedger {
       openedAt: r.opened,
       closedAt: r.closed_in_win
     }))
+  }
+
+  /**
+   * Prunes aged telemetry rows older than `retentionDays` (default 30 days)
+   * while preserving samples linked to currently open incidents, cases, daily reports, and append-only audit logs.
+   */
+  pruneOldSamples(
+    retentionDays = DEFAULT_SAMPLE_RETENTION_DAYS,
+    nowTs = nowSec()
+  ): {
+    samplesDeleted: number
+    journalMinutesDeleted: number
+    directorySizesDeleted: number
+    idempotencyKeysDeleted: number
+  } {
+    const days = Math.max(1, Math.floor(retentionDays))
+    const cutoff = nowTs - days * 86400
+    const run = () => {
+      const s = this.db
+        .prepare(
+          `DELETE FROM samples
+           WHERE ts < ?
+             AND (incident IS NULL OR incident NOT IN (SELECT id FROM cases WHERE closed IS NULL))`
+        )
+        .run(cutoff)
+      const jm = this.db
+        .prepare('DELETE FROM journal_minutes WHERE minute < ?')
+        .run(cutoff)
+      const ds = this.db
+        .prepare('DELETE FROM directory_sizes WHERE ts < ?')
+        .run(cutoff)
+      const ik = this.db
+        .prepare('DELETE FROM idempotency_keys WHERE created_at < ?')
+        .run(cutoff)
+      return {
+        samplesDeleted: Number(s.changes),
+        journalMinutesDeleted: Number(jm.changes),
+        directorySizesDeleted: Number(ds.changes),
+        idempotencyKeysDeleted: Number(ik.changes)
+      }
+    }
+    return this.db.isTransaction ? run() : this.atomic(run)
   }
 }
 

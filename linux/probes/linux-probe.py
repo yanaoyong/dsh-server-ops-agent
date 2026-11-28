@@ -6,7 +6,6 @@ Zero raw log bodies leave the host. Zero hardcoded personal hosts, paths, or cre
 """
 
 import collections
-import datetime
 import grp
 import hashlib
 import json
@@ -15,6 +14,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -262,65 +262,104 @@ def collect_ssh(now_ts, visible):
     }
 
 
-def collect_containers(profile, now_ts):
+def read_container_probe_snapshot(profile, now_ts):
+    """Read root-exported sanitized container/supervisor snapshot (never invokes container runtime directly)."""
+    snap_path = os.environ.get('SERVER_OPS_CONTAINER_PROBE_FILE')
+    if not snap_path:
+        probes_dir = os.environ.get('SERVER_OPS_PROBES_DIR', '/var/lib/server-ops-agent-root/probes')
+        snap_path = os.path.join(probes_dir, 'containers.json')
+
+    max_age_sec = max(180, int(profile.get('sampleIntervalSec') or 60) * 3)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(snap_path, flags)
+    except OSError:
+        return None, True
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            os.close(fd)
+            return None, True
+        mtime = int(st.st_mtime)
+        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None, True
+
+    if not isinstance(data, dict):
+        return None, True
+    collected_at = data.get('collectedAt')
+    if not isinstance(collected_at, (int, float)):
+        return None, True
+
+    mtime_age = now_ts - mtime
+    payload_age = now_ts - int(collected_at)
+    stale = mtime_age > max_age_sec or payload_age > max_age_sec or payload_age < -300
+    return data, stale
+
+
+def collect_containers(profile, probe_snap, snap_stale):
     configs = profile.get('containers') or []
     if not configs:
         return []
-    names = [c['name'] for c in configs if isinstance(c, dict) and isinstance(c.get('name'), str)]
-    if not names:
-        return []
-    out = run_cmd(['docker', 'inspect', *names], timeout=8)
-    inspected = {}
-    if out:
-        try:
-            for item in json.loads(out):
-                cname = str(item.get('Name', '')).lstrip('/')
-                inspected[cname] = item
-        except ValueError:
-            pass
+
+    by_name = {}
+    if isinstance(probe_snap, dict) and not snap_stale:
+        for item in probe_snap.get('containers') or []:
+            if isinstance(item, dict) and isinstance(item.get('name'), str):
+                by_name[item['name']] = item
 
     results = []
     for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
         name = cfg.get('name')
         if not isinstance(name, str):
             continue
-        item = inspected.get(name)
-        if not item:
-            results.append({
+        if snap_stale or probe_snap is None:
+            entry = {
                 'name': name,
-                **({'label': cfg['label']} if cfg.get('label') else {}),
+                'state': 'unknown',
+                'health': 'none',
+                'restartCount': 0,
+                'stale': True,
+            }
+            if cfg.get('label'):
+                entry['label'] = cfg['label']
+            results.append(entry)
+            continue
+
+        item = by_name.get(name)
+        if not item:
+            entry = {
+                'name': name,
                 'state': 'missing',
                 'health': 'none',
                 'restartCount': 0,
-            })
+            }
+            if cfg.get('label'):
+                entry['label'] = cfg['label']
+            results.append(entry)
             continue
-        st = item.get('State') or {}
-        status = str(st.get('Status', 'unknown')).lower()
-        if status not in ('running', 'restarting', 'exited', 'paused', 'dead'):
+
+        status = str(item.get('state', 'unknown')).lower()
+        if status not in ('running', 'restarting', 'exited', 'paused', 'dead', 'missing', 'unknown'):
             status = 'unknown'
-        health_raw = ((st.get('Health') or {}).get('Status') or 'none').lower()
+        health_raw = str(item.get('health', 'none')).lower()
         if health_raw not in ('healthy', 'unhealthy', 'starting', 'none'):
             health_raw = 'none'
-        uptime_sec = None
-        started_at = st.get('StartedAt')
-        if status == 'running' and isinstance(started_at, str) and not started_at.startswith('0001-'):
-            try:
-                clean = started_at.rstrip('Z').split('.')[0]
-                dt = datetime.datetime.strptime(clean, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
-                uptime_sec = max(0, int(now_ts - dt.timestamp()))
-            except ValueError:
-                pass
         entry = {
             'name': name,
-            'image': (item.get('Config') or {}).get('Image', ''),
+            'image': str(item.get('image') or ''),
             'state': status,
             'health': health_raw,
-            'restartCount': int(item.get('RestartCount') or 0),
+            'restartCount': int(item.get('restartCount') or 0),
         }
-        if cfg.get('label'):
-            entry['label'] = cfg['label']
-        if uptime_sec is not None:
-            entry['uptimeSec'] = uptime_sec
+        if cfg.get('label') or item.get('label'):
+            entry['label'] = cfg.get('label') or item.get('label')
+        if isinstance(item.get('uptimeSec'), (int, float)):
+            entry['uptimeSec'] = max(0, int(item['uptimeSec']))
         results.append(entry)
     return results
 
@@ -526,77 +565,62 @@ def collect_external_sample_dbs(profile, now_ts):
     return results
 
 
-def collect_supervisor_checks(profile, now_ts):
+def collect_supervisor_checks(profile, now_ts, probe_snap, snap_stale):
     configs = profile.get('supervisorChecks') or []
+    if not configs:
+        return []
+
+    by_id = {}
+    if isinstance(probe_snap, dict) and not snap_stale:
+        for item in probe_snap.get('supervisors') or []:
+            if isinstance(item, dict) and isinstance(item.get('id'), str):
+                by_id[item['id']] = item
+
     results = []
     for cfg in configs:
         if not isinstance(cfg, dict):
             continue
         sid = cfg.get('id')
+        if not isinstance(sid, str):
+            continue
         label = cfg.get('label', sid)
-        container = cfg.get('container')
-        socket_path = cfg.get('socketPath')
-        expected = [p for p in (cfg.get('expectedPrograms') or []) if isinstance(p, str)]
-        task_dir = cfg.get('taskDir')
+        if snap_stale or probe_snap is None:
+            results.append({
+                'id': sid,
+                'label': label,
+                'runningPrograms': [],
+                'stoppedPrograms': [],
+                'checkedAt': now_ts,
+                'stale': True,
+                'detail': 'container probe snapshot stale or unavailable',
+            })
+            continue
 
-        if container:
-            cmd = ['docker', 'exec', container, 'supervisorctl', 'status']
-        elif socket_path:
-            cmd = ['supervisorctl', '-s', 'unix://' + socket_path, 'status']
-        else:
-            cmd = ['supervisorctl', 'status']
+        item = by_id.get(sid)
+        if not item:
+            results.append({
+                'id': sid,
+                'label': label,
+                'runningPrograms': [],
+                'stoppedPrograms': [],
+                'checkedAt': now_ts,
+                'stale': True,
+                'detail': 'supervisor check missing from probe snapshot',
+            })
+            continue
 
-        out = run_cmd(cmd, timeout=5)
-        running = []
-        stopped = []
-        detail = None
-        if out is None:
-            stopped = list(expected)
-            detail = 'supervisorctl unavailable'
-        else:
-            status_map = {}
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 2:
-                    status_map[parts[0]] = parts[1].upper()
-            targets = expected if expected else sorted(status_map.keys())
-            for prog in targets:
-                if status_map.get(prog) == 'RUNNING':
-                    running.append(prog)
-                else:
-                    stopped.append(prog)
-
-        last_task_age = None
-        if isinstance(task_dir, str) and os.path.isdir(task_dir):
-            newest = None
-            try:
-                with os.scandir(task_dir) as it:
-                    for idx, entry in enumerate(it):
-                        if idx >= 500:
-                            break
-                        try:
-                            mt = entry.stat(follow_symlinks=False).st_mtime
-                            if newest is None or mt > newest:
-                                newest = mt
-                        except OSError:
-                            continue
-                if newest is not None:
-                    last_task_age = max(0, int(now_ts - newest))
-            except OSError:
-                pass
-
-        item = {
+        entry = {
             'id': sid,
             'label': label,
-            'runningPrograms': running,
-            'stoppedPrograms': stopped,
-            'checkedAt': now_ts,
+            'runningPrograms': [str(p) for p in (item.get('runningPrograms') or [])],
+            'stoppedPrograms': [str(p) for p in (item.get('stoppedPrograms') or [])],
+            'checkedAt': int(item.get('checkedAt') or now_ts),
         }
-        if last_task_age is not None:
-            item['lastTaskAgeSec'] = last_task_age
-        if detail:
-            item['detail'] = detail
-        results.append(item)
+        if item.get('lastTaskAgeSec') is not None:
+            entry['lastTaskAgeSec'] = int(item['lastTaskAgeSec'])
+        if item.get('detail'):
+            entry['detail'] = str(item['detail'])
+        results.append(entry)
     return results
 
 
@@ -611,6 +635,7 @@ def main():
 
     now_ts = int(time.time())
     visible = has_journal_visibility()
+    probe_snap, snap_stale = read_container_probe_snapshot(profile, now_ts)
 
     payload = {
         'identity': read_machine_identity(),
@@ -624,9 +649,9 @@ def main():
         'failedUnits': collect_failed_units(),
         'ssh': collect_ssh(now_ts, visible),
         'certs': collect_tls_certs(profile, now_ts),
-        'containers': collect_containers(profile, now_ts),
+        'containers': collect_containers(profile, probe_snap, snap_stale),
         'httpProbes': collect_http_probes(profile, now_ts),
-        'supervisors': collect_supervisor_checks(profile, now_ts),
+        'supervisors': collect_supervisor_checks(profile, now_ts, probe_snap, snap_stale),
         'externalProbes': collect_external_sample_dbs(profile, now_ts),
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')

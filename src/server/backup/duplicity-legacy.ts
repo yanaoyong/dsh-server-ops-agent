@@ -26,7 +26,7 @@ import {
 
 /**
  * Read-only adapter for legacy duplicity archives.
- * Strictly reads keyless exported catalogs under `/var/lib/server-ops-agent/catalog/<vaultId>/`;
+ * Strictly reads keyless exported catalogs under `/var/lib/server-ops-agent-root/catalog/<vaultId>/`;
  * never reads passphrases, GPG keys, or cloud credentials.
  */
 export class DuplicityLegacyAdapter implements BackupReadAdapter {

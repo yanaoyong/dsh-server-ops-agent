@@ -39,12 +39,14 @@ import { OpsSampler, type ProbeRunner } from './sampler.js'
 
 export interface DaemonOptions {
   stateDir?: string
+  rootStateDir?: string
   runtimeDir?: string
   profilePath?: string
   catalogRoot?: string
   jobsDir?: string
   resultsDir?: string
   restoreRoot?: string
+  probesDir?: string
   machineId?: string
   configuredHost?: string
   hostname?: string
@@ -111,13 +113,17 @@ export class ServerOpsDaemon {
       serverId: options.serverId
     })
 
+    const rootStateDir =
+      options.rootStateDir ?? process.env.SERVER_OPS_ROOT_STATE ?? '/var/lib/server-ops-agent-root'
     const catalogRoot =
-      options.catalogRoot ?? process.env.SERVER_OPS_CATALOG ?? path.join(this.stateDir, 'catalog')
+      options.catalogRoot ?? process.env.SERVER_OPS_CATALOG ?? path.join(rootStateDir, 'catalog')
     const jobsDir = options.jobsDir ?? process.env.SERVER_OPS_JOBS ?? path.join(this.stateDir, 'jobs')
     const resultsDir =
-      options.resultsDir ?? process.env.SERVER_OPS_RESULTS ?? path.join(this.stateDir, 'results')
+      options.resultsDir ?? process.env.SERVER_OPS_RESULTS ?? path.join(rootStateDir, 'results')
     const restoreRoot =
-      options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(this.stateDir, 'restores')
+      options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(rootStateDir, 'restores')
+    const probesDir =
+      options.probesDir ?? process.env.SERVER_OPS_PROBES_DIR ?? path.join(rootStateDir, 'probes')
 
     this.backupManager = new BackupCatalogManager(this.loadedProfile.profile.vaults, catalogRoot)
     this.jobManager = new JobManager({
@@ -135,6 +141,7 @@ export class ServerOpsDaemon {
       profile: this.loadedProfile.profile,
       backupManager: this.backupManager,
       probeScriptPath: options.probeScriptPath,
+      probesDir,
       probeRunner: options.probeRunner,
       nowFn: this.nowFn
     })

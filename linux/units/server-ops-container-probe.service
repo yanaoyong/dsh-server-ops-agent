@@ -1,0 +1,14 @@
+[Unit]
+Description=Export sanitized container and supervisor probe snapshot for server-ops-agent
+After=local-fs.target docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=server-ops-read
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=SERVER_OPS_PROFILE=/etc/server-ops-agent/profile.yaml
+Environment=SERVER_OPS_PROBES_DIR=/var/lib/server-ops-agent-root/probes
+ExecStart=/usr/bin/python3 -I /opt/server-ops-agent/current/container-probe.py
+UMask=0027
+PrivateTmp=true

@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+/**
+ * Release verification & npm @beta publish helper.
+ *
+ * Usage:
+ *   node scripts/publish-beta.mjs --check     # Verify npm tarball + linux-release.tgz without publishing
+ *   node scripts/publish-beta.mjs             # Run checks, publish to npm @beta, and update index.json
+ *   node scripts/publish-beta.mjs --sync-index # Update index.json ONLY after confirming version exists on npm
+ */
+
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const rootDir = path.resolve(__dirname, '..')
+const pkgPath = path.join(rootDir, 'package.json')
+const indexPath = path.join(rootDir, 'index.json')
+const linuxArchivePath = path.join(rootDir, 'generated/linux-release.tgz')
+const linuxShaPath = path.join(rootDir, 'generated/linux-release.sha256')
+
+const ABS_PATH_RE = /(?:\/Users\/|\/home\/)[^\s'"`*)}\]]+/g
+const FORBIDDEN_TAR_ENTRY_RE = /(?:^|\/)(?:test\/|.*\.test\.[cm]?[jt]sx?$|\.env(?:\.|$)|id_ed25519|id_rsa)/i
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+function scanTarball(tarballPath, label) {
+  const pyCheck = `
+import re, sys, tarfile
+
+tar_path = sys.argv[1]
+abs_re = re.compile(rb'(?:/Users/|/home/)[^\\s\\'"\`*)}\\]]+')
+forbidden_name_re = re.compile(r'(?:^|/)(?:test/|.*\\.test\\.[cm]?[jt]sx?$|\\.env(?:\\.|$)|id_ed25519|id_rsa)', re.I)
+
+errors = []
+count = 0
+with tarfile.open(tar_path, 'r:gz') as tar:
+    for m in tar.getmembers():
+        if not m.isfile():
+            continue
+        count += 1
+        if forbidden_name_re.search(m.name):
+            errors.append(f'Forbidden file in archive: {m.name}')
+        # Skip nested binary tarballs (verified separately)
+        if m.name.endswith('.tgz') or m.name.endswith('.tar.gz'):
+            continue
+        raw = tar.extractfile(m).read()
+        hit = abs_re.search(raw)
+        if hit:
+            errors.append(f'Absolute path leaked in {m.name}: {hit.group(0).decode("utf-8", errors="replace")}')
+
+if errors:
+    for e in errors:
+        sys.stderr.write(e + '\\n')
+    sys.exit(1)
+print(f'{count} files scanned cleanly')
+`
+  const out = execFileSync('/usr/bin/python3', ['-I', '-c', pyCheck, tarballPath], {
+    encoding: 'utf8'
+  }).trim()
+  console.log(`[ok] ${label}: ${out}`)
+}
+
+function runReleaseChecks(pkg) {
+  const linuxStat = statSync(linuxArchivePath)
+  if (linuxStat.size >= 1024 * 1024) {
+    throw new Error(`generated/linux-release.tgz (${linuxStat.size} bytes) exceeds 1 MiB`)
+  }
+  const actualLinuxSha = sha256File(linuxArchivePath)
+  const expectedLinuxSha = readFileSync(linuxShaPath, 'utf8').trim().split(/\s+/)[0]
+  if (actualLinuxSha !== expectedLinuxSha) {
+    throw new Error(`linux-release.sha256 mismatch: ${actualLinuxSha} != ${expectedLinuxSha}`)
+  }
+  scanTarball(linuxArchivePath, `linux-release.tgz (${linuxStat.size} bytes)`)
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-check-'))
+  try {
+    const packOut = execFileSync(
+      'npm',
+      ['pack', '--pack-destination', tmpDir, '--ignore-scripts'],
+      { cwd: rootDir, encoding: 'utf8' }
+    )
+    const tgzName = packOut.trim().split('\n').pop()?.trim()
+    if (!tgzName) {
+      throw new Error('npm pack did not report output tarball filename')
+    }
+    const tgzPath = path.join(tmpDir, tgzName)
+    scanTarball(tgzPath, `${tgzName} (${statSync(tgzPath).size} bytes)`)
+
+    // Confirm dist/ has no forbidden absolute paths either
+    const distFiles = ['dist/plugin.js', 'dist/workspace-tool.js', 'dist/client.js', 'dist/server.js']
+    for (const rel of distFiles) {
+      const content = readFileSync(path.join(rootDir, rel), 'utf8')
+      const hit = content.match(ABS_PATH_RE)
+      if (hit) {
+        throw new Error(`Absolute path leaked in ${rel}: ${hit[0]}`)
+      }
+      if (FORBIDDEN_TAR_ENTRY_RE.test(rel)) {
+        throw new Error(`Forbidden entry: ${rel}`)
+      }
+    }
+    return { tgzName, npmSha256: sha256File(tgzPath), linuxSha256: actualLinuxSha }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+function verifyPublishedOnNpm(pkg) {
+  const out = execFileSync('npm', ['view', `${pkg.name}@${pkg.version}`, 'version'], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim()
+  if (out !== pkg.version) {
+    throw new Error(`npm registry returned version "${out}" instead of "${pkg.version}"`)
+  }
+}
+
+function updateIndexJson(pkg) {
+  const index = JSON.parse(readFileSync(indexPath, 'utf8'))
+  const plugin = index.plugins?.find((p) => p.name === pkg.name)
+  if (!plugin) {
+    throw new Error(`Plugin "${pkg.name}" not found in index.json`)
+  }
+  const entry = {
+    version: pkg.version,
+    publishTimestamp: Math.floor(Date.now() / 1000),
+    engines: {
+      dsh: pkg.engines?.dsh
+    },
+    compatibility: pkg.dsh?.compatibility,
+    source: {
+      type: 'npm',
+      registry: pkg.publishConfig?.registry ?? 'https://registry.npmjs.org/'
+    }
+  }
+  const remaining = (plugin.versions ?? []).filter((v) => v.version !== pkg.version)
+  plugin.versions = [entry, ...remaining]
+  writeFileSync(indexPath, `${JSON.stringify(index, null, 2)}\n`, 'utf8')
+  console.log(`[ok] Updated index.json with verified npm version ${pkg.version}`)
+}
+
+const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+const args = new Set(process.argv.slice(2))
+
+if (args.has('--check')) {
+  runReleaseChecks(pkg)
+  process.exit(0)
+}
+
+if (args.has('--sync-index')) {
+  verifyPublishedOnNpm(pkg)
+  updateIndexJson(pkg)
+  process.exit(0)
+}
+
+// Full publish flow: requires active npm login
+try {
+  const whoami = execFileSync('npm', ['whoami'], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim()
+  console.log(`[ok] npm authenticated as ${whoami}`)
+} catch {
+  console.error(
+    'npm is not logged in (E401). Please run `npm login` first, then re-run:\n' +
+      '  node scripts/publish-beta.mjs\n' +
+      'index.json was NOT modified so it never advertises an unpublished npm version.'
+  )
+  process.exit(1)
+}
+
+runReleaseChecks(pkg)
+execFileSync('npm', ['publish', '--tag', 'beta', '--access', 'public'], {
+  cwd: rootDir,
+  stdio: 'inherit'
+})
+verifyPublishedOnNpm(pkg)
+updateIndexJson(pkg)
+console.log(
+  `\nPublished ${pkg.name}@${pkg.version} to npm @beta and updated index.json.\n` +
+    `Next: git add index.json && git commit -m "chore: advertise ${pkg.version} in index.json" && git push`
+)

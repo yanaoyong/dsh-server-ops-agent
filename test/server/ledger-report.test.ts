@@ -216,4 +216,81 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
     writeFileSync(badPath, 'schemaVersion: 1\nautoFix: true\n')
     expect(() => loadProfile({ profilePath: badPath })).toThrow(/Forbidden/i)
   })
+
+  it('N4: prunes samples older than 30 days automatically while keeping recent samples and open-incident evidence', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-retain-'))
+    dirs.push(tmp)
+
+    const loaded = loadProfile({ profilePath: path.join(tmp, 'missing.yaml') })
+    const ledger = new ServerLedger(tmp)
+    try {
+      const identity = ledger.ensureHostIdentity({
+        machineId: 'abcdef0123456789abcdef0123456789',
+        configuredHost: 'app-node-retain'
+      })
+      const nowTs = 1764374400
+      const oldTs = nowTs - 35 * 86400
+      const recentTs = nowTs - 5 * 86400
+
+      // Seed aged non-incident sample (should be pruned)
+      ledger.observe(identity.hostId, 'cpu', 'ok', { load15: 0.2, cores: 4 }, oldTs, { openCase: false })
+      // Seed aged sample attached to an OPEN incident (must be preserved)
+      ledger.observe(identity.hostId, 'disk:/data', 'bad', { usedPct: 95 }, oldTs, { openCase: true })
+      // Seed recent sample (must be preserved)
+      ledger.observe(identity.hostId, 'cpu', 'ok', { load15: 0.3, cores: 4 }, recentTs, { openCase: false })
+      // Seed aged journal_minutes, directory_sizes, idempotency_keys
+      ledger.recordSshMinute(identity.hostId, oldTs, 5, oldTs)
+      ledger.recordSshMinute(identity.hostId, recentTs, 1, recentTs)
+      ledger.recordDirectorySize(identity.hostId, '/var/log', 1024, oldTs)
+      ledger.recordDirectorySize(identity.hostId, '/var/log', 2048, recentTs)
+      ledger.recordIdempotentJobId('req-old', 'restore', 'job-old-1', oldTs)
+      ledger.recordIdempotentJobId('req-new', 'restore', 'job-new-1', recentTs)
+
+      const backupManager = new BackupCatalogManager([], path.join(tmp, 'catalog'))
+      const sampler = new OpsSampler({
+        ledger,
+        identity,
+        profile: loaded.profile,
+        backupManager,
+        retentionDays: 30,
+        nowFn: () => nowTs
+      })
+
+      // Ingesting a fresh probe automatically runs the daily 30-day retention cleanup
+      await sampler.ingestProbeResult(
+        {
+          hostname: 'app-node-retain',
+          collectedAt: nowTs,
+          cpu: { load1: 0.1, load5: 0.1, load15: 0.1, cores: 4 },
+          memory: { totalBytes: 8e9, availableBytes: 4e9, usedPct: 50, availPct: 50 },
+          mounts: [{ mount: '/', totalBytes: 50e9, usedBytes: 20e9, availBytes: 30e9, usedPct: 40 }],
+          failedUnits: [],
+          ssh: { failures5m: 0, windowComplete: true }
+        },
+        nowTs
+      )
+
+      const oldCpuCount = (
+        ledger.db.prepare('SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal=? AND ts=?').get(identity.hostId, 'cpu', oldTs) as { cnt: number }
+      ).cnt
+      const openIncCount = (
+        ledger.db.prepare('SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal=? AND ts=?').get(identity.hostId, 'disk:/data', oldTs) as { cnt: number }
+      ).cnt
+      const recentCpuCount = (
+        ledger.db.prepare('SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal=? AND ts=?').get(identity.hostId, 'cpu', recentTs) as { cnt: number }
+      ).cnt
+      const jmCount = (ledger.db.prepare('SELECT COUNT(*) AS cnt FROM journal_minutes').get() as { cnt: number }).cnt
+      const dsCount = (ledger.db.prepare('SELECT COUNT(*) AS cnt FROM directory_sizes').get() as { cnt: number }).cnt
+      const ikCount = (ledger.db.prepare('SELECT COUNT(*) AS cnt FROM idempotency_keys').get() as { cnt: number }).cnt
+
+      expect(oldCpuCount).toBe(0)
+      expect(openIncCount).toBe(1)
+      expect(recentCpuCount).toBe(1)
+      expect(jmCount).toBe(1)
+      expect(dsCount).toBe(1)
+      expect(ikCount).toBe(1)
+    } finally {
+      ledger.close()
+    }
+  })
 })

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -138,8 +138,9 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
 
     const profile = {
       schemaVersion: 1,
+      sampleIntervalSec: 60,
       thresholds: { mounts: { '/': { badPct: 90 } } },
-      containers: [],
+      containers: [{ name: 'web-app', label: 'Web App', required: true }],
       httpProbes: [],
       externalSampleDbs: [
         {
@@ -154,21 +155,52 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
           staleAfterSec: 300
         }
       ],
-      supervisorChecks: []
+      supervisorChecks: [
+        {
+          id: 'app-sup',
+          label: 'App Supervisor',
+          container: 'web-app',
+          expectedPrograms: ['worker', 'sshd']
+        }
+      ]
     }
+
+    const probesDir = path.join(tmp, 'probes')
+    mkdirSync(probesDir, { recursive: true })
+    const snapFile = path.join(probesDir, 'containers.json')
+    writeFileSync(
+      snapFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        collectedAt: nowTs - 15,
+        containers: [
+          { name: 'web-app', label: 'Web App', image: 'nginx:alpine', state: 'running', health: 'healthy', uptimeSec: 3600, restartCount: 0 }
+        ],
+        supervisors: [
+          { id: 'app-sup', label: 'App Supervisor', runningPrograms: ['worker', 'sshd'], stoppedPrograms: [], checkedAt: nowTs - 15 }
+        ]
+      })
+    )
 
     const probePath = path.join(rootDir, 'linux/probes/linux-probe.py')
     const out = execFileSync('/usr/bin/python3', ['-I', probePath], {
       input: JSON.stringify(profile),
+      env: { ...process.env, SERVER_OPS_PROBES_DIR: probesDir },
       encoding: 'utf8'
     })
     const parsed = JSON.parse(out.trim()) as {
       cpu: { cores: number }
       mounts: Array<{ mount: string }>
+      containers: Array<{ name: string; state: string; health: string; stale?: boolean }>
+      supervisors: Array<{ id: string; runningPrograms: string[]; stoppedPrograms: string[]; stale?: boolean }>
       externalProbes: Array<{ id: string; state: string; stale: boolean; facts: { depth: number } }>
     }
     expect(parsed.cpu.cores).toBeGreaterThan(0)
     expect(parsed.mounts.some((m) => m.mount === '/')).toBe(true)
+    expect(parsed.containers).toHaveLength(1)
+    expect(parsed.containers[0]).toMatchObject({ name: 'web-app', state: 'running', health: 'healthy' })
+    expect(parsed.supervisors).toHaveLength(1)
+    expect(parsed.supervisors[0]).toMatchObject({ id: 'app-sup', runningPrograms: ['worker', 'sshd'], stoppedPrograms: [] })
     expect(parsed.externalProbes).toHaveLength(1)
     expect(parsed.externalProbes[0]).toMatchObject({
       id: 'ext-queue',
@@ -176,6 +208,30 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
       stale: false,
       facts: { depth: 3 }
     })
+
+    // Stale snapshot (> 180s old) must be marked stale / unknown
+    const staleTs = nowTs - 600
+    writeFileSync(
+      snapFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        collectedAt: staleTs,
+        containers: [{ name: 'web-app', state: 'running', health: 'healthy', restartCount: 0 }],
+        supervisors: [{ id: 'app-sup', runningPrograms: ['worker', 'sshd'], stoppedPrograms: [], checkedAt: staleTs }]
+      })
+    )
+    utimesSync(snapFile, staleTs, staleTs)
+    const staleOut = execFileSync('/usr/bin/python3', ['-I', probePath], {
+      input: JSON.stringify(profile),
+      env: { ...process.env, SERVER_OPS_PROBES_DIR: probesDir },
+      encoding: 'utf8'
+    })
+    const staleParsed = JSON.parse(staleOut.trim()) as {
+      containers: Array<{ name: string; state: string; stale?: boolean }>
+      supervisors: Array<{ id: string; stale?: boolean; detail?: string }>
+    }
+    expect(staleParsed.containers[0]).toMatchObject({ name: 'web-app', state: 'unknown', stale: true })
+    expect(staleParsed.supervisors[0]).toMatchObject({ id: 'app-sup', stale: true })
   })
 
   it('switches DSH profile bundles atomically between old and new via ops-switch.sh', () => {

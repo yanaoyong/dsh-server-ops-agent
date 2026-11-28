@@ -1,6 +1,6 @@
-# 在 DSH 连接并部署 Linux 服务器（`v0.4.0-beta.1`）
+# 在 DSH 连接并部署 Linux 服务器（`v0.4.0-beta.2`）
 
-本指南适用于公开 beta `0.4.0-beta.1`。
+本指南适用于公开 beta `0.4.0-beta.2`。
 
 - **DSH 兼容范围**：`>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`（已在 `0.2.2-rc.5` 验收）。
 - **Linux 服务端要求**：`systemd`、OpenSSH、Python 3、`flock`、`tar`、`sha256sum` 及可运行 Node.js 22 的 glibc 环境（支持 Linux `arm64` 与 `x86_64`）。两端保持相同版本号。
@@ -16,9 +16,9 @@
    ```text
    https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json
    ```
-3. **通过 GitHub Release 离线 `.tgz` 安装**：从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.4.0-beta.1.tgz` 并核对 `SHA256SUMS` 后运行：
+3. **通过 GitHub Release 离线 `.tgz` 安装**：从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.4.0-beta.2.tgz` 并核对 `SHA256SUMS` 后运行：
    ```sh
-   dsh plugin --profile <你的profile> add "file:/path/to/dsh-server-ops-agent-0.4.0-beta.1.tgz" --offline
+   dsh plugin --profile <你的profile> add "file:/path/to/dsh-server-ops-agent-0.4.0-beta.2.tgz" --offline
    ```
 
 ---
@@ -43,11 +43,11 @@
 
 ## 三、手工离线安装、升级与回滚
 
-从 GitHub Release 下载 `server-ops-agent-linux-0.4.0-beta.1.tgz` 与 `SHA256SUMS`，核对 SHA-256 校验值后解压至服务器临时目录：
+从 GitHub Release 下载 `server-ops-agent-linux-0.4.0-beta.2.tgz` 与 `SHA256SUMS`，核对 SHA-256 校验值后解压至服务器临时目录：
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-mkdir -p /tmp/server-ops-release && tar -xzf server-ops-agent-linux-0.4.0-beta.1.tgz -C /tmp/server-ops-release
+mkdir -p /tmp/server-ops-release && tar -xzf server-ops-agent-linux-0.4.0-beta.2.tgz -C /tmp/server-ops-release
 cd /tmp/server-ops-release
 
 # 1. 首次安装
@@ -80,12 +80,13 @@ sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 | 路径 / 单元 | 权限 / 属主 | 职责与安全边界 |
 | --- | --- | --- |
 | `/usr/local/bin/dsh-server-ops` | `0755 root:root` | SSH 唯一执行入口，按动词转发至 `read.sock` 或 `admin.sock` |
-| `server-ops-agent.service` | `User=server-ops` | 低权限守护进程（`ProtectSystem=strict`、`NoNewPrivileges`），60s 采样、SQLite WAL、07:00 纯函数早报，**永不接触备份密钥** |
-| `server-ops-jobs.path` / `.service` | `root` (`oneshot`) | 监控 `/var/lib/server-ops-agent/jobs/` 中 `0600` 任务文件，校验 `O_NOFOLLOW`、UID 与白名单动词后执行快照/重试/隔离恢复 |
-| `server-ops-catalog-export.timer` | `root` (`oneshot`) | 定期导出备份快照只读目录索引至 `/var/lib/server-ops-agent/catalog/` |
+| `server-ops-agent.service` | `User=server-ops` | 低权限守护进程（`ProtectSystem=strict`、`NoNewPrivileges`，**不含 `docker` 组**），60s 采样、SQLite WAL（30 天留存清理）、07:00 纯函数早报，**永不接触备份密钥** |
+| `server-ops-container-probe.timer` | `root` (`oneshot`) | 每 60s 以 root 执行只读容器/supervisor 探测，导出脱敏 JSON 至 `/var/lib/server-ops-agent-root/probes/containers.json`（`0640 root:server-ops-read`） |
+| `server-ops-jobs.path` / `.service` | `root` (`oneshot`) | 监控 `/var/lib/server-ops-agent/jobs/` 中 `0600` 任务文件，使用 root 独占 `/run/server-ops-agent-jobs/job-runner.lock` 与 `O_NOFOLLOW`/`dirfd` 校验执行白名单任务 |
+| `server-ops-catalog-export.timer` | `root` (`oneshot`) | 定期导出备份快照只读目录索引至 `/var/lib/server-ops-agent-root/catalog/`（替代旧版历史索引单元） |
 | `/etc/server-ops-agent/profile.yaml` | `0644 root:root` | 只读监测配置（挂载点阈值、容器、HTTP 探针、日报时区与备份库元数据路径）；拒绝未知键、自动修复键与凭据键 |
 | `/etc/server-ops-agent/vaults.d/` | `0700 root:root` | 仅 root 可读的备份库凭据/环境配置目录，`server-ops` 守护进程无权访问 |
-| `/var/lib/server-ops-agent/restores/` | `0750 root:server-ops-read` | 所有恢复任务强制落盘至 `<jobId>/files` 隔离目录，绝不覆盖原工作区文件 |
+| `/var/lib/server-ops-agent-root/` | `0755 root:root` | root 所有父目录，子目录 `results/`、`restores/`、`catalog/`、`probes/` 均为 `0750 root:server-ops-read`；恢复强制落盘至 `restores/<jobId>/files`，绝不覆盖原文件 |
 
 ### 3. 配置 `restic` 一等时间机器
 1. 参考安装目录内的 `profile.example.yaml`，在 `/etc/server-ops-agent/profile.yaml` 的 `vaults:` 中声明本地与远端 `restic` 备份库元数据（不写入任何密码或 Token）。
