@@ -1,0 +1,87 @@
+# /etc/server-ops-agent/profile.yaml (example, root:root 0644)
+# Read-only monitoring, thresholds, and pure-function 07:00 daily report settings.
+# Unknown keys and any automation/remediation/credential keys are strictly rejected.
+
+schemaVersion: 1
+timezone: Asia/Shanghai
+dailyReportHour: 7
+sampleIntervalSec: 60
+
+thresholds:
+  defaultMountPct: 85
+  mounts:
+    /:
+      warnPct: 80
+      badPct: 90
+    /data:
+      warnPct: 80
+      badPct: 88
+    /srv/workspace:
+      warnPct: 78
+      badPct: 85
+  memAvailPct: 15
+  loadPerCpu: 2.0
+  inodePct: 85
+  certReportDays: 30
+  certAlertDays: 14
+  sshFailures5m: 20
+
+containers:
+  - name: web-gateway
+    label: Web Gateway
+    required: true
+    restartWarnDelta: 2
+  - name: app-worker
+    label: Application Worker
+    required: true
+    restartWarnDelta: 3
+
+httpProbes:
+  - id: main-health
+    label: Primary Health Endpoint
+    url: https://app.example.com/health
+    expectStatus: [200, 204]
+    timeoutMs: 5000
+
+caddyfilePath: /etc/caddy/Caddyfile
+
+# Optional declarative read-only SQLite probe sources
+externalSampleDbs:
+  - id: workspace-monitor
+    label: Workspace Monitor Probe
+    dbPath: /var/lib/example-monitor/samples.sqlite
+    table: samples
+    tsColumn: ts
+    signalColumn: signal
+    stateColumn: state
+    valueColumn: value
+    staleAfterSec: 600
+
+# Optional declarative supervisor & periodic task freshness checks
+supervisorChecks:
+  - id: worker-supervisor
+    label: Worker Supervisor
+    container: app-worker
+    socketPath: /var/run/supervisor.sock
+    expectedPrograms: [scheduler, indexer]
+    taskDir: /srv/workspace/tasks
+    maxTaskAgeSec: 3600
+
+# Backup vaults (metadata paths only; credentials never belong in profile.yaml)
+vaults:
+  - id: local-restic
+    label: Local Restic Repo
+    engine: restic
+    role: local
+    provider: local
+    metadataPath: /var/lib/server-ops-agent/vaults/local-restic.json
+    staleAfterSec: 28800
+    readOnly: false
+  - id: remote-s3
+    label: Remote Object Storage
+    engine: restic
+    role: remote
+    provider: s3
+    metadataPath: /var/lib/server-ops-agent/vaults/remote-s3.json
+    staleAfterSec: 86400
+    readOnly: false
