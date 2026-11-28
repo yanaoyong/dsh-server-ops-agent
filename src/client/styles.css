@@ -1,0 +1,51 @@
+.ops-root {
+  height: 100%;
+  width: 100%;
+  overflow: auto;
+  color: var(--dsw-alias-label-primary, #172d36);
+  background: var(--dsw-alias-bg-layer-1, #f5f7f8);
+  font-family: var(--dsw-font-sans, system-ui, -apple-system, sans-serif);
+}
+
+.ops-shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+}
+
+.ops-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, #d5dfe1);
+}
+
+.ops-tabs {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.ops-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1, #d5dfe1);
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #172d36);
+  cursor: pointer;
+}
+
+.ops-tab[aria-selected='true'] {
+  background: var(--dsw-alias-brand-bg-subtle, #e3f2ee);
+  border-color: var(--dsw-alias-brand-primary, #006d69);
+}
+
+.ops-card {
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l1, #d5dfe1);
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+}

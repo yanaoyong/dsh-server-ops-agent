@@ -1,38 +1,54 @@
 {
   "name": "dsh-server-ops-agent",
-  "version": "0.3.0-beta.1",
+  "version": "0.4.0-beta.1",
+  "description": "Linux 巡检、备份时间机器与原生运维会话的 DeepSeek Harness 插件",
   "license": "MIT",
   "type": "module",
-  "exports": {
-    ".": "./plugin.js",
-    "./client": "./client.js",
-    "./workspace-tool": "./workspace-tool.js"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yanaoyong/dsh-server-ops-agent.git"
   },
+  "homepage": "https://github.com/yanaoyong/dsh-server-ops-agent",
   "engines": {
     "node": ">=22.13",
-    "dsh": "0.2.2-rc.5"
+    "dsh": ">=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1"
   },
-  "scripts": {
-    "build:plugin": "node build-plugin.mjs",
-    "prepack": "npm run build:plugin",
-    "test": "npm run build:plugin && node --test test/*.test.mjs"
+  "main": "dist/plugin.js",
+  "types": "dist/plugin.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./client": "./dist/client.js",
+    "./workspace-tool": {
+      "types": "./dist/workspace-tool.d.ts",
+      "default": "./dist/workspace-tool.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "client.js",
-    "connection-protocol.js",
-    "connections.js",
+    "dist/plugin.js",
+    "dist/plugin.d.ts",
+    "dist/workspace-tool.js",
+    "dist/workspace-tool.d.ts",
+    "dist/client.js",
     "cordis.patch.yml",
-    "generated/ssh-client.cjs",
     "generated/ssh-licenses.txt",
-    "native-workspace.js",
-    "plugin.js",
-    "ssh-client.js",
-    "workspace-tool.js",
-    "DSH-Linux-首次连接.md",
-    "deployment.js",
     "generated/linux-release.tgz",
-    "generated/linux-release.json"
+    "generated/linux-release.json",
+    "DSH-Linux-首次连接.md",
+    "LICENSE",
+    "README.md"
   ],
+  "scripts": {
+    "build": "tsdown && node scripts/generate-ssh-licenses.mjs",
+    "pack:linux": "node scripts/pack-linux.mjs",
+    "prepack": "pnpm run build && pnpm run pack:linux",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -45,16 +61,44 @@
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.2.0-rc.2+": "compatible",
+        "0.2.1-rc.2+": "compatible",
+        "0.2.2-rc.1+": "compatible",
+        "0.2.2-rc.3+": "compatible"
+      }
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4 || >=4.0.6-alpha.2 <5.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^18.3.20",
+    "@types/react-dom": "^18.3.6",
+    "@types/ssh2": "^1.15.0",
     "esbuild": "0.25.12",
-    "ssh2": "1.17.0"
-  },
-  "description": "Linux 巡检、日报和原生运维会话的 DeepSeek Harness 插件",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/yanaoyong/dsh-server-ops-agent.git"
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ssh2": "1.17.0",
+    "tsdown": "^0.15.12",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.0"
   },
   "publishConfig": {
     "access": "public",
