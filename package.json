@@ -28,23 +28,21 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist/plugin.js",
-    "dist/plugin.d.ts",
-    "dist/workspace-tool.js",
-    "dist/workspace-tool.d.ts",
-    "dist/client.js",
-    "cordis.patch.yml",
-    "generated/ssh-licenses.txt",
+    "dist/*",
     "generated/linux-release.tgz",
+    "generated/linux-release.sha256",
     "generated/linux-release.json",
-    "DSH-Linux-首次连接.md",
+    "generated/ssh-licenses.txt",
+    "cordis.patch.yml",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "docs/",
+    "DSH-Linux-首次连接.md"
   ],
   "scripts": {
     "build": "tsdown && node scripts/generate-ssh-licenses.mjs",
     "pack:linux": "node scripts/pack-linux.mjs",
-    "prepack": "pnpm run build && pnpm run pack:linux",
+    "prepack": "npm run build && npm run pack:linux",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
