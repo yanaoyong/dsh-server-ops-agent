@@ -563,6 +563,15 @@ export function browseCatalogSqlite(options: {
 
   const { db, schema } = openReadOnlyCatalog(dbPath)
   try {
+    if (query) {
+      // Zero-copy read-only mmap eliminates ~50k pread() syscalls on 1M+ row searches;
+      // unmapped immediately when `db.close()` runs in `finally`.
+      try {
+        db.exec('PRAGMA mmap_size = 536870912')
+      } catch {
+        // Ignore on environments that restrict mmap
+      }
+    }
     const hasMetadataCols = schema === 'dict' || schema === 'normalized'
 
     // Fast SQL-paginated path when not filtering by onlyChanged
@@ -626,8 +635,13 @@ export function browseCatalogSqlite(options: {
         }
       }
 
-      // Dict schema search with SQL LIMIT/OFFSET
-      const pattern = `%${escapeLike(query.toLowerCase())}%`
+      // Dict schema search with fast single-pass optimization:
+      // 1. When `query` has no '/', matching `p.path || '/' || f.name` is mathematically
+      //    equivalent to matching `parents.path` (tiny table) OR `files.name` (avoiding
+      //    1M+ JOIN lookups and string concatenations on non-matching rows).
+      // 2. Fetch `limit + 1` rows first so selective queries (< limit hits) never scan twice for COUNT(*).
+      const qLower = query.toLowerCase()
+      const pattern = `%${escapeLike(qLower)}%`
       const fullExpr = "CASE WHEN p.path = '' THEN f.name ELSE p.path || '/' || f.name END"
       let totalCount: number
       let rows: Array<{
@@ -639,17 +653,7 @@ export function browseCatalogSqlite(options: {
       }>
       if (dirPath) {
         const [lo, hi] = slashPrefixRange(dirPath)
-        totalCount = (
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM files f
-               JOIN parents p ON p.id = f.parent_id
-               WHERE (p.path = ? OR (p.path >= ? AND p.path < ?))
-                 AND lower(${fullExpr}) LIKE ? ESCAPE '\\'`
-            )
-            .get(dirPath, lo, hi, pattern) as { cnt: number }
-        ).cnt
-        rows = db
+        const rawRows = db
           .prepare(
             `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
              FROM files f
@@ -659,18 +663,67 @@ export function browseCatalogSqlite(options: {
              ORDER BY (f.kind = 'dir') DESC, p.path ASC, f.name ASC
              LIMIT ? OFFSET ?`
           )
-          .all(dirPath, lo, hi, pattern, limit, offset) as typeof rows
+          .all(dirPath, lo, hi, pattern, limit + 1, offset) as typeof rows
+        if (rawRows.length <= limit) {
+          rows = rawRows
+          totalCount = offset + rawRows.length
+        } else {
+          rows = rawRows.slice(0, limit)
+          totalCount = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM files f
+                 JOIN parents p ON p.id = f.parent_id
+                 WHERE (p.path = ? OR (p.path >= ? AND p.path < ?))
+                   AND lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+              )
+              .get(dirPath, lo, hi, pattern) as { cnt: number }
+          ).cnt
+        }
+      } else if (!qLower.includes('/')) {
+        // Check matching parent directories first (small dictionary table)
+        const matchingParents = db
+          .prepare(`SELECT id FROM parents WHERE lower(path) LIKE ? ESCAPE '\\'`)
+          .all(pattern) as Array<{ id: number }>
+
+        const parentMatchSql =
+          matchingParents.length > 0
+            ? `SELECT f.parent_id, f.name, f.kind, f.size, f.mtime FROM files f
+               WHERE lower(f.name) LIKE ? ESCAPE '\\'
+               UNION
+               SELECT f.parent_id, f.name, f.kind, f.size, f.mtime FROM files f
+               WHERE f.parent_id IN (${matchingParents.map(() => '?').join(',')})`
+            : `SELECT f.parent_id, f.name, f.kind, f.size, f.mtime FROM files f
+               WHERE lower(f.name) LIKE ? ESCAPE '\\'`
+        const matchParams: Array<string | number> =
+          matchingParents.length > 0
+            ? [pattern, ...matchingParents.map((p) => p.id)]
+            : [pattern]
+
+        const rawRows = db
+          .prepare(
+            `WITH matched AS (${parentMatchSql})
+             SELECT p.path AS parent, m.name, m.kind, m.size, m.mtime
+             FROM matched m
+             JOIN parents p ON p.id = m.parent_id
+             ORDER BY (m.kind = 'dir') DESC, p.path ASC, m.name ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(...matchParams, limit + 1, offset) as typeof rows
+
+        if (rawRows.length <= limit) {
+          rows = rawRows
+          totalCount = offset + rawRows.length
+        } else {
+          rows = rawRows.slice(0, limit)
+          totalCount = (
+            db
+              .prepare(`WITH matched AS (${parentMatchSql}) SELECT COUNT(*) AS cnt FROM matched`)
+              .get(...matchParams) as { cnt: number }
+          ).cnt
+        }
       } else {
-        totalCount = (
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM files f
-               JOIN parents p ON p.id = f.parent_id
-               WHERE lower(${fullExpr}) LIKE ? ESCAPE '\\'`
-            )
-            .get(pattern) as { cnt: number }
-        ).cnt
-        rows = db
+        const rawRows = db
           .prepare(
             `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
              FROM files f
@@ -679,7 +732,22 @@ export function browseCatalogSqlite(options: {
              ORDER BY (f.kind = 'dir') DESC, p.path ASC, f.name ASC
              LIMIT ? OFFSET ?`
           )
-          .all(pattern, limit, offset) as typeof rows
+          .all(pattern, limit + 1, offset) as typeof rows
+        if (rawRows.length <= limit) {
+          rows = rawRows
+          totalCount = offset + rawRows.length
+        } else {
+          rows = rawRows.slice(0, limit)
+          totalCount = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM files f
+                 JOIN parents p ON p.id = f.parent_id
+                 WHERE lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+              )
+              .get(pattern) as { cnt: number }
+          ).cnt
+        }
       }
       const entries = rows.map((r) => {
         const parent = decodeText(r.parent)
@@ -755,7 +823,10 @@ export function browseCatalogSqlite(options: {
         }
       }
 
+      const hasAsciiLetter = /[A-Za-z]/.test(query)
       const pattern = `%${escapeLike(query.toLowerCase())}%`
+      const matchClause = hasAsciiLetter ? "path LIKE ? ESCAPE '\\'" : 'instr(path, ?) > 0'
+      const matchArg = hasAsciiLetter ? pattern : query
       let totalCount: number
       let rows: Array<{
         parent: unknown
@@ -767,41 +838,53 @@ export function browseCatalogSqlite(options: {
       }>
       if (dirPath) {
         const prefixPattern = `${escapeLike(dirPath)}/%`
-        totalCount = (
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM files
-               WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
-                 AND lower(path) LIKE ? ESCAPE '\\'`
-            )
-            .get(dirPath, prefixPattern, pattern) as { cnt: number }
-        ).cnt
-        rows = db
+        const rawRows = db
           .prepare(
             `SELECT parent, name, path, kind, size, mtime FROM files
              WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
-               AND lower(path) LIKE ? ESCAPE '\\'
+               AND ${matchClause}
              ORDER BY (kind = 'dir') DESC, path ASC
              LIMIT ? OFFSET ?`
           )
-          .all(dirPath, prefixPattern, pattern, limit, offset) as typeof rows
+          .all(dirPath, prefixPattern, matchArg, limit + 1, offset) as typeof rows
+        if (rawRows.length <= limit) {
+          rows = rawRows
+          totalCount = offset + rawRows.length
+        } else {
+          rows = rawRows.slice(0, limit)
+          totalCount = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM files
+                 WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
+                   AND ${matchClause}`
+              )
+              .get(dirPath, prefixPattern, matchArg) as { cnt: number }
+          ).cnt
+        }
       } else {
-        totalCount = (
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM files
-               WHERE lower(path) LIKE ? ESCAPE '\\'`
-            )
-            .get(pattern) as { cnt: number }
-        ).cnt
-        rows = db
+        const rawRows = db
           .prepare(
             `SELECT parent, name, path, kind, size, mtime FROM files
-             WHERE lower(path) LIKE ? ESCAPE '\\'
+             WHERE ${matchClause}
              ORDER BY (kind = 'dir') DESC, path ASC
              LIMIT ? OFFSET ?`
           )
-          .all(pattern, limit, offset) as typeof rows
+          .all(matchArg, limit + 1, offset) as typeof rows
+        if (rawRows.length <= limit) {
+          rows = rawRows
+          totalCount = offset + rawRows.length
+        } else {
+          rows = rawRows.slice(0, limit)
+          totalCount = (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM files
+                 WHERE ${matchClause}`
+              )
+              .get(matchArg) as { cnt: number }
+          ).cnt
+        }
       }
       const entries = rows.map((r) =>
         toBrowseEntry(
@@ -935,6 +1018,7 @@ function executeSqlAttachedDiff(params: {
     `)
 
     const queryLike = query ? `%${escapeLike(query.toLowerCase())}%` : null
+    let precomputedEitherHasNull: boolean | null = null
     const { parent: prefixParent, name: prefixName } = pathPrefix
       ? splitParentName(pathPrefix)
       : { parent: '', name: '' }
@@ -1114,7 +1198,7 @@ function executeSqlAttachedDiff(params: {
       const aKindExpr = sqlNormKind('a.kind')
 
       const p1Conds: string[] = [
-        `(a.name IS NULL OR ${bKindExpr} != ${aKindExpr} OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))`
+        `(a.name IS NULL OR (b.kind != a.kind AND ${bKindExpr} != ${aKindExpr}) OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))`
       ]
       const p1Args: Array<string> = []
       if (pathPrefix) {
@@ -1125,22 +1209,6 @@ function executeSqlAttachedDiff(params: {
         p1Conds.push("lower(b.path) LIKE ? ESCAPE '\\'")
         p1Args.push(queryLike)
       }
-
-      db.prepare(
-        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
-         SELECT
-           b.path,
-           b.name,
-           CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
-           CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
-           b.size,
-           a.size,
-           b.mtime,
-           a.mtime
-         FROM before_db.files b
-         LEFT JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
-         WHERE ${p1Conds.join(' AND ')}`
-      ).run(...p1Args)
 
       const p2Conds: string[] = ['b.name IS NULL']
       const p2Args: Array<string> = []
@@ -1153,21 +1221,158 @@ function executeSqlAttachedDiff(params: {
         p2Args.push(queryLike)
       }
 
-      db.prepare(
-        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
-         SELECT
-           a.path,
-           a.name,
-           ${aKindExpr},
-           'added',
-           NULL,
-           a.size,
-           NULL,
-           a.mtime
-         FROM after_db.files a
-         LEFT JOIN before_db.files b ON b.parent = a.parent AND b.name = a.name
-         WHERE ${p2Conds.join(' AND ')}`
-      ).run(...p2Args)
+      // For large N-1 normalized catalogs (> 50k rows without `parents.dir_hash`),
+      // prune unchanged directories in a single sequential SQLite GROUP BY pass before
+      // running exact per-file LEFT JOIN inside changed directories.
+      const isLargeNormalized =
+        !pathPrefix &&
+        (db.prepare('SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM before_db.files LIMIT 50001)').get() as {
+          cnt: number
+        }).cnt > 50_000
+
+      if (isLargeNormalized) {
+        db.exec(`
+          CREATE TEMP TABLE b_dir(
+            parent TEXT PRIMARY KEY,
+            cnt INTEGER,
+            sc INTEGER,
+            mc INTEGER,
+            s1 INTEGER,
+            m1 INTEGER
+          ) WITHOUT ROWID;
+          INSERT INTO b_dir
+            SELECT parent, COUNT(*), COUNT(size), COUNT(mtime), SUM(size), SUM(mtime)
+            FROM before_db.files GROUP BY parent;
+
+          CREATE TEMP TABLE a_dir(
+            parent TEXT PRIMARY KEY,
+            cnt INTEGER,
+            sc INTEGER,
+            mc INTEGER,
+            s1 INTEGER,
+            m1 INTEGER
+          ) WITHOUT ROWID;
+          INSERT INTO a_dir
+            SELECT parent, COUNT(*), COUNT(size), COUNT(mtime), SUM(size), SUM(mtime)
+            FROM after_db.files GROUP BY parent;
+
+          CREATE TEMP TABLE changed_p(parent TEXT PRIMARY KEY) WITHOUT ROWID;
+          INSERT INTO changed_p
+            SELECT b.parent FROM b_dir b
+            LEFT JOIN a_dir a ON a.parent = b.parent
+            WHERE a.parent IS NULL
+               OR a.cnt != b.cnt
+               OR a.sc != b.sc
+               OR a.mc != b.mc
+               OR a.s1 IS NOT b.s1
+               OR a.m1 IS NOT b.m1
+            UNION
+            SELECT a.parent FROM a_dir a
+            LEFT JOIN b_dir b ON b.parent = a.parent
+            WHERE b.parent IS NULL;
+        `)
+
+        // Check null-metadata regular files ONLY inside the tiny subset of parents where sc < cnt or mc < cnt
+        const bHasNullFile = Boolean(
+          (
+            db
+              .prepare(
+                `SELECT EXISTS(
+                   SELECT 1 FROM b_dir d
+                   JOIN before_db.files f ON f.parent = d.parent
+                   WHERE (d.sc < d.cnt OR d.mc < d.cnt)
+                     AND (f.size IS NULL OR f.mtime IS NULL)
+                     AND lower(f.kind) IN ('file','reg')
+                 ) AS hit`
+              )
+              .get() as { hit: number }
+          ).hit
+        )
+        const aHasNullFile =
+          bHasNullFile ||
+          Boolean(
+            (
+              db
+                .prepare(
+                  `SELECT EXISTS(
+                     SELECT 1 FROM a_dir d
+                     JOIN after_db.files f ON f.parent = d.parent
+                     WHERE (d.sc < d.cnt OR d.mc < d.cnt)
+                       AND (f.size IS NULL OR f.mtime IS NULL)
+                       AND lower(f.kind) IN ('file','reg')
+                   ) AS hit`
+                )
+                .get() as { hit: number }
+            ).hit
+          )
+        precomputedEitherHasNull = aHasNullFile
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             b.path,
+             b.name,
+             CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+             CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+             b.size,
+             a.size,
+             b.mtime,
+             a.mtime
+           FROM changed_p cp
+           JOIN before_db.files b ON b.parent = cp.parent
+           LEFT JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
+           WHERE ${p1Conds.join(' AND ')}`
+        ).run(...p1Args)
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             a.path,
+             a.name,
+             ${aKindExpr},
+             'added',
+             NULL,
+             a.size,
+             NULL,
+             a.mtime
+           FROM changed_p cp
+           JOIN after_db.files a ON a.parent = cp.parent
+           LEFT JOIN before_db.files b ON b.parent = a.parent AND b.name = a.name
+           WHERE ${p2Conds.join(' AND ')}`
+        ).run(...p2Args)
+      } else {
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             b.path,
+             b.name,
+             CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+             CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+             b.size,
+             a.size,
+             b.mtime,
+             a.mtime
+           FROM before_db.files b
+           LEFT JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
+           WHERE ${p1Conds.join(' AND ')}`
+        ).run(...p1Args)
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             a.path,
+             a.name,
+             ${aKindExpr},
+             'added',
+             NULL,
+             a.size,
+             NULL,
+             a.mtime
+           FROM after_db.files a
+           LEFT JOIN before_db.files b ON b.parent = a.parent AND b.name = a.name
+           WHERE ${p2Conds.join(' AND ')}`
+        ).run(...p2Args)
+      }
     } else {
       // Mixed schema (dict <-> normalized or legacy-blob): materialize minimal views in SQLite and diff in SQL
       const populateTempSide = (tableName: string, alias: 'before_db' | 'after_db', schema: CatalogSchemaKind) => {
@@ -1295,26 +1500,31 @@ function executeSqlAttachedDiff(params: {
       afterSchema === 'legacy-blob'
 
     if (!pairMetadataIncomplete) {
-      const beforeHasNull = Boolean(
-        (
-          db
-            .prepare(
-              `SELECT EXISTS(SELECT 1 FROM before_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL)) AS hit`
-            )
-            .get() as { hit: number }
-        ).hit
-      )
-      const eitherHasNull =
-        beforeHasNull ||
-        Boolean(
+      let eitherHasNull: boolean
+      if (precomputedEitherHasNull !== null) {
+        eitherHasNull = precomputedEitherHasNull
+      } else {
+        const beforeHasNull = Boolean(
           (
             db
               .prepare(
-                `SELECT EXISTS(SELECT 1 FROM after_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL)) AS hit`
+                `SELECT EXISTS(SELECT 1 FROM before_db.files WHERE (size IS NULL OR mtime IS NULL) AND lower(kind) IN ('file','reg')) AS hit`
               )
               .get() as { hit: number }
           ).hit
         )
+        eitherHasNull =
+          beforeHasNull ||
+          Boolean(
+            (
+              db
+                .prepare(
+                  `SELECT EXISTS(SELECT 1 FROM after_db.files WHERE (size IS NULL OR mtime IS NULL) AND lower(kind) IN ('file','reg')) AS hit`
+                )
+                .get() as { hit: number }
+            ).hit
+          )
+      }
       if (eitherHasNull) {
         const bKindExpr = sqlNormKind('b.kind')
         const aKindExpr = sqlNormKind('a.kind')
