@@ -403,7 +403,27 @@ export function toDailyReportSummary(report: ReportDetailResponse): DailyReportS
   }
 }
 
-function reportNeedsRecompute(report: ReportDetailResponse, windowSampleCount: number): boolean {
+const BACKUP_COPY_COUNT_RE = /(\d+)\/(\d+)\s*个备份副本/
+
+function backupReceiptHasStaleVaultCount(
+  existing: DailyReportBackupReceipt | undefined,
+  fresh: DailyReportBackupReceipt | undefined
+): boolean {
+  if (!fresh) return false
+  if (!existing) return true
+  const prevMatch = existing.detail.match(BACKUP_COPY_COUNT_RE)
+  const nextMatch = fresh.detail.match(BACKUP_COPY_COUNT_RE)
+  if (prevMatch && nextMatch && prevMatch[2] !== nextMatch[2]) {
+    return true
+  }
+  return false
+}
+
+function reportNeedsRecompute(
+  report: ReportDetailResponse,
+  windowSampleCount: number,
+  freshBackupReceipt?: DailyReportBackupReceipt
+): boolean {
   const reportedSamples = report.coverage.reduce((sum, c) => sum + c.sampleCount, 0)
   if (reportedSamples === 0 && windowSampleCount > 0) {
     return true
@@ -411,24 +431,30 @@ function reportNeedsRecompute(report: ReportDetailResponse, windowSampleCount: n
   if (report.coverage.some((c) => isRetiredLegacySignal(c.signal))) {
     return true
   }
+  if (backupReceiptHasStaleVaultCount(report.backupReceipt, freshBackupReceipt)) {
+    return true
+  }
   return false
 }
 
 /**
  * Repairs recent persisted daily reports that were either locked as 0-sample empty reports
- * prior to historical backfill, or polluted with retired legacy Chinese signal names.
+ * prior to historical backfill, polluted with retired legacy Chinese signal names,
+ * or recorded with a stale single-copy backup receipt before cloud copies were linked.
  */
 export function repairStaleDailyReports(
   ledger: ServerLedger,
   host: string,
   profile: OpsProfile,
-  nowTs = nowSec()
+  nowTs = nowSec(),
+  buildBackupReceipt?: (windowStart: number, windowEnd: number) => DailyReportBackupReceipt | undefined
 ): number {
   let repaired = 0
   const recent = ledger.listRecentDailyReports(host, 7)
   for (const existing of recent) {
     const samples = ledger.getWindowSamples(host, existing.windowStart, existing.windowEnd)
-    if (!reportNeedsRecompute(existing, samples.length)) {
+    const freshReceipt = buildBackupReceipt?.(existing.windowStart, existing.windowEnd)
+    if (!reportNeedsRecompute(existing, samples.length, freshReceipt)) {
       continue
     }
     const incidents = ledger.getWindowIncidents(host, existing.windowStart, existing.windowEnd)
@@ -441,7 +467,7 @@ export function repairStaleDailyReports(
       sampleIntervalSec: profile.sampleIntervalSec,
       samples,
       incidents,
-      backupReceipt: existing.backupReceipt
+      backupReceipt: freshReceipt ?? existing.backupReceipt
     })
     ledger.saveDailyReport(host, updated, { overwrite: true })
     repaired++
@@ -451,7 +477,8 @@ export function repairStaleDailyReports(
 
 /**
  * Generates and persists the latest due daily report (deduplicated by host + date,
- * but automatically recomputes stale 0-sample reports once samples are backfilled).
+ * but automatically recomputes stale 0-sample reports once samples are backfilled
+ * or when multi-copy backup receipts expand from local-only to local+cloud).
  */
 export function generateDueDailyReport(
   ledger: ServerLedger,
@@ -467,7 +494,7 @@ export function generateDueDailyReport(
   const existing = ledger.queryReportDetail(host, { date: win.date })
   if (existing) {
     const samples = ledger.getWindowSamples(host, win.windowStart, win.windowEnd)
-    if (!reportNeedsRecompute(existing, samples.length)) {
+    if (!reportNeedsRecompute(existing, samples.length, backupReceipt)) {
       return existing
     }
     const incidents = ledger.getWindowIncidents(host, win.windowStart, win.windowEnd)

@@ -2,6 +2,19 @@ import type { HealthState, ResourceSamplePoint } from '../shared/protocol.js'
 
 const SHANGHAI_TZ = 'Asia/Shanghai'
 
+export function formatShortServerId(serverId: string, maxLen = 12): string {
+  if (!serverId) return ''
+  return serverId.length > maxLen ? `${serverId.slice(0, maxLen)}…` : serverId
+}
+
+export function relativeParentPath(entryPath: string, currentPath: string): string | null {
+  if (!entryPath) return null
+  const prefix = currentPath ? `${currentPath}/` : ''
+  const rel = prefix && entryPath.startsWith(prefix) ? entryPath.slice(prefix.length) : entryPath
+  const lastSlash = rel.lastIndexOf('/')
+  return lastSlash > 0 ? rel.slice(0, lastSlash) : null
+}
+
 export function formatBytes(bytes: number | null | undefined, digits = 1): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—'
   const abs = Math.abs(bytes)

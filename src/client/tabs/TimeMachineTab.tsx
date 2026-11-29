@@ -19,7 +19,8 @@ import {
   formatBeijingFull,
   formatBeijingTime,
   formatBytes,
-  healthLabel
+  healthLabel,
+  relativeParentPath
 } from '../format.js'
 
 export interface TimeMachineInitialData {
@@ -35,6 +36,7 @@ export interface TimeMachineTabProps {
   serverId: string
   capabilities: Capability[]
   initialData?: TimeMachineInitialData
+  initialQuery?: string
   onOpenAgent: (topic?: string) => void
 }
 
@@ -74,6 +76,7 @@ export function TimeMachineTab({
   serverId,
   capabilities,
   initialData,
+  initialQuery = '',
   onOpenAgent
 }: TimeMachineTabProps) {
   const api = useApi()
@@ -83,7 +86,7 @@ export function TimeMachineTab({
   const [onlyVerifiedOffsite, setOnlyVerifiedOffsite] = useState(false)
   const [selectedPoint, setSelectedPoint] = useState<string>(() => initialData?.browse?.point ?? initialData?.snapshotList?.snapshots[0]?.point ?? '')
   const [currentPath, setCurrentPath] = useState<string>(() => initialData?.browse?.path ?? '')
-  const [searchText, setSearchText] = useState('')
+  const [searchText, setSearchText] = useState(initialQuery)
   const debouncedQuery = useDebouncedValue(searchText.trim(), 300)
   const [onlyChanged, setOnlyChanged] = useState(false)
   const [cursor, setCursor] = useState<string | undefined>(undefined)
@@ -175,7 +178,7 @@ export function TimeMachineTab({
         initialData?.browse &&
         initialData.browse.point === effectivePoint &&
         initialData.browse.path === currentPath &&
-        !debouncedQuery &&
+        debouncedQuery === initialQuery.trim() &&
         !onlyChanged &&
         !cursor
           ? initialData.browse
@@ -422,35 +425,50 @@ export function TimeMachineTab({
             >
               全部存储端 ({vaults.length})
             </button>
-            {vaults.map((v) => (
-              <div
-                key={v.id}
-                className={`ops-vault-chip is-${v.status} ${selectedVaultId === v.id ? 'is-selected' : ''}`}
-              >
-                <button
-                  type="button"
-                  className="ops-vault-chip-main"
-                  onClick={() => setSelectedVaultId(v.id === selectedVaultId ? '' : v.id)}
-                  title={v.lastError ?? `${PROVIDER_LABELS[v.provider] ?? v.provider} · ${v.snapshotCount} 个快照`}
+            {vaults.map((v) => {
+              const hasRepoSize =
+                typeof v.repoSizeBytes === 'number' &&
+                Number.isFinite(v.repoSizeBytes) &&
+                v.repoSizeBytes >= 0
+              const formattedRepoSize = hasRepoSize ? formatBytes(v.repoSizeBytes) : null
+              return (
+                <div
+                  key={v.id}
+                  className={`ops-vault-chip is-${v.status} ${selectedVaultId === v.id ? 'is-selected' : ''}`}
                 >
-                  <span className={`ops-dot is-${v.status}`} />
-                  <strong>[{v.code}] {v.label}</strong>
-                  <span className="ops-caption">
-                    {v.lastSuccessAt ? formatBeijingDateTime(v.lastSuccessAt) : healthLabel(v.status)}
-                  </span>
-                </button>
-                {v.canRetry && v.status !== 'ok' && (
                   <button
                     type="button"
-                    className="ops-btn ops-btn-secondary ops-btn-xs"
-                    disabled={actionBusy}
-                    onClick={() => void handleRetryVault(v)}
+                    className="ops-vault-chip-main"
+                    onClick={() => setSelectedVaultId(v.id === selectedVaultId ? '' : v.id)}
+                    title={
+                      v.lastError ??
+                      `${PROVIDER_LABELS[v.provider] ?? v.provider} · ${v.snapshotCount} 个快照${formattedRepoSize ? ` · 仓库大小 ${formattedRepoSize}` : ''}`
+                    }
                   >
-                    重试
+                    <span className={`ops-dot is-${v.status}`} />
+                    <strong>[{v.code}] {v.label}</strong>
+                    {formattedRepoSize && (
+                      <span className="ops-vault-size ops-tabular" title={`仓库大小 ${formattedRepoSize}`}>
+                        {formattedRepoSize}
+                      </span>
+                    )}
+                    <span className="ops-caption">
+                      {v.lastSuccessAt ? formatBeijingDateTime(v.lastSuccessAt) : healthLabel(v.status)}
+                    </span>
                   </button>
-                )}
-              </div>
-            ))}
+                  {v.canRetry && v.status !== 'ok' && (
+                    <button
+                      type="button"
+                      className="ops-btn ops-btn-secondary ops-btn-xs"
+                      disabled={actionBusy}
+                      onClick={() => void handleRetryVault(v)}
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              )
+            })}
           </div>
 
           <div className="ops-vault-actions">
@@ -723,6 +741,10 @@ export function TimeMachineTab({
               displayEntries.map((entry) => {
                 const checked = selectedPaths.includes(entry.path)
                 const isDeleted = entry.change === 'deleted'
+                const parentPath =
+                  Boolean(debouncedQuery || searchText.trim() || onlyChanged)
+                    ? relativeParentPath(entry.path, currentPath)
+                    : null
                 return (
                   <div
                     key={entry.path}
@@ -742,23 +764,31 @@ export function TimeMachineTab({
                       <span className="ops-file-icon" aria-hidden="true">
                         {entry.kind === 'dir' ? '📁' : entry.kind === 'symlink' ? '🔗' : '📄'}
                       </span>
-                      {entry.kind === 'dir' && !isDeleted ? (
-                        <button
-                          type="button"
-                          className="ops-file-dir-btn ops-truncate"
-                          onClick={() => {
-                            setCurrentPath(entry.path)
-                            setCursor(undefined)
-                            setSelectedPaths([])
-                          }}
-                        >
-                          {entry.name}
-                        </button>
-                      ) : (
-                        <span className="ops-truncate" title={entry.path}>
-                          {entry.name}
-                        </span>
-                      )}
+                      <span className="ops-file-name-wrap">
+                        {entry.kind === 'dir' && !isDeleted ? (
+                          <button
+                            type="button"
+                            className="ops-file-dir-btn ops-truncate"
+                            title={entry.path}
+                            onClick={() => {
+                              setCurrentPath(entry.path)
+                              setCursor(undefined)
+                              setSelectedPaths([])
+                            }}
+                          >
+                            {entry.name}
+                          </button>
+                        ) : (
+                          <span className="ops-file-name-text ops-truncate" title={entry.path}>
+                            {entry.name}
+                          </span>
+                        )}
+                        {parentPath && (
+                          <span className="ops-file-subpath ops-mono ops-truncate" title={entry.path}>
+                            {parentPath}
+                          </span>
+                        )}
+                      </span>
                     </span>
                     <span className="ops-file-col-change" role="cell">
                       {entry.change && entry.change !== 'unchanged' ? (

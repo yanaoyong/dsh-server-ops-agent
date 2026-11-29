@@ -113,6 +113,13 @@ export function OpsApp({
           setOfflineError(null)
           setConnState(fresh.offlineCache || fresh.stale ? 'offline' : 'online')
           setSyncing(false)
+          if (typeof fresh.collectedAt === 'number' && Number.isFinite(fresh.collectedAt)) {
+            setServers((prev) =>
+              prev.map((s) =>
+                s.serverId === serverId ? { ...s, lastSyncedAt: fresh.collectedAt } : s
+              )
+            )
+          }
           publishSidebarBadge({
             status: fresh.health.status,
             unreadAlerts: fresh.health.unreadAlerts
@@ -221,6 +228,12 @@ export function OpsApp({
   }
 
   const unreadAlerts = overview?.health.unreadAlerts ?? 0
+  const activeSyncedAt =
+    overview && activeServer && overview.serverId === activeServer.serverId
+      ? connState === 'online'
+        ? overview.collectedAt
+        : (overview.cachedAt ?? overview.collectedAt)
+      : null
   const connLabel =
     connState === 'online'
       ? `在线 · ${formatRelativeTime(overview?.collectedAt)}同步`
@@ -407,6 +420,7 @@ export function OpsApp({
           onClose={() => setSettingsOpen(false)}
           servers={servers}
           activeServerId={activeServer?.serverId ?? null}
+          activeSyncedAt={activeSyncedAt}
           onConnectionChange={handleConnectionChange}
           onReconnect={handleReconnect}
         />

@@ -6,13 +6,14 @@ import type {
   ModelSelection,
   ServerConnectionRecord
 } from '../api.js'
-import { formatRelativeTime } from '../format.js'
+import { formatRelativeTime, formatShortServerId } from '../format.js'
 
 export interface SettingsDrawerProps {
   open: boolean
   onClose: () => void
   servers: ServerConnectionRecord[]
   activeServerId: string | null
+  activeSyncedAt?: number | null
   onConnectionChange: (status: ConnectionStatusResponse) => void
   onReconnect: (serverId: string) => Promise<void>
 }
@@ -22,6 +23,7 @@ export function SettingsDrawer({
   onClose,
   servers,
   activeServerId,
+  activeSyncedAt,
   onConnectionChange,
   onReconnect
 }: SettingsDrawerProps) {
@@ -137,7 +139,7 @@ export function SettingsDrawer({
     try {
       const status = await api.removeConnection(serverId)
       onConnectionChange(status)
-      setFeedback({ tone: 'ok', text: `已移除服务器 ${serverId}` })
+      setFeedback({ tone: 'ok', text: `已移除服务器 ${formatShortServerId(serverId)}` })
     } catch (err) {
       setFeedback({ tone: 'bad', text: err instanceof Error ? err.message : '移除服务器失败' })
     } finally {
@@ -193,18 +195,26 @@ export function SettingsDrawer({
               <div className="ops-server-list">
                 {servers.map((srv) => {
                   const isCurrent = srv.serverId === activeServerId
+                  const syncedAt = isCurrent && activeSyncedAt != null ? activeSyncedAt : srv.lastSyncedAt
+                  const shortId = formatShortServerId(srv.serverId)
+                  const endpointFull = `${srv.username}@${srv.host}:${srv.port} · ID ${srv.serverId}`
                   return (
                     <div key={srv.serverId} className={`ops-server-item ${isCurrent ? 'is-active' : ''}`}>
                       <div className="ops-server-meta">
                         <div className="ops-server-name">
-                          <strong>{srv.host}</strong>
+                          <strong className="ops-truncate" title={srv.host}>
+                            {srv.host}
+                          </strong>
                           {isCurrent && <span className="ops-pill is-info">当前</span>}
                         </div>
-                        <span className="ops-muted ops-mono">
-                          {srv.username}@{srv.host}:{srv.port} · ID {srv.serverId}
+                        <span
+                          className="ops-muted ops-mono ops-truncate ops-server-endpoint"
+                          title={endpointFull}
+                        >
+                          {srv.username}@{srv.host}:{srv.port} · ID {shortId}
                         </span>
-                        {srv.lastSyncedAt && (
-                          <span className="ops-caption">最近同步：{formatRelativeTime(srv.lastSyncedAt)}</span>
+                        {syncedAt && (
+                          <span className="ops-caption">最近同步：{formatRelativeTime(syncedAt)}</span>
                         )}
                       </div>
                       <div className="ops-server-actions">

@@ -18,6 +18,7 @@ export interface ActivityInitialData {
 export interface ActivityTabProps {
   serverId: string
   initialData?: ActivityInitialData
+  initialExpandedId?: string | null
   onOpenAgent: (topic?: string) => void
 }
 
@@ -29,12 +30,24 @@ const FILTER_LABELS: Record<ActivityFilter, string> = {
   report: '每日早报'
 }
 
-export function ActivityTab({ serverId, initialData, onOpenAgent }: ActivityTabProps) {
+const REPORT_DATE_RE = /\b(\d{4}-\d{2}-\d{2})\b/
+
+function extractReportDateKey(item: ActivityFeedItem): string {
+  const fromId = item.id.match(REPORT_DATE_RE)
+  if (fromId) return fromId[1]
+  const fromTitle = item.title.match(REPORT_DATE_RE)
+  return fromTitle ? fromTitle[1] : ''
+}
+
+export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAgent }: ActivityTabProps) {
   const api = useApi()
   const [filter, setFilter] = useState<ActivityFilter>('all')
   const [keyword, setKeyword] = useState('')
   const [expandedId, setExpandedId] = useState<string | null>(
-    () => initialData?.incidentDetail?.id ?? initialData?.reportDetail?.id ?? null
+    () =>
+      initialExpandedId !== undefined
+        ? initialExpandedId
+        : (initialData?.incidentDetail?.id ?? initialData?.reportDetail?.id ?? null)
   )
   const [rawOpenIds, setRawOpenIds] = useState<Record<string, boolean>>({})
 
@@ -55,7 +68,7 @@ export function ActivityTab({ serverId, initialData, onOpenAgent }: ActivityTabP
 
   const filteredItems = useMemo(() => {
     const q = keyword.trim().toLowerCase()
-    return items.filter((item) => {
+    const matched = items.filter((item) => {
       if (filter !== 'all' && item.kind !== filter) return false
       if (!q) return true
       return (
@@ -65,6 +78,15 @@ export function ActivityTab({ serverId, initialData, onOpenAgent }: ActivityTabP
         (item.signal?.toLowerCase().includes(q) ?? false)
       )
     })
+    if (filter === 'report') {
+      return [...matched].sort(
+        (a, b) =>
+          extractReportDateKey(b).localeCompare(extractReportDateKey(a)) ||
+          b.ts - a.ts ||
+          b.id.localeCompare(a.id)
+      )
+    }
+    return matched
   }, [items, filter, keyword])
 
   const expandedItem = filteredItems.find((i) => i.id === expandedId) ?? null
@@ -294,21 +316,43 @@ export function ActivityTab({ serverId, initialData, onOpenAgent }: ActivityTabP
                   </div>
                 </div>
 
-                {isExpanded && (
-                  <>
-                    {isReport ? (
-                      reportDetailQuery.data ? (
-                        renderReportExpanded(reportDetailQuery.data)
+                {isExpanded && (() => {
+                  const matchedReportDetail =
+                    isReport && reportDetailQuery.data?.id === item.id
+                      ? reportDetailQuery.data
+                      : null
+                  const matchedIncidentDetail =
+                    !isReport && incidentDetailQuery.data?.id === item.id
+                      ? incidentDetailQuery.data
+                      : null
+                  return (
+                    <>
+                      {isReport ? (
+                        matchedReportDetail ? (
+                          renderReportExpanded(matchedReportDetail)
+                        ) : reportDetailQuery.error ? (
+                          <div className="ops-inline-alert is-bad" role="alert">
+                            加载日报失败：{reportDetailQuery.error}
+                          </div>
+                        ) : (
+                          <div className="ops-inline-loading" role="status">
+                            正在加载完整日报…
+                          </div>
+                        )
+                      ) : matchedIncidentDetail ? (
+                        renderIncidentExpanded(matchedIncidentDetail)
+                      ) : incidentDetailQuery.error ? (
+                        <div className="ops-inline-alert is-bad" role="alert">
+                          加载事件详情失败：{incidentDetailQuery.error}
+                        </div>
                       ) : (
-                        <div className="ops-inline-loading">正在加载完整日报…</div>
-                      )
-                    ) : incidentDetailQuery.data ? (
-                      renderIncidentExpanded(incidentDetailQuery.data)
-                    ) : (
-                      <div className="ops-inline-loading">正在加载事件观测证据…</div>
-                    )}
-                  </>
-                )}
+                        <div className="ops-inline-loading" role="status">
+                          正在加载事件观测证据…
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
               </article>
             )
           })}

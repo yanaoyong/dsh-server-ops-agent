@@ -17,8 +17,16 @@ import {
 } from '../../src/shared/fixtures.js'
 import { PACKAGE_NAME } from '../../src/shared/protocol.js'
 import { OpsApp, type OpsTab } from '../../src/client/App.js'
+import { SettingsDrawer } from '../../src/client/components/SettingsDrawer.js'
 import { SidebarIcon } from '../../src/client/index.js'
-import { formatDelta24h, splitSeriesByGaps } from '../../src/client/format.js'
+import { ActivityTab } from '../../src/client/tabs/ActivityTab.js'
+import { TimeMachineTab } from '../../src/client/tabs/TimeMachineTab.js'
+import {
+  formatDelta24h,
+  formatShortServerId,
+  relativeParentPath,
+  splitSeriesByGaps
+} from '../../src/client/format.js'
 import { publishSidebarBadge } from '../../src/client/hooks.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -180,6 +188,170 @@ describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () =>
     expect(html).toContain('dsh-ops-sidebar-icon')
     expect(html).toContain('3 条未读告警')
     publishSidebarBadge({ status: 'ok', unreadAlerts: 0 })
+  })
+
+  it('UI-1 & Sync Time: SettingsDrawer truncates long serverId with full title tooltip and aligns activeSyncedAt', () => {
+    const longId = 'b7b17209cfd43b51915d30908a1c25ba2af1796dd2ab67813a80'
+    expect(formatShortServerId(longId)).toBe('b7b17209cfd4…')
+    expect(formatShortServerId('srv-prod-01')).toBe('srv-prod-01')
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const html = renderToStaticMarkup(
+      React.createElement(SettingsDrawer, {
+        open: true,
+        onClose: () => {},
+        activeServerId: longId,
+        activeSyncedAt: nowSec - 120, // 2 minutes ago (live overview collectedAt)
+        servers: [
+          {
+            serverId: longId,
+            host: 'prod-host',
+            port: 22,
+            username: 'ops',
+            lastConnectedAt: nowSec - 7200,
+            lastSyncedAt: nowSec - 7200 // stale 2 hours ago record
+          }
+        ],
+        onConnectionChange: () => {},
+        onReconnect: async () => {}
+      })
+    )
+    expect(html).toContain('ID b7b17209cfd4…')
+    expect(html).not.toContain(`ID ${longId}<`)
+    expect(html).toContain(`title="ops@prod-host:22 · ID ${longId}"`)
+    expect(html).toContain('ops-server-endpoint')
+    expect(html).toContain('ops-truncate')
+    expect(html).toContain('最近同步：2 分钟前')
+    expect(html).not.toContain('最近同步：2 小时前')
+
+    const css = readFileSync(path.join(clientDir, 'styles.css'), 'utf8')
+    expect(css).toMatch(/\.ops-server-meta\s*\{[^}]*flex:\s*1;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s)
+    expect(css).toMatch(/\.ops-server-actions\s*\{[^}]*flex-shrink:\s*0;/s)
+    expect(css).toMatch(/\.ops-drawer-body[\s\S]*?overflow-x:\s*hidden;/)
+  })
+
+  it('UI-2 & Search Subpath: TimeMachineTab renders repoSizeBytes, handles null gracefully, and shows relative parent path on search', () => {
+    expect(relativeParentPath('.web-deck-site/assets/web-deck-publish.py', '')).toBe('.web-deck-site/assets')
+    expect(relativeParentPath('projects/handbook/architecture.md', 'projects/handbook')).toBeNull()
+
+    const nullRepoVaultStatus = {
+      ...fixtureDualCloudTimeMachine.vaultStatus,
+      vaults: [
+        { ...fixtureDualCloudTimeMachine.vaultStatus.vaults[0], repoSizeBytes: 8_460_000_000 },
+        { ...fixtureDualCloudTimeMachine.vaultStatus.vaults[1], repoSizeBytes: null },
+        { ...fixtureDualCloudTimeMachine.vaultStatus.vaults[2], repoSizeBytes: undefined }
+      ]
+    }
+    const searchBrowse = {
+      point: '20251129T000000Z',
+      path: '',
+      entries: [
+        {
+          name: 'web-deck-publish.py',
+          path: '.web-deck-site/assets/web-deck-publish.py',
+          kind: 'file' as const,
+          size: 4096,
+          mtime: 1764370000
+        },
+        {
+          name: 'README.md',
+          path: 'README.md',
+          kind: 'file' as const,
+          size: 1024,
+          mtime: 1764370000
+        }
+      ],
+      totalCount: 2,
+      nextCursor: null,
+      metadataComplete: true
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(TimeMachineTab, {
+        serverId: 'srv-prod-01',
+        capabilities: ['backup', 'backup-duplicity-legacy'],
+        initialQuery: 'web-deck',
+        initialData: {
+          vaultStatus: nullRepoVaultStatus,
+          snapshotList: fixtureDualCloudTimeMachine.snapshotList,
+          browse: searchBrowse,
+          jobs: []
+        },
+        onOpenAgent: () => {}
+      })
+    )
+    // 8,460,000,000 bytes -> 7.9 GiB
+    expect(html).toContain('ops-vault-size')
+    expect(html).toContain('7.9 GiB')
+    // Only 1 vault has non-null repoSizeBytes -> exactly 1 size badge rendered, null/undefined skipped cleanly
+    expect(html.match(/ops-vault-size/g)).toHaveLength(1)
+    // Search hit nested under .web-deck-site/assets renders relative parent path subtext
+    expect(html).toContain('ops-file-subpath')
+    expect(html).toContain('.web-deck-site/assets')
+  })
+
+  it('UI-3: ActivityTab never flashes stale report detail when detail.id !== expandedId', () => {
+    const activityList = {
+      items: [
+        {
+          id: 'rep-2026-11-29',
+          kind: 'report' as const,
+          title: '每日运维早报 · 2026-11-29',
+          summary: '29 日摘要',
+          status: 'ok' as const,
+          ts: 1795923420,
+          unread: false
+        },
+        {
+          id: 'rep-2026-11-28',
+          kind: 'report' as const,
+          title: '每日运维早报 · 2026-11-28',
+          summary: '28 日摘要',
+          status: 'warn' as const,
+          ts: 1795923420,
+          unread: false
+        }
+      ],
+      nextCursor: null,
+      unreadAlerts: 0
+    }
+    const staleDetailFor29 = {
+      ...fixtureHealthy.reportDetail!,
+      id: 'rep-2026-11-29',
+      date: '2026-11-29',
+      summaryLines: ['29日专属指标：CPU 15m 峰值 0.15/核，内存可用 74.7%']
+    }
+
+    // Expanded item is rep-2026-11-28, while reportDetail in initialData is rep-2026-11-29
+    const htmlMismatch = renderToStaticMarkup(
+      React.createElement(ActivityTab, {
+        serverId: 'srv-prod-01',
+        initialExpandedId: 'rep-2026-11-28',
+        initialData: {
+          activityList,
+          reportDetail: staleDetailFor29
+        },
+        onOpenAgent: () => {}
+      })
+    )
+    expect(htmlMismatch).toContain('正在加载完整日报…')
+    expect(htmlMismatch).not.toContain('29日专属指标')
+    expect(htmlMismatch).not.toContain('0.15/核')
+
+    // Expanded item matches reportDetail.id -> renders detail cleanly
+    const htmlMatch = renderToStaticMarkup(
+      React.createElement(ActivityTab, {
+        serverId: 'srv-prod-01',
+        initialExpandedId: 'rep-2026-11-29',
+        initialData: {
+          activityList,
+          reportDetail: staleDetailFor29
+        },
+        onOpenAgent: () => {}
+      })
+    )
+    expect(htmlMatch).toContain('29日专属指标')
+    expect(htmlMatch).not.toContain('正在加载完整日报…')
   })
 })
 

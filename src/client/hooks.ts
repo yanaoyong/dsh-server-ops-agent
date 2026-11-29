@@ -69,11 +69,18 @@ export function useBridgeQuery<T>(
   options: BridgeQueryOptions<T> = {}
 ): BridgeQueryResult<T> {
   const { enabled = true, initialData, staleTimeMs = 10_000, retryCount = 0 } = options
-  const cached = key ? (queryCache.get(key) as CacheEntry<T> | undefined) : undefined
+  const activeKey = enabled ? key : null
+  const cached = activeKey ? (queryCache.get(activeKey) as CacheEntry<T> | undefined) : undefined
 
-  const [data, setData] = useState<T | undefined>(() => initialData ?? cached?.data)
-  const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState<boolean>(() => Boolean(enabled && key && !initialData && !cached))
+  const [state, setState] = useState<{ key: string | null; data: T | undefined }>(() => ({
+    key: activeKey,
+    data: initialData ?? cached?.data
+  }))
+  const [error, setError] = useState<{ key: string | null; message: string | null }>({
+    key: activeKey,
+    message: null
+  })
+  const [loading, setLoading] = useState<boolean>(() => Boolean(activeKey && !initialData && !cached))
   const [refreshing, setRefreshing] = useState<boolean>(false)
 
   const reqCounter = useRef(0)
@@ -90,25 +97,26 @@ export function useBridgeQuery<T>(
 
   const run = useCallback(
     async (force = false) => {
-      if (!key || !enabled) return
-      const existing = queryCache.get(key) as CacheEntry<T> | undefined
+      if (!activeKey) return
+      const existing = queryCache.get(activeKey) as CacheEntry<T> | undefined
       if (!force && existing && Date.now() - existing.updatedAt < staleTimeMs) {
         if (mounted.current) {
-          setData(existing.data)
+          setState({ key: activeKey, data: existing.data })
           setLoading(false)
-          setError(null)
+          setRefreshing(false)
+          setError({ key: activeKey, message: null })
         }
         return
       }
 
       const seq = ++reqCounter.current
       if (mounted.current) {
-        if (existing || data !== undefined) {
+        if (existing) {
           setRefreshing(true)
         } else {
           setLoading(true)
         }
-        setError(null)
+        setError({ key: activeKey, message: null })
       }
 
       let lastErr: unknown = null
@@ -116,9 +124,9 @@ export function useBridgeQuery<T>(
         try {
           const result = await fetcherRef.current()
           if (!mounted.current || seq !== reqCounter.current) return
-          queryCache.set(key, { data: result, updatedAt: Date.now() })
-          setData(result)
-          setError(null)
+          queryCache.set(activeKey, { data: result, updatedAt: Date.now() })
+          setState({ key: activeKey, data: result })
+          setError({ key: activeKey, message: null })
           setLoading(false)
           setRefreshing(false)
           return
@@ -131,31 +139,74 @@ export function useBridgeQuery<T>(
       }
 
       if (!mounted.current || seq !== reqCounter.current) return
-      setError(lastErr instanceof Error ? lastErr.message : String(lastErr))
+      setError({
+        key: activeKey,
+        message: lastErr instanceof Error ? lastErr.message : String(lastErr)
+      })
       setLoading(false)
       setRefreshing(false)
     },
-    [key, enabled, staleTimeMs, retryCount, data]
+    [activeKey, staleTimeMs, retryCount]
   )
 
   useEffect(() => {
-    if (!key || !enabled) return
-    const existing = queryCache.get(key) as CacheEntry<T> | undefined
-    if (existing) {
-      setData(existing.data)
-    } else if (initialData !== undefined) {
-      setData(initialData)
+    // Invalidate any in-flight request for a previous key
+    reqCounter.current++
+    if (!activeKey) {
+      setState({ key: null, data: undefined })
+      setError({ key: null, message: null })
+      setLoading(false)
+      setRefreshing(false)
       return
+    }
+    const existing = queryCache.get(activeKey) as CacheEntry<T> | undefined
+    if (existing) {
+      setState({ key: activeKey, data: existing.data })
+      setError({ key: activeKey, message: null })
+      setLoading(false)
+    } else if (initialData !== undefined) {
+      setState({ key: activeKey, data: initialData })
+      setError({ key: activeKey, message: null })
+      setLoading(false)
+      return
+    } else {
+      setState({ key: activeKey, data: undefined })
+      setError({ key: activeKey, message: null })
+      setLoading(true)
+      setRefreshing(false)
     }
     void run(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, enabled])
+  }, [activeKey])
 
   const refetch = useCallback(async () => {
     await run(true)
   }, [run])
 
-  return { data, error, loading, refreshing, refetch }
+  // Synchronously bind returned data/error/loading to activeKey to prevent stale state flash
+  const effectiveData: T | undefined = !activeKey
+    ? undefined
+    : state.key === activeKey
+      ? state.data
+      : cached?.data ?? initialData
+  const effectiveError: string | null = !activeKey
+    ? null
+    : error.key === activeKey
+      ? error.message
+      : null
+  const effectiveLoading: boolean = !activeKey
+    ? false
+    : state.key === activeKey
+      ? loading
+      : effectiveData === undefined
+
+  return {
+    data: effectiveData,
+    error: effectiveError,
+    loading: effectiveLoading,
+    refreshing: state.key === activeKey ? refreshing : false,
+    refetch
+  }
 }
 
 // ---------------------------------------------------------------------------

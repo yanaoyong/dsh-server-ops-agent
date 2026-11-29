@@ -18,6 +18,7 @@ import {
   apply,
   type WorkspaceToolContext
 } from '../../src/plugin/workspace-tool.js'
+import { formatPreviewWarnings } from '../../src/plugin/tools/recovery.js'
 import type {
   RegisteredToolDefinition,
   ToolExecutionContext,
@@ -416,6 +417,13 @@ describe('Workspace tools: guard, restrict, and 4 tool groups', () => {
     expect(rejectPrompts[0].question).toContain('deprecated-notes.md')
     expect(rejectPrompts[0].question).toContain('/data/workspace-backup/restored/20251129-isolated')
     expect(rejectPrompts[0].question).toContain('不会被覆盖')
+    expect(rejectPrompts[0].question).not.toContain('。；')
+    expect(
+      formatPreviewWarnings([
+        '文件将仅恢复到全新隔离目录，不会覆盖当前工作区文件。',
+        '当前目录体积为近似估算，最终以恢复时实际占用为准。'
+      ])
+    ).toBe('文件将仅恢复到全新隔离目录，不会覆盖当前工作区文件；当前目录体积为近似估算，最终以恢复时实际占用为准。')
     expect(rejectCalls.filter((c) => c.action === 'restore')).toHaveLength(0)
 
     // 2. Approval path -> restore called with confirmToken & short-polled to done

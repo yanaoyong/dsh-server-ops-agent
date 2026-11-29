@@ -923,6 +923,16 @@
   cursor: pointer;
 }
 
+.dsh-ops-root .ops-vault-size {
+  padding: 1px 6px;
+  border-radius: var(--dsw-radius-xs, 4px);
+  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 .dsh-ops-root .ops-vault-warnings {
   display: grid;
   gap: 3px;
@@ -1179,7 +1189,7 @@
   align-items: center;
   gap: 8px;
   min-height: 36px;
-  padding: 0 10px;
+  padding: 4px 10px;
   border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.04));
   font-size: 12px;
 }
@@ -1209,7 +1219,7 @@
   color: var(--dsw-alias-state-error-primary, #ec1313);
 }
 
-.dsh-ops-root .ops-file-row.is-deleted .ops-file-col-name span:last-child {
+.dsh-ops-root .ops-file-row.is-deleted .ops-file-name-text {
   text-decoration: line-through;
 }
 
@@ -1224,6 +1234,19 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
+}
+
+.dsh-ops-root .ops-file-name-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.35;
+}
+
+.dsh-ops-root .ops-file-subpath {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
 }
 
 .dsh-ops-root .ops-file-icon {
@@ -1742,6 +1765,7 @@
 .dsh-ops-root .ops-drawer-body,
 .dsh-ops-root .ops-modal-body {
   flex: 1;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 16px 18px;
   display: flex;
@@ -1770,6 +1794,7 @@
   border-radius: var(--dsw-radius-sm, 8px);
   border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
   background: var(--dsw-alias-bg-layer-2, #ffffff);
+  overflow: hidden;
 }
 
 .dsh-ops-root .ops-server-item.is-active {
@@ -1780,13 +1805,21 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
 }
 
 .dsh-ops-root .ops-server-name {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.dsh-ops-root .ops-server-endpoint {
+  display: block;
+  max-width: 100%;
 }
 
 .dsh-ops-root .ops-server-actions {

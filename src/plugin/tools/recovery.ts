@@ -35,6 +35,13 @@ export interface RecoveryToolOptions {
   pollDelayMs?: number
 }
 
+export function formatPreviewWarnings(warnings: string[]): string {
+  const cleaned = warnings
+    .map((w) => w.trim().replace(/[。；;.]+$/u, ''))
+    .filter((w) => w.length > 0)
+  return cleaned.length > 0 ? `${cleaned.join('；')}。` : ''
+}
+
 function formatBytesBrief(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes)) return '未知'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
@@ -210,8 +217,9 @@ export function registerRecoveryTools(
         `预计大小：${formatBytesBrief(preview.estimatedBytes)}（可用空间：${formatBytesBrief(preview.availableSpaceBytes)}）`,
         '安全承诺：原工作区中的任何文件都不会被覆盖，恢复内容仅写入上述独立隔离目录。'
       ]
-      if (preview.warnings.length > 0) {
-        questionParts.push(`提示：${preview.warnings.join('；')}`)
+      const formattedWarnings = formatPreviewWarnings(preview.warnings)
+      if (formattedWarnings) {
+        questionParts.push(`提示：${formattedWarnings}`)
       }
 
       const { approved, feedback } = await askUserConfirmation(ctx, exec, {

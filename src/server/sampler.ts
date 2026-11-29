@@ -742,9 +742,11 @@ export class OpsSampler {
       status: securityStatus
     }
 
-    // Self-heal stale all-zero / legacy-polluted daily reports once per daemon startup
+    // Self-heal stale all-zero / legacy-polluted / stale-vault-count daily reports once per daemon startup
     if (!this.repairedReports) {
-      repairStaleDailyReports(this.ledger, host, this.profile, ts)
+      repairStaleDailyReports(this.ledger, host, this.profile, ts, (windowStart, windowEnd) =>
+        this.backupManager.buildReportBackupReceipt(windowStart, windowEnd, ts)
+      )
       this.repairedReports = true
     }
 

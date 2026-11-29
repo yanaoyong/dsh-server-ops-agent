@@ -798,7 +798,7 @@ export class ServerLedger {
     const limit = Math.min(100, Math.max(1, req.limit ?? 30))
     const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
 
-    const items: ActivityFeedItem[] = []
+    const items: Array<{ item: ActivityFeedItem; sortTs: number; sortDate: string }> = []
 
     if (kindFilter === 'all' || kindFilter === 'alert' || kindFilter === 'archive') {
       const cases = this.db
@@ -813,15 +813,19 @@ export class ServerLedger {
         const itemKind: ActivityKind = isClosed ? 'archive' : 'alert'
         if (kindFilter !== 'all' && kindFilter !== itemKind) continue
         items.push({
-          id: c.id,
-          kind: itemKind,
-          title: c.title || `${c.signal} 异常`,
-          summary: c.summary || `${c.signal} 触发 ${c.hits} 次告警`,
-          status: (c.severity ?? (isClosed ? 'ok' : 'bad')) as HealthState,
-          ts: c.opened,
-          closedAt: c.closed,
-          signal: c.signal,
-          unread: !isClosed && c.read_at === null
+          item: {
+            id: c.id,
+            kind: itemKind,
+            title: c.title || `${c.signal} 异常`,
+            summary: c.summary || `${c.signal} 触发 ${c.hits} 次告警`,
+            status: (c.severity ?? (isClosed ? 'ok' : 'bad')) as HealthState,
+            ts: c.opened,
+            closedAt: c.closed,
+            signal: c.signal,
+            unread: !isClosed && c.read_at === null
+          },
+          sortTs: c.opened,
+          sortDate: ''
         })
       }
     }
@@ -829,11 +833,12 @@ export class ServerLedger {
     if (kindFilter === 'all' || kindFilter === 'report') {
       const reports = this.db
         .prepare(
-          'SELECT id, date, generated_at, status, body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT 200'
+          'SELECT id, date, window_end, generated_at, status, body FROM daily_reports WHERE host=? ORDER BY date DESC, generated_at DESC LIMIT 200'
         )
         .all(host) as Array<{
         id: string
         date: string
+        window_end: number
         generated_at: number
         status: HealthState
         body: string
@@ -849,19 +854,39 @@ export class ServerLedger {
           // keep fallback
         }
         items.push({
-          id: rep.id,
-          kind: 'report',
-          title: `每日运维早报 · ${rep.date}`,
-          summary,
-          status: rep.status,
-          ts: rep.generated_at,
-          unread: false
+          item: {
+            id: rep.id,
+            kind: 'report',
+            title: `每日运维早报 · ${rep.date}`,
+            summary,
+            status: rep.status,
+            ts: rep.generated_at,
+            unread: false
+          },
+          // Use report window_end for chronological ordering so recomputing older reports
+          // never puts an earlier date ahead of a newer date.
+          sortTs: rep.window_end || rep.generated_at,
+          sortDate: rep.date
         })
       }
     }
 
-    items.sort((a, b) => b.ts - a.ts || a.id.localeCompare(b.id))
-    const page = items.slice(offset, offset + limit)
+    items.sort((a, b) => {
+      if (kindFilter === 'report') {
+        return (
+          b.sortDate.localeCompare(a.sortDate) ||
+          b.item.ts - a.item.ts ||
+          b.item.id.localeCompare(a.item.id)
+        )
+      }
+      return (
+        b.sortTs - a.sortTs ||
+        b.sortDate.localeCompare(a.sortDate) ||
+        b.item.ts - a.item.ts ||
+        b.item.id.localeCompare(a.item.id)
+      )
+    })
+    const page = items.slice(offset, offset + limit).map((x) => x.item)
     const nextCursor = offset + page.length < items.length ? String(offset + page.length) : null
 
     return {
@@ -981,7 +1006,7 @@ export class ServerLedger {
 
   listRecentDailyReports(host: string, limit = 7): ReportDetailResponse[] {
     const rows = this.db
-      .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT ?')
+      .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY date DESC, generated_at DESC LIMIT ?')
       .all(host, limit) as Array<{ body: string }>
     const out: ReportDetailResponse[] = []
     for (const row of rows) {
@@ -1006,7 +1031,7 @@ export class ServerLedger {
         .get(host, req.date) as { body: string } | undefined
     } else {
       row = this.db
-        .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT 1')
+        .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY date DESC, generated_at DESC LIMIT 1')
         .get(host) as { body: string } | undefined
     }
     if (!row) return null

@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { BackupCatalogManager } from '../../src/server/backup/index.js'
 import { COLLECTOR_SIGNAL, ServerLedger } from '../../src/server/ledger.js'
 import { loadProfile } from '../../src/server/profile-loader.js'
-import { computeLatestReportWindow, generateDueDailyReport, renderDailyReport } from '../../src/server/report.js'
+import {
+  computeLatestReportWindow,
+  generateDueDailyReport,
+  renderDailyReport,
+  repairStaleDailyReports
+} from '../../src/server/report.js'
 import { OpsSampler, type ProbeResultRaw } from '../../src/server/sampler.js'
 
 describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily reports', () => {
@@ -299,6 +304,110 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
       expect(jmCount).toBe(1)
       expect(dsCount).toBe(1)
       expect(ikCount).toBe(1)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  it('orders daily reports by date DESC even with identical generatedAt and refreshes stale 1/1 backup receipt to 3/3', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-rep-order-'))
+    dirs.push(tmp)
+
+    const loaded = loadProfile({ profilePath: path.join(tmp, 'missing.yaml') })
+    const ledger = new ServerLedger(tmp)
+    try {
+      const identity = ledger.ensureHostIdentity({
+        machineId: 'abcdef0123456789abcdef0123456789',
+        configuredHost: 'app-node-order'
+      })
+
+      const ts29 = Math.floor(Date.parse('2026-11-29T11:37:00+08:00') / 1000)
+      const win28 = computeLatestReportWindow(ts29 - 86400, 'Asia/Shanghai', 7)
+      const win29 = computeLatestReportWindow(ts29, 'Asia/Shanghai', 7)
+
+      // Seed samples in both windows
+      for (const win of [win28, win29]) {
+        for (let t = win.windowStart; t < win.windowEnd; t += 3600) {
+          ledger.observe(identity.hostId, COLLECTOR_SIGNAL, 'ok', { source: 'linux' }, t, { openCase: false })
+          ledger.observe(identity.hostId, 'cpu', 'ok', { load15: 0.4, cores: 4, loadPerCpu: 0.1 }, t, { openCase: false })
+        }
+      }
+
+      // Persist both reports with identical generatedAt (simulating simultaneous recompute)
+      // and stale 1/1 backup copy receipt on 11-29
+      const rep28 = renderDailyReport({
+        date: win28.date,
+        timezone: win28.timezone,
+        windowStart: win28.windowStart,
+        windowEnd: win28.windowEnd,
+        generatedAt: ts29,
+        sampleIntervalSec: 60,
+        samples: ledger.getWindowSamples(identity.hostId, win28.windowStart, win28.windowEnd),
+        incidents: [],
+        backupReceipt: {
+          status: 'ok',
+          snapshotsInWindow: 0,
+          lastSnapshotAt: null,
+          detail: '1/1 个备份副本状态正常（窗口内 0 次快照）'
+        }
+      })
+      const rep29Stale = renderDailyReport({
+        date: win29.date,
+        timezone: win29.timezone,
+        windowStart: win29.windowStart,
+        windowEnd: win29.windowEnd,
+        generatedAt: ts29,
+        sampleIntervalSec: 60,
+        samples: ledger.getWindowSamples(identity.hostId, win29.windowStart, win29.windowEnd),
+        incidents: [],
+        backupReceipt: {
+          status: 'ok',
+          snapshotsInWindow: 4,
+          lastSnapshotAt: ts29 - 3600,
+          detail: '1/1 个备份副本状态正常（窗口内 4 次快照）'
+        }
+      })
+      ledger.saveDailyReport(identity.hostId, rep28)
+      ledger.saveDailyReport(identity.hostId, rep29Stale)
+
+      // Activity list must return rep-2026-11-29 BEFORE rep-2026-11-28 (both kind='report' and kind='all')
+      const reportList = ledger.queryActivityList(identity.hostId, { kind: 'report' })
+      expect(reportList.items.map((i) => i.id)).toEqual(['rep-2026-11-29', 'rep-2026-11-28'])
+      const allList = ledger.queryActivityList(identity.hostId, { kind: 'all' })
+      expect(allList.items.map((i) => i.id)).toEqual(['rep-2026-11-29', 'rep-2026-11-28'])
+
+      // repairStaleDailyReports refreshes stale 1/1 backup receipt to 3/3
+      const repairedCount = repairStaleDailyReports(
+        ledger,
+        identity.hostId,
+        loaded.profile,
+        ts29 + 60,
+        (_ws, we) => ({
+          status: 'ok',
+          snapshotsInWindow: we === win29.windowEnd ? 4 : 0,
+          lastSnapshotAt: ts29 - 3600,
+          detail: `3/3 个备份副本状态正常（窗口内 ${we === win29.windowEnd ? 4 : 0} 次快照）`
+        })
+      )
+      expect(repairedCount).toBe(2)
+      const updated29 = ledger.queryReportDetail(identity.hostId, { id: 'rep-2026-11-29' })
+      expect(updated29?.backupReceipt?.detail).toContain('3/3 个备份副本状态正常')
+      expect(updated29?.summaryLines[2]).toContain('3/3 个备份副本状态正常')
+
+      // Re-running repair with matching 3/3 is a no-op
+      const repairedAgain = repairStaleDailyReports(
+        ledger,
+        identity.hostId,
+        loaded.profile,
+        ts29 + 120,
+        () => ({
+          status: 'ok',
+          snapshotsInWindow: 4,
+          lastSnapshotAt: ts29 - 3600,
+          detail: '3/3 个备份副本状态正常（窗口内 4 次快照）'
+        })
+      )
+      expect(repairedAgain).toBe(0)
     } finally {
       ledger.close()
     }
