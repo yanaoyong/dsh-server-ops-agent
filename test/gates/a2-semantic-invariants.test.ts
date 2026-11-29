@@ -19,6 +19,7 @@ import {
 import { ServerLedger } from '../../src/server/ledger.js'
 import {
   assertBackupHonesty,
+  assertChangeSummaryHonesty,
   assertDiffMatchesOracle,
   assertNoNullDeltaLeak,
   assertSchemaVersionAndCompat,
@@ -456,6 +457,161 @@ describe('Gate A2 · Semantic Invariants (Oracle) on Adversarial Dirty Data', ()
       resticSnapshots.snapshots,
       { exportedSqlitePoints: ['abcdef01'] }
     )
+  })
+
+  it('P1-H1 / INV-change-summary: catalog-export.py must compute real adjacent diff counts and emit null + reason for unindexed/prev_unindexed/oldest snapshots', () => {
+    const tmp = makeTempDir('dsh-gate-a2-change-summary-')
+    const vaultsDir = path.join(tmp, 'vaults.d')
+    const catalogRoot = path.join(tmp, 'catalog')
+    const dupBase = path.join(tmp, 'dup-base')
+    const resticSrc = path.join(tmp, 'restic-src')
+
+    mkdirSync(vaultsDir, { recursive: true })
+    mkdirSync(catalogRoot, { recursive: true })
+    mkdirSync(path.join(dupBase, 'volumes-v2'), { recursive: true })
+    mkdirSync(path.join(dupBase, 'receipts'), { recursive: true })
+    mkdirSync(path.join(dupBase, 'file-history'), { recursive: true })
+    mkdirSync(path.join(resticSrc, 'ls'), { recursive: true })
+
+    // --- 1) duplicity-legacy vault: S0 (unindexed), S1 (indexed, prev_unindexed), S2 (indexed, real diff vs S1) ---
+    const s0Ver = '20261128T100000Z'
+    const s1Ver = '20261128T160000Z'
+    const s2Ver = '20261128T220000Z'
+    const s0Ts = 1795860000
+    const s1Ts = 1795881600
+    const s2Ts = 1795903200
+
+    for (const [ver, ts] of [
+      [s0Ver, s0Ts],
+      [s1Ver, s1Ts],
+      [s2Ver, s2Ts]
+    ] as const) {
+      writeFileSync(
+        path.join(dupBase, 'volumes-v2', `duplicity-full.${ver}.manifest.gpg`),
+        Buffer.alloc(1024, 0x41)
+      )
+      writeFileSync(
+        path.join(dupBase, 'receipts', `${ts}.json`),
+        JSON.stringify({ started: ts, packed_at: ts + 300, version: ver })
+      )
+    }
+
+    // S0 intentionally has NO file-history SQLite -> unindexed
+    // S1 has 3 files (keep.txt, deleted.txt, changed.txt[kind=reg])
+    const db1 = new DatabaseSync(path.join(dupBase, 'file-history', `${s1Ver}.sqlite`))
+    db1.exec('CREATE TABLE files(parent BLOB, name BLOB, kind TEXT)')
+    db1.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('keep.txt'), 'reg')
+    db1.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('deleted.txt'), 'reg')
+    db1.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('changed.txt'), 'reg')
+    db1.close()
+
+    // S2 relative to S1: keep.txt unchanged, deleted.txt deleted (1), changed.txt reg->sym modified (1), added1.txt + added2.txt added (2)
+    const db2 = new DatabaseSync(path.join(dupBase, 'file-history', `${s2Ver}.sqlite`))
+    db2.exec('CREATE TABLE files(parent BLOB, name BLOB, kind TEXT)')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('keep.txt'), 'reg')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('changed.txt'), 'sym')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('added1.txt'), 'reg')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('docs'), Buffer.from('added2.txt'), 'reg')
+    db2.close()
+
+    writeFileSync(
+      path.join(vaultsDir, 'workspace-local.json'),
+      JSON.stringify({
+        id: 'workspace-local',
+        engine: 'duplicity-legacy',
+        baseDir: dupBase,
+        maxIndexedSnapshots: 3
+      })
+    )
+
+    // --- 2) restic vault: R0 (oldest, indexed -> oldest_snapshot), R1 (indexed -> real diff vs R0) ---
+    writeFileSync(
+      path.join(resticSrc, 'snapshots.json'),
+      JSON.stringify([
+        { id: 'aaaa000112345678', short_id: 'aaaa0001', time: '2026-11-28T16:00:00Z', tags: ['daily'] },
+        { id: 'bbbb000212345678', short_id: 'bbbb0002', time: '2026-11-28T22:00:00Z', tags: ['daily'] }
+      ])
+    )
+    writeFileSync(
+      path.join(resticSrc, 'ls', 'aaaa0001.jsonl'),
+      [
+        JSON.stringify({ struct_type: 'node', path: '/app', type: 'dir', mtime: '2026-11-28T15:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/keep.ts', type: 'file', size: 100, mtime: '2026-11-28T15:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/edit.ts', type: 'file', size: 200, mtime: '2026-11-28T15:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/old.ts', type: 'file', size: 300, mtime: '2026-11-28T15:00:00Z' })
+      ].join('\n') + '\n'
+    )
+    writeFileSync(
+      path.join(resticSrc, 'ls', 'bbbb0002.jsonl'),
+      [
+        JSON.stringify({ struct_type: 'node', path: '/app', type: 'dir', mtime: '2026-11-28T15:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/keep.ts', type: 'file', size: 100, mtime: '2026-11-28T15:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/edit.ts', type: 'file', size: 450, mtime: '2026-11-28T21:00:00Z' }),
+        JSON.stringify({ struct_type: 'node', path: '/app/new.ts', type: 'file', size: 512, mtime: '2026-11-28T21:30:00Z' })
+      ].join('\n') + '\n'
+    )
+    writeFileSync(
+      path.join(vaultsDir, 'restic-local.json'),
+      JSON.stringify({
+        id: 'restic-local',
+        engine: 'restic',
+        role: 'local',
+        provider: 'local',
+        maxIndexedSnapshots: 5,
+        snapshotsJsonFile: path.join(resticSrc, 'snapshots.json'),
+        lsJsonDir: path.join(resticSrc, 'ls')
+      })
+    )
+
+    const exporter = path.join(rootDir, 'linux/catalog-export.py')
+    execFileSync('/usr/bin/python3', ['-I', exporter, '--vaults-dir', vaultsDir, '--catalog-root', catalogRoot], {
+      env: { ...process.env, SERVER_OPS_ROOT_UID: String(process.getuid?.() ?? 0) },
+      encoding: 'utf8'
+    })
+
+    const manager = new BackupCatalogManager(
+      [
+        {
+          id: 'workspace-local',
+          label: 'Local Legacy',
+          engine: 'duplicity-legacy',
+          role: 'local',
+          provider: 'local',
+          staleAfterSec: 43200,
+          readOnly: false
+        },
+        {
+          id: 'restic-local',
+          label: 'Local Restic',
+          engine: 'restic',
+          role: 'local',
+          provider: 'local',
+          staleAfterSec: 43200,
+          readOnly: false
+        }
+      ],
+      catalogRoot
+    )
+
+    // Verify duplicity-legacy: S0 unindexed (null), S1 prev_unindexed (null), S2 matches diff(S1, S2) = {2, 1, 1}
+    const dupSnaps = manager.listSnapshots({ vaultId: 'workspace-local' }).snapshots
+    const dupCheck = assertChangeSummaryHonesty(dupSnaps, {
+      exportedSqlitePoints: [s1Ver, s2Ver],
+      requireCheckedPair: true,
+      adjacentDiffs: (prev, cur) =>
+        manager.diff({ vaultId: 'workspace-local', fromPoint: prev.point, toPoint: cur.point, limit: 1 }).summary
+    })
+    expect(dupCheck.checkedPairs).toBe(1)
+
+    // Verify restic: R0 oldest_snapshot (null), R1 matches diff(R0, R1) = {1, 1, 1}
+    const resticSnaps = manager.listSnapshots({ vaultId: 'restic-local' }).snapshots
+    const resticCheck = assertChangeSummaryHonesty(resticSnaps, {
+      exportedSqlitePoints: ['aaaa0001', 'bbbb0002'],
+      requireCheckedPair: true,
+      adjacentDiffs: (prev, cur) =>
+        manager.diff({ vaultId: 'restic-local', fromPoint: prev.point, toPoint: cur.point, limit: 1 }).summary
+    })
+    expect(resticCheck.checkedPairs).toBe(1)
   })
 
   it('INV-compat: N-1 (v0.4.0-beta.2) sanitized fixtures replay and render cleanly across all 3 UI tabs', () => {

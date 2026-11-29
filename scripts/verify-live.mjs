@@ -18,6 +18,7 @@ import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   assertBackupHonesty,
+  assertChangeSummaryHonesty,
   assertNoBlindExtrapolation,
   assertNoNullDeltaLeak,
   assertReportIntegrity,
@@ -411,6 +412,38 @@ if len(indexed_snaps) >= 2:
             "skippedDueToLegacySchema": False,
             "rpc": call_rpc("diff", {"fromPoint": from_pt, "toPoint": to_pt, "limit": 50}, DIFF_TIMEOUT_SEC),
         }
+
+# Find newest chronologically adjacent pair of materialized snapshots for C9 changeSummary verification
+ordered_snaps = sorted(snaps, key=lambda s: (s.get("ts") or 0, s.get("point") or ""))
+adjacent_indexed_pairs = []
+for idx in range(1, len(ordered_snaps)):
+    prev_s, cur_s = ordered_snaps[idx - 1], ordered_snaps[idx]
+    if prev_s.get("point") in exported_points and cur_s.get("point") in exported_points:
+        adjacent_indexed_pairs.append((prev_s["point"], cur_s["point"]))
+
+if adjacent_indexed_pairs:
+    adj_from, adj_to = adjacent_indexed_pairs[-1]
+    existing_idx_diff = catalog_checks.get("indexedDiff")
+    if existing_idx_diff and existing_idx_diff.get("pair") == [adj_from, adj_to]:
+        catalog_checks["adjacentChangeSummaryDiff"] = existing_idx_diff
+    elif is_legacy_bloated_schema:
+        catalog_checks["adjacentChangeSummaryDiff"] = {
+            "pair": [adj_from, adj_to],
+            "skippedDueToLegacySchema": True,
+            "rpc": {
+                "ok": False,
+                "timedOut": False,
+                "durationMs": 0,
+                "error": "Legacy unnormalized catalog SQLite; cannot verify adjacent diff within budget",
+            },
+        }
+    else:
+        catalog_checks["adjacentChangeSummaryDiff"] = {
+            "pair": [adj_from, adj_to],
+            "skippedDueToLegacySchema": False,
+            "rpc": call_rpc("diff", {"fromPoint": adj_from, "toPoint": adj_to, "limit": 1}, DIFF_TIMEOUT_SEC),
+        }
+
 out["catalogChecks"] = catalog_checks
 
 print(json.dumps(out, ensure_ascii=False))
@@ -833,6 +866,73 @@ async function main() {
         activeState,
         nRestarts,
         failedUnitCount: (sec.failedUnits || []).length
+      }
+    })
+  }
+
+  // C9: P1-H1 / INV-change-summary honesty on live snapshot.list + adjacent materialized diff
+  {
+    const t0 = performance.now()
+    const failures = []
+    const cc = bundle.catalogChecks || {}
+    const adjCheck = cc.adjacentChangeSummaryDiff
+    const adjacentDiffs = []
+    let checkedPair = null
+    let checkedPairChangeSummary = null
+    let checkedPairDiffSummary = null
+
+    if (!snapListRpc.ok) {
+      failures.push(`snapshot.list RPC failed: ${snapListRpc.error}`)
+    } else if (snapshots.length === 0) {
+      failures.push('snapshot.list returned zero snapshots')
+    } else {
+      if (adjCheck) {
+        checkedPair = adjCheck.pair
+        const rpc = adjCheck.rpc
+        if (!rpc?.ok || !rpc.data?.summary) {
+          failures.push(`adjacent diff (${adjCheck.pair[0]} -> ${adjCheck.pair[1]}) failed: ${rpc?.error ?? 'missing summary'}`)
+        } else {
+          checkedPairDiffSummary = rpc.data.summary
+          adjacentDiffs.push({
+            fromPoint: adjCheck.pair[0],
+            toPoint: adjCheck.pair[1],
+            summary: rpc.data.summary
+          })
+          const curSnap = snapshots.find((s) => s.point === adjCheck.pair[1])
+          checkedPairChangeSummary = curSnap?.changeSummary ?? null
+        }
+      }
+
+      try {
+        assertChangeSummaryHonesty(snapshots, {
+          exportedSqlitePoints: exportedPoints,
+          adjacentDiffs,
+          requireCheckedPair: Boolean(adjCheck)
+        })
+      } catch (err) {
+        failures.push(err instanceof Error ? err.message : String(err))
+      }
+    }
+
+    const indexedCount = snapshots.filter((s) => s.indexed === true || exportedPoints.has(s.point)).length
+    const unindexedCount = snapshots.length - indexedCount
+
+    checks.push({
+      id: 'C9-change-summary-honesty',
+      name: 'Snapshot changeSummary honesty (adjacent materialized diff match & null for unindexed/prev_unindexed)',
+      status: failures.length === 0 ? 'PASS' : 'FAIL',
+      durationMs: Math.round(performance.now() - t0),
+      detail:
+        failures.length === 0
+          ? `All ${snapshots.length} snapshots (${indexedCount} indexed, ${unindexedCount} unindexed) passed INV-change-summary${checkedPair ? ` (verified ${checkedPair[0]} -> ${checkedPair[1]} = ${JSON.stringify(checkedPairDiffSummary)})` : ''}`
+          : failures.join(' | '),
+      metrics: {
+        totalSnapshots: snapshots.length,
+        indexedCount,
+        unindexedCount,
+        checkedPair,
+        checkedPairChangeSummary,
+        checkedPairDiffSummary
       }
     })
   }

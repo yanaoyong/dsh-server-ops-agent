@@ -14,6 +14,7 @@ export type InvariantId =
   | 'INV-extrapolate'
   | 'INV-report'
   | 'INV-honesty'
+  | 'INV-change-summary'
   | 'INV-compat'
 
 export class InvariantViolationError extends Error {
@@ -716,18 +717,23 @@ export interface VaultStatusLike {
   copySummary?: Array<{ code?: string; provider?: string; vaultId?: string }>
 }
 
+export interface SnapshotChangeSummaryLike {
+  added: number | null
+  modified: number | null
+  deleted: number | null
+  totalFiles?: number | null
+  reason?: string | null
+}
+
 export interface SnapshotSummaryLike {
   point: string
   version?: string
+  ts?: number
   metadataComplete?: boolean
   indexed?: boolean
+  state?: string
   copies?: Array<{ vaultId: string; code: string; provider: string; state: string }>
-  changeSummary?: {
-    added: number
-    modified: number
-    deleted: number
-    totalFiles?: number
-  }
+  changeSummary?: SnapshotChangeSummaryLike
 }
 
 export interface BackupHonestyOptions {
@@ -829,6 +835,201 @@ export function assertBackupHonesty(
       zeroFileExported
     })
   }
+}
+
+// ---------------------------------------------------------------------------
+// INV-change-summary: Honest Adjacent Snapshot Change Counts (P1-H1)
+// ---------------------------------------------------------------------------
+
+export interface AdjacentDiffSummary {
+  fromPoint: string
+  toPoint: string
+  summary: {
+    added: number
+    modified: number
+    deleted: number
+  }
+}
+
+export interface ChangeSummaryHonestyOptions {
+  /** Snapshot points confirmed to have an exported SQLite catalog file on disk */
+  exportedSqlitePoints?: ReadonlySet<string> | string[]
+  /**
+   * Authoritative diff summaries between adjacent materialized pairs `(prev, cur)`.
+   * Accepts either a precomputed list or a lookup callback.
+   */
+  adjacentDiffs?:
+    | AdjacentDiffSummary[]
+    | ((
+        prev: SnapshotSummaryLike,
+        cur: SnapshotSummaryLike
+      ) => { added: number; modified: number; deleted: number } | null | undefined)
+  /** Require at least one adjacent materialized pair to be verified against diff */
+  requireCheckedPair?: boolean
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+/**
+ * INV-change-summary (P1-H1):
+ * - For any adjacent pair of materialized snapshots `(prev, cur)` ordered chronologically
+ *   (ascending `ts`), `cur.changeSummary.{added, modified, deleted}` MUST be non-negative
+ *   integers strictly equal to `diff(prev, cur).summary`.
+ * - For any unmaterialized snapshot, `changeSummary.{added, modified, deleted, totalFiles}`
+ *   MUST all be `null` with an explicit non-empty `reason` (never fabricated `0/0/0` or `totalFiles: 0`).
+ * - For a materialized snapshot whose immediate chronological predecessor is unmaterialized
+ *   or absent (oldest snapshot), `changeSummary.{added, modified, deleted}` MUST be `null`
+ *   with explicit `reason` (`prev_unindexed` / `oldest_snapshot`), never fabricated `0/0/0`.
+ */
+export function assertChangeSummaryHonesty(
+  snapshots: SnapshotSummaryLike[],
+  options: ChangeSummaryHonestyOptions = {}
+): { checkedPairs: number } {
+  const exportedSet =
+    options.exportedSqlitePoints instanceof Set
+      ? options.exportedSqlitePoints
+      : new Set(options.exportedSqlitePoints ?? [])
+
+  const isSnapIndexed = (snap: SnapshotSummaryLike): boolean => {
+    if (typeof snap.indexed === 'boolean') return snap.indexed
+    if (snap.state === 'indexed') return true
+    if (snap.state === 'unindexed' || snap.state === 'unavailable') return false
+    if (exportedSet.size > 0) {
+      return (
+        exportedSet.has(snap.point) ||
+        (snap.version !== undefined && exportedSet.has(snap.version))
+      )
+    }
+    return snap.metadataComplete === true
+  }
+
+  const diffMap = new Map<string, { added: number; modified: number; deleted: number }>()
+  if (Array.isArray(options.adjacentDiffs)) {
+    for (const item of options.adjacentDiffs) {
+      diffMap.set(`${item.fromPoint}->${item.toPoint}`, item.summary)
+    }
+  }
+
+  const lookupDiff = (
+    prev: SnapshotSummaryLike,
+    cur: SnapshotSummaryLike
+  ): { added: number; modified: number; deleted: number } | null => {
+    if (typeof options.adjacentDiffs === 'function') {
+      return options.adjacentDiffs(prev, cur) ?? null
+    }
+    return diffMap.get(`${prev.point}->${cur.point}`) ?? null
+  }
+
+  const ordered = [...snapshots].sort((a, b) => {
+    const dt = (a.ts ?? 0) - (b.ts ?? 0)
+    if (dt !== 0) return dt
+    return a.point.localeCompare(b.point)
+  })
+
+  const violations: string[] = []
+  let checkedPairs = 0
+
+  for (let i = 0; i < ordered.length; i++) {
+    const cur = ordered[i]
+    const prev = i > 0 ? ordered[i - 1] : null
+    const curIndexed = isSnapIndexed(cur)
+    const prevIndexed = prev ? isSnapIndexed(prev) : false
+    const cs = cur.changeSummary
+
+    if (!curIndexed) {
+      if (!cs) {
+        violations.push(
+          `unindexed snapshot "${cur.point}" missing changeSummary with null counts, totalFiles:null, and reason`
+        )
+        continue
+      }
+      if (cs.added !== null || cs.modified !== null || cs.deleted !== null) {
+        violations.push(
+          `unindexed snapshot "${cur.point}" fabricated changeSummary {added:${String(cs.added)}, modified:${String(cs.modified)}, deleted:${String(cs.deleted)}} instead of null`
+        )
+      }
+      if (cs.totalFiles !== null) {
+        violations.push(
+          `unindexed snapshot "${cur.point}" reported totalFiles=${String(cs.totalFiles)} instead of null`
+        )
+      }
+      if (typeof cs.reason !== 'string' || cs.reason.trim().length === 0) {
+        violations.push(
+          `unindexed snapshot "${cur.point}" missing explicit changeSummary.reason`
+        )
+      }
+      continue
+    }
+
+    if (!prev || !prevIndexed) {
+      const expectedReason = !prev ? 'oldest_snapshot' : 'prev_unindexed'
+      if (!cs) {
+        violations.push(
+          `indexed snapshot "${cur.point}" (${expectedReason}) missing changeSummary with null counts and reason="${expectedReason}"`
+        )
+        continue
+      }
+      if (cs.added !== null || cs.modified !== null || cs.deleted !== null) {
+        violations.push(
+          `indexed snapshot "${cur.point}" (${expectedReason}) fabricated changeSummary {added:${String(cs.added)}, modified:${String(cs.modified)}, deleted:${String(cs.deleted)}} instead of null`
+        )
+      }
+      if (cs.reason !== expectedReason) {
+        violations.push(
+          `indexed snapshot "${cur.point}" expected changeSummary.reason="${expectedReason}", got ${JSON.stringify(cs.reason)}`
+        )
+      }
+      if (!isNonNegInt(cs.totalFiles)) {
+        violations.push(
+          `indexed snapshot "${cur.point}" reported invalid totalFiles=${String(cs.totalFiles)}`
+        )
+      }
+      continue
+    }
+
+    // Both prev and cur are materialized and adjacent in chronological order
+    if (!cs) {
+      violations.push(
+        `adjacent indexed pair (${prev.point} -> ${cur.point}) missing changeSummary on "${cur.point}"`
+      )
+      continue
+    }
+    if (!isNonNegInt(cs.added) || !isNonNegInt(cs.modified) || !isNonNegInt(cs.deleted)) {
+      violations.push(
+        `adjacent indexed pair (${prev.point} -> ${cur.point}) has non-integer/null changeSummary {added:${String(cs.added)}, modified:${String(cs.modified)}, deleted:${String(cs.deleted)}}`
+      )
+      continue
+    }
+
+    const expected = lookupDiff(prev, cur)
+    if (expected) {
+      checkedPairs++
+      if (
+        cs.added !== expected.added ||
+        cs.modified !== expected.modified ||
+        cs.deleted !== expected.deleted
+      ) {
+        violations.push(
+          `adjacent indexed pair (${prev.point} -> ${cur.point}) changeSummary {added:${cs.added}, modified:${cs.modified}, deleted:${cs.deleted}} != diff summary {added:${expected.added}, modified:${expected.modified}, deleted:${expected.deleted}}`
+        )
+      }
+    }
+  }
+
+  if (options.requireCheckedPair && checkedPairs === 0) {
+    violations.push('no adjacent materialized snapshot pair was verified against authoritative diff')
+  }
+
+  if (violations.length > 0) {
+    throw new InvariantViolationError('INV-change-summary', violations.join('; '), {
+      violations,
+      checkedPairs
+    })
+  }
+
+  return { checkedPairs }
 }
 
 // ---------------------------------------------------------------------------
