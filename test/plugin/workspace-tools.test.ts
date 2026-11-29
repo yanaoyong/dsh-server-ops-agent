@@ -281,12 +281,12 @@ function createMockBridge(overrides: Partial<PluginRuntimeBridge> = {}): {
 }
 
 describe('Workspace tools: guard, restrict, and 4 tool groups', () => {
-  it('registers all 13 tools, guards unauthorized tools, and restricts agent toolset', () => {
+  it('registers all 19 tools, guards unauthorized tools, and restricts agent toolset', () => {
     const { bridge } = createMockBridge()
     const harness = createToolHarness(bridge)
 
     expect([...harness.tools.keys()].sort()).toEqual([...ALL_OPS_TOOL_NAMES].sort())
-    expect(harness.tools.size).toBe(13)
+    expect(harness.tools.size).toBe(19)
     expect(harness.restrictedAllow).toEqual([...ALL_OPS_TOOL_NAMES])
     expect(harness.guard?.({ name: 'read_host_observations' })).toBeUndefined()
     expect(harness.guard?.({ name: 'recover_workspace_items' })).toBeUndefined()

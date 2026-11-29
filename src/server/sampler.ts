@@ -298,7 +298,15 @@ export class OpsSampler {
   }
 
   getCapabilities(): Capability[] {
-    const caps = new Set<Capability>(['samples', 'reports', 'events', 'workspace', 'admin-jobs'])
+    const caps = new Set<Capability>([
+      'samples',
+      'reports',
+      'events',
+      'workspace',
+      'admin-jobs',
+      'readonly-inspect',
+      'restore-apply'
+    ])
     if (this.profile.containers.length > 0) caps.add('containers')
     if (this.profile.httpProbes.length > 0) caps.add('probes')
     if (this.profile.caddyfilePath) caps.add('tls')

@@ -18,18 +18,32 @@ import type {
   JobListRequest,
   JobListResponse,
   JobStatus,
+  RestoreApplyPreviewRequest,
+  RestoreApplyPreviewResponse,
+  RestoreApplyRequest,
+  RestoreDiffResponse,
   RestorePreviewRequest,
   RestorePreviewResponse,
   RestoreRequest,
+  RestoreVerifyRequest,
+  RestoreVerifyType,
+  ServiceControlRequest,
   SnapshotNowRequest,
-  VaultRetryRequest
+  VaultRetryRequest,
+  VaultUnlockRequest
 } from '../shared/protocol.js'
 import {
+  validateAbsPath,
   validateConfirmToken,
+  validateContainerName,
   validateJobId,
   validatePointId,
+  validateProbeUrl,
   validateRelativePath,
-  validateServerId
+  validateServerId,
+  validateSha256Hex,
+  validateUnitName,
+  validateVerifyType
 } from '../shared/protocol.js'
 import type { BackupCatalogManager } from './backup/index.js'
 import { nowSec, type ServerLedger } from './ledger.js'
@@ -50,10 +64,33 @@ interface StoredConfirmToken {
   expiresAt: number
 }
 
+interface StoredApplyConfirmToken {
+  token: string
+  restoreJobId: string
+  relPath: string
+  targetPath: string
+  expectedSha256: string
+  verifyType: RestoreVerifyType
+  reloadUnit?: string
+  probeUrl?: string
+  requestId: string
+  jobId: string
+  createdAt: number
+  expiresAt: number
+}
+
 export interface QueuedJobPayload {
   schemaVersion: 1
   jobId: string
-  action: 'restore' | 'snapshot.now' | 'vault.retry'
+  action:
+    | 'restore'
+    | 'restore.verify'
+    | 'restore.apply'
+    | 'snapshot.now'
+    | 'vault.retry'
+    | 'vault.unlock'
+    | 'service.control'
+    | 'restore.purge_expired'
   kind: JobKind
   createdAt: number
   requestId?: string
@@ -61,6 +98,19 @@ export interface QueuedJobPayload {
   point?: string
   paths?: string[]
   label?: string
+  restoreJobId?: string
+  relPath?: string
+  targetPath?: string
+  expectedSha256?: string
+  verifyType?: RestoreVerifyType
+  reloadUnit?: string
+  probeUrl?: string
+  targetType?: 'systemd' | 'container'
+  target?: string
+  operation?: 'restart' | 'reload'
+  reason?: string
+  retryAfterUnlock?: boolean
+  minLockAgeSec?: number
 }
 
 export interface JobManagerOptions {
@@ -82,6 +132,7 @@ export class JobManager {
   private readonly minFreeBytes: number
   private readonly nowFn: () => number
   private readonly confirmTokens = new Map<string, StoredConfirmToken>()
+  private readonly applyConfirmTokens = new Map<string, StoredApplyConfirmToken>()
 
   constructor(options: JobManagerOptions) {
     this.jobsDir = options.jobsDir
@@ -101,6 +152,11 @@ export class JobManager {
     for (const [key, entry] of this.confirmTokens) {
       if (entry.expiresAt <= now) {
         this.confirmTokens.delete(key)
+      }
+    }
+    for (const [key, entry] of this.applyConfirmTokens) {
+      if (entry.expiresAt <= now) {
+        this.applyConfirmTokens.delete(key)
       }
     }
   }
@@ -330,6 +386,246 @@ export class JobManager {
     return this.toQueuedStatus(payload)
   }
 
+  submitRestoreVerify(req: RestoreVerifyRequest, requestId?: string): JobStatus {
+    const now = this.nowFn()
+    const restoreJobId = validateJobId(req.restoreJobId)
+    const relPath = validateRelativePath(req.relPath, { allowRoot: false })
+    const verifyType: RestoreVerifyType =
+      req.verifyType !== undefined ? validateVerifyType(req.verifyType) : 'auto'
+
+    const jobId = `job-verify-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId,
+      action: 'restore.verify',
+      kind: 'verify',
+      createdAt: now,
+      ...(requestId ? { requestId } : {}),
+      restoreJobId,
+      relPath,
+      verifyType
+    }
+    this.writeJobAtomically(payload)
+    return this.toQueuedStatus(payload)
+  }
+
+  createRestoreApplyPreview(
+    req: RestoreApplyPreviewRequest,
+    diff: RestoreDiffResponse,
+    requestId?: string
+  ): RestoreApplyPreviewResponse {
+    const now = this.nowFn()
+    this.pruneExpiredTokens(now)
+
+    const restoreJobId = validateJobId(req.restoreJobId)
+    const relPath = validateRelativePath(req.relPath, { allowRoot: false })
+    const targetPath = validateAbsPath(req.targetPath, 'targetPath')
+    const verifyType: RestoreVerifyType =
+      req.verifyType !== undefined ? validateVerifyType(req.verifyType) : 'auto'
+    const reloadUnit = req.reloadUnit !== undefined ? validateUnitName(req.reloadUnit) : undefined
+    const probeUrl = req.probeUrl !== undefined ? validateProbeUrl(req.probeUrl) : undefined
+
+    if (diff.unavailable || !diff.restoredSha256) {
+      throw new Error(diff.reason ?? '隔离区恢复文件不存在或不可读取，无法预览回填')
+    }
+
+    const availableSpaceBytes = this.checkAvailableSpace()
+    const spaceCheckPassed =
+      availableSpaceBytes === null ? true : availableSpaceBytes >= this.minFreeBytes
+    const rollbackBackupPath = path.posix.join(this.restoreRoot, restoreJobId, 'rollback-orig', relPath)
+
+    const warnings: string[] = [
+      `覆盖前原线上文件将自动备份至 ${rollbackBackupPath}（保留原属主与权限）。`
+    ]
+    if (reloadUnit) {
+      warnings.push(`覆盖后将重载服务 ${reloadUnit}，若重载或健康探针失败将自动秒级回滚。`)
+    }
+    if (probeUrl) {
+      warnings.push(`覆盖后将自动探测 ${probeUrl}，未返回 2xx/3xx 将立即回滚原文件。`)
+    }
+    if (!spaceCheckPassed) {
+      warnings.push('数据卷可用空间低于 8 GiB 安全预留，原子回填将被 root runner 拦截。')
+    }
+    if (diff.truncated) {
+      warnings.push(`差异文本已截断展示（省略 ${diff.omittedLines} 行），执行仍按完整 SHA-256 校验。`)
+    }
+
+    const token = `app_${randomBytes(24).toString('base64url')}`
+    const jobId = `job-apply-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
+    const expiresAt = now + CONFIRM_TOKEN_TTL_SEC
+
+    this.applyConfirmTokens.set(token, {
+      token,
+      restoreJobId,
+      relPath,
+      targetPath,
+      expectedSha256: diff.restoredSha256,
+      verifyType,
+      ...(reloadUnit ? { reloadUnit } : {}),
+      ...(probeUrl ? { probeUrl } : {}),
+      requestId: requestId ?? jobId,
+      jobId,
+      createdAt: now,
+      expiresAt
+    })
+
+    return {
+      confirmToken: token,
+      expiresAt,
+      restoreJobId,
+      relPath,
+      targetPath,
+      restoredPath: diff.restoredPath,
+      rollbackBackupPath,
+      restoredSha256: diff.restoredSha256,
+      targetSha256: diff.targetSha256,
+      targetExists: diff.targetExists,
+      identical: diff.identical,
+      unifiedDiff: diff.unifiedDiff,
+      addedLines: diff.addedLines,
+      removedLines: diff.removedLines,
+      truncated: diff.truncated,
+      omittedLines: diff.omittedLines,
+      redactedCount: diff.redactedCount,
+      verifyType,
+      ...(reloadUnit ? { reloadUnit } : {}),
+      ...(probeUrl ? { probeUrl } : {}),
+      availableSpaceBytes,
+      spaceCheckPassed,
+      warnings
+    }
+  }
+
+  submitRestoreApply(req: RestoreApplyRequest, requestId?: string): JobStatus {
+    const now = this.nowFn()
+    this.pruneExpiredTokens(now)
+
+    if (requestId) {
+      const existingJobId = this.ledger.getIdempotentJobId(requestId, 'restore.apply')
+      if (existingJobId) {
+        const existing = this.getJobStatus(existingJobId)
+        if (existing) return existing
+      }
+    }
+
+    const token = validateConfirmToken(req.confirmToken)
+    const restoreJobId = validateJobId(req.restoreJobId)
+    const relPath = validateRelativePath(req.relPath, { allowRoot: false })
+    const targetPath = validateAbsPath(req.targetPath, 'targetPath')
+    const expectedSha256 = validateSha256Hex(req.expectedSha256)
+
+    const stored = this.applyConfirmTokens.get(token)
+    if (!stored) {
+      throw new Error('Invalid, expired, or already-used apply confirmToken')
+    }
+    if (stored.expiresAt <= now) {
+      this.applyConfirmTokens.delete(token)
+      throw new Error('apply confirmToken has expired; please run restore.apply.preview again')
+    }
+    if (
+      stored.restoreJobId !== restoreJobId ||
+      stored.relPath !== relPath ||
+      stored.targetPath !== targetPath ||
+      stored.expectedSha256 !== expectedSha256
+    ) {
+      throw new Error('apply confirmToken parameters mismatch')
+    }
+
+    // Consume single-use token before writing job file
+    this.applyConfirmTokens.delete(token)
+
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId: stored.jobId,
+      action: 'restore.apply',
+      kind: 'restore-apply',
+      createdAt: now,
+      ...(requestId ? { requestId } : {}),
+      restoreJobId: stored.restoreJobId,
+      relPath: stored.relPath,
+      targetPath: stored.targetPath,
+      expectedSha256: stored.expectedSha256,
+      verifyType: stored.verifyType,
+      ...(stored.reloadUnit ? { reloadUnit: stored.reloadUnit } : {}),
+      ...(stored.probeUrl ? { probeUrl: stored.probeUrl } : {})
+    }
+    this.writeJobAtomically(payload)
+    if (requestId) {
+      this.ledger.recordIdempotentJobId(requestId, 'restore.apply', stored.jobId, now)
+    }
+    return this.toQueuedStatus(payload)
+  }
+
+  submitServiceControl(req: ServiceControlRequest, requestId?: string): JobStatus {
+    const now = this.nowFn()
+    if (req.targetType !== 'systemd' && req.targetType !== 'container') {
+      throw new Error('Invalid service targetType')
+    }
+    const target =
+      req.targetType === 'systemd'
+        ? validateUnitName(req.target)
+        : validateContainerName(req.target)
+    if (req.operation !== 'restart' && req.operation !== 'reload') {
+      throw new Error('Invalid service operation')
+    }
+
+    const jobId = `job-svc-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId,
+      action: 'service.control',
+      kind: 'service-control',
+      createdAt: now,
+      ...(requestId ? { requestId } : {}),
+      targetType: req.targetType,
+      target,
+      operation: req.operation,
+      ...(typeof req.reason === 'string' && req.reason.trim()
+        ? { reason: req.reason.trim().slice(0, 160) }
+        : {})
+    }
+    this.writeJobAtomically(payload)
+    return this.toQueuedStatus(payload)
+  }
+
+  submitVaultUnlock(req: VaultUnlockRequest, requestId?: string): JobStatus {
+    const now = this.nowFn()
+    const vaultId = validateServerId(req.vaultId)
+    this.backupManager.assertVaultExists(vaultId)
+
+    const jobId = `job-unlock-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId,
+      action: 'vault.unlock',
+      kind: 'vault-unlock',
+      createdAt: now,
+      ...(requestId ? { requestId } : {}),
+      vaultId,
+      ...(req.retryAfterUnlock !== undefined ? { retryAfterUnlock: Boolean(req.retryAfterUnlock) } : {}),
+      ...(typeof req.minLockAgeSec === 'number' && Number.isFinite(req.minLockAgeSec)
+        ? { minLockAgeSec: Math.max(60, Math.trunc(req.minLockAgeSec)) }
+        : {})
+    }
+    this.writeJobAtomically(payload)
+    return this.toQueuedStatus(payload)
+  }
+
+  submitPurgeExpiredRestores(requestId?: string): JobStatus {
+    const now = this.nowFn()
+    const jobId = `job-purge-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId,
+      action: 'restore.purge_expired',
+      kind: 'purge-restores',
+      createdAt: now,
+      ...(requestId ? { requestId } : {})
+    }
+    this.writeJobAtomically(payload)
+    return this.toQueuedStatus(payload)
+  }
+
   getJobStatus(jobIdInput: string): JobStatus | null {
     const jobId = validateJobId(jobIdInput)
     const resultPath = path.join(this.resultsDir, `${jobId}.json`)
@@ -414,7 +710,15 @@ export class JobManager {
       return {
         jobId: typeof raw.jobId === 'string' ? raw.jobId : fallbackJobId,
         kind:
-          kind === 'restore' || kind === 'snapshot' || kind === 'vault-retry' || kind === 'browse' || kind === 'verify'
+          kind === 'restore' ||
+          kind === 'restore-apply' ||
+          kind === 'snapshot' ||
+          kind === 'vault-retry' ||
+          kind === 'vault-unlock' ||
+          kind === 'service-control' ||
+          kind === 'purge-restores' ||
+          kind === 'browse' ||
+          kind === 'verify'
             ? kind
             : 'restore',
         state:

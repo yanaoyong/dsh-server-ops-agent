@@ -129,6 +129,33 @@ const TOOL_MANIFEST: Record<string, ToolManifestEntry> = {
     requiresConfirmation: false,
     sampleArgs: () => ({})
   },
+  inspect_service_logs: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({ unit: 'nginx.service', lines: 50 })
+  },
+  inspect_runtime_state: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({ includeProcesses: true, includePorts: true, units: ['nginx.service'] })
+  },
+  read_sanitized_config: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({ path: '/etc/nginx/nginx.conf' })
+  },
+  control_allowlisted_service: {
+    writes: true,
+    requiresConfirmation: true,
+    acceptLabel: '确认执行',
+    rejectLabel: '暂不执行',
+    sampleArgs: () => ({
+      targetType: 'systemd',
+      target: 'nginx.service',
+      operation: 'reload',
+      reason: 'gate-a1 check'
+    })
+  },
   read_backup_status: {
     writes: false,
     requiresConfirmation: false,
@@ -179,6 +206,27 @@ const TOOL_MANIFEST: Record<string, ToolManifestEntry> = {
     requiresConfirmation: false,
     sampleArgs: () => ({ jobId: 'job-restore-0003' })
   },
+  verify_and_diff_restore: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({
+      restoreJobId: 'job-restore-0003',
+      relPath: 'etc/nginx/nginx.conf',
+      targetPath: '/etc/nginx/nginx.conf'
+    })
+  },
+  apply_restored_file: {
+    writes: true,
+    requiresConfirmation: true,
+    acceptLabel: '确认原子回填',
+    rejectLabel: '取消回填',
+    sampleArgs: () => ({
+      restoreJobId: 'job-restore-0003',
+      relPath: 'etc/nginx/nginx.conf',
+      targetPath: '/etc/nginx/nginx.conf',
+      verifyType: 'nginx'
+    })
+  },
   deploy_probe: {
     writes: false,
     requiresConfirmation: false,
@@ -223,8 +271,113 @@ function createGateBridge(): {
           }
         : null,
     daemon: async <T = unknown>(action: RpcVerb, data: Record<string, unknown> = {}, serverId?: string) => {
-      if (action === 'restore' || action === 'snapshot.now' || action === 'vault.retry') {
+      if (
+        action === 'restore' ||
+        action === 'restore.apply' ||
+        action === 'service.control' ||
+        action === 'snapshot.now' ||
+        action === 'vault.retry' ||
+        action === 'vault.unlock'
+      ) {
         writeCalls.push({ op: action, payload: data })
+      }
+      if (action === 'logs.tail') {
+        return {
+          source: 'journald:nginx.service',
+          lines: ['2026-11-29T10:00:00Z INFO ready'],
+          lineCount: 1,
+          totalLines: 1,
+          omittedLines: 0,
+          totalBytes: 31,
+          returnedBytes: 31,
+          truncated: false,
+          redactedCount: 0
+        } as T
+      }
+      if (action === 'runtime.inspect') {
+        return {
+          collectedAt: 1764374400,
+          processes: [],
+          ports: [],
+          units: [],
+          redactedCount: 0,
+          truncated: false
+        } as T
+      }
+      if (action === 'config.read') {
+        return {
+          path: String(data.path ?? '/etc/nginx/nginx.conf'),
+          content: 'events {}\n',
+          sha256: 'a'.repeat(64),
+          totalBytes: 10,
+          returnedBytes: 10,
+          omittedLines: 0,
+          truncated: false,
+          redactedCount: 0
+        } as T
+      }
+      if (action === 'restore.diff') {
+        return {
+          jobId: String(data.jobId),
+          relPath: String(data.relPath),
+          targetPath: String(data.targetPath),
+          restoredPath: `/var/lib/server-ops-agent-root/restores/${String(data.jobId)}/files/${String(data.relPath)}`,
+          restoredSha256: 'a'.repeat(64),
+          targetSha256: 'b'.repeat(64),
+          targetExists: true,
+          identical: false,
+          unifiedDiff: '--- live\n+++ restored\n-bad\n+good',
+          addedLines: 1,
+          removedLines: 1,
+          totalBytes: 40,
+          returnedBytes: 40,
+          omittedLines: 0,
+          truncated: false,
+          redactedCount: 0
+        } as T
+      }
+      if (action === 'restore.apply.preview') {
+        return {
+          confirmToken: 'app_0123456789abcdef0123456789abcdef',
+          expiresAt: 1764375300,
+          restoreJobId: String(data.restoreJobId),
+          relPath: String(data.relPath),
+          targetPath: String(data.targetPath),
+          restoredPath: `/var/lib/server-ops-agent-root/restores/${String(data.restoreJobId)}/files/${String(data.relPath)}`,
+          rollbackBackupPath: `/var/lib/server-ops-agent-root/restores/${String(data.restoreJobId)}/rollback-orig/${String(data.relPath)}`,
+          restoredSha256: 'a'.repeat(64),
+          targetSha256: 'b'.repeat(64),
+          targetExists: true,
+          identical: false,
+          unifiedDiff: '--- live\n+++ restored\n-bad\n+good',
+          addedLines: 1,
+          removedLines: 1,
+          truncated: false,
+          omittedLines: 0,
+          redactedCount: 0,
+          verifyType: 'nginx',
+          availableSpaceBytes: 20 * 1024 * 1024 * 1024,
+          spaceCheckPassed: true,
+          warnings: []
+        } as T
+      }
+      if (action === 'restore.apply') {
+        return {
+          jobId: 'job-apply-0004',
+          kind: 'restore-apply',
+          state: 'done',
+          createdAt: 1764374400,
+          result: { applied: true, rolledBack: false }
+        } as T
+      }
+      if (action === 'service.control') {
+        return {
+          jobId: 'job-svc-0005',
+          kind: 'service-control',
+          state: 'done',
+          createdAt: 1764374400,
+          result: { executed: true }
+        } as T
       }
       if (action === 'agent-observations') {
         return {
@@ -460,7 +613,7 @@ describe('Gate A1 · Real Cordis 4.1.0 Host Contract', () => {
     ).toBe(true)
   })
 
-  it('A1a: auto-enumerates all 13 registered tools against TOOL_MANIFEST (zero unlisted tools)', async () => {
+  it('A1a: auto-enumerates all registered tools against TOOL_MANIFEST (zero unlisted tools)', async () => {
     const { tools } = await mountDistWorkspaceTool({
       askHandler: async () => ({ answers: [] })
     })
@@ -468,7 +621,8 @@ describe('Gate A1 · Real Cordis 4.1.0 Host Contract', () => {
     const registeredNames = [...tools.registered.keys()].sort()
     const manifestNames = Object.keys(TOOL_MANIFEST).sort()
 
-    expect(registeredNames.length).toBe(13)
+    expect(registeredNames.length).toBe(manifestNames.length)
+    expect(registeredNames.length).toBeGreaterThanOrEqual(19)
     const unlisted = registeredNames.filter((n) => !Object.hasOwn(TOOL_MANIFEST, n))
     const missing = manifestNames.filter((n) => !tools.registered.has(n))
     expect(unlisted, `Unlisted tools found in registry: ${unlisted.join(', ')}`).toEqual([])

@@ -1,12 +1,15 @@
 export const PROTOCOL_VERSION = 1 as const
 export const PACKAGE_NAME = 'dsh-server-ops-agent' as const
-export const PACKAGE_VERSION = '0.4.0-beta.5' as const
+export const PACKAGE_VERSION = '0.5.0-beta.1' as const
 
 export const MAX_REQUEST_BYTES = 1024 * 1024
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 export const SSH_IDLE_MS = 5 * 60 * 1000
 export const DEFAULT_BROWSE_LIMIT = 200
 export const MAX_BROWSE_LIMIT = 500
+export const MAX_LOG_LINES = 300
+export const MAX_LOG_BYTES = 32 * 1024
+export const MAX_CONFIG_BYTES = 64 * 1024
 
 export const READ_VERBS = [
   'service-info',
@@ -22,14 +25,23 @@ export const READ_VERBS = [
   'browse',
   'diff',
   'job.status',
-  'job.list'
+  'job.list',
+  'logs.tail',
+  'runtime.inspect',
+  'config.read',
+  'restore.diff'
 ] as const
 
 export const ADMIN_VERBS = [
   'restore.preview',
   'restore',
+  'restore.verify',
+  'restore.apply.preview',
+  'restore.apply',
   'snapshot.now',
-  'vault.retry'
+  'vault.retry',
+  'vault.unlock',
+  'service.control'
 ] as const
 
 export type ReadVerb = (typeof READ_VERBS)[number]
@@ -48,7 +60,9 @@ export const CAPABILITIES = [
   'backup',
   'backup-restic',
   'backup-duplicity-legacy',
-  'admin-jobs'
+  'admin-jobs',
+  'readonly-inspect',
+  'restore-apply'
 ] as const
 
 export type Capability = (typeof CAPABILITIES)[number]
@@ -60,7 +74,19 @@ export type ActivityKind = 'alert' | 'report' | 'archive'
 export type EntryKind = 'file' | 'dir' | 'symlink' | 'other'
 export type ChangeKind = 'added' | 'modified' | 'deleted'
 export type JobState = 'queued' | 'running' | 'done' | 'failed'
-export type JobKind = 'restore' | 'snapshot' | 'vault-retry' | 'browse' | 'verify'
+export type JobKind =
+  | 'restore'
+  | 'restore-apply'
+  | 'snapshot'
+  | 'vault-retry'
+  | 'vault-unlock'
+  | 'service-control'
+  | 'purge-restores'
+  | 'browse'
+  | 'verify'
+export type RestoreVerifyType = 'auto' | 'json' | 'yaml' | 'nginx' | 'caddy' | 'sha256' | 'text'
+export type ServiceControlTargetType = 'systemd' | 'container'
+export type ServiceControlOperation = 'restart' | 'reload'
 
 const readVerbSet: ReadonlySet<string> = new Set(READ_VERBS)
 const adminVerbSet: ReadonlySet<string> = new Set(ADMIN_VERBS)
@@ -673,6 +699,187 @@ export interface JobListResponse {
 }
 
 // ---------------------------------------------------------------------------
+// V3 Phase 1: Sanitized Read-Only Inspection & Four-Lock Atomic Apply
+// ---------------------------------------------------------------------------
+
+export interface LogsTailRequest {
+  unit?: string
+  container?: string
+  logPath?: string
+  lines?: number
+  sinceSec?: number
+  keyword?: string
+}
+
+export interface LogsTailResponse {
+  source: string
+  lines: string[]
+  lineCount: number
+  totalLines?: number | null
+  omittedLines: number
+  totalBytes: number
+  returnedBytes: number
+  truncated: boolean
+  redactedCount: number
+  unavailable?: boolean
+  reason?: string
+}
+
+export interface RuntimeProcessInfo {
+  pid: number
+  user: string
+  cpuPct: number
+  memPct: number
+  rssKb: number
+  comm: string
+  args: string
+}
+
+export interface RuntimePortInfo {
+  proto: string
+  localAddr: string
+  port: number
+  process?: string
+  pid?: number | null
+}
+
+export interface RuntimeUnitInfo {
+  unit: string
+  loadState: string
+  activeState: string
+  subState: string
+  mainPid?: number | null
+  unavailable?: boolean
+  reason?: string
+}
+
+export interface RuntimeInspectRequest {
+  includeProcesses?: boolean
+  includePorts?: boolean
+  units?: string[]
+  limit?: number
+}
+
+export interface RuntimeInspectResponse {
+  collectedAt: number
+  processes: RuntimeProcessInfo[]
+  ports: RuntimePortInfo[]
+  units: RuntimeUnitInfo[]
+  redactedCount: number
+  truncated: boolean
+}
+
+export interface ConfigReadRequest {
+  path: string
+  maxBytes?: number
+}
+
+export interface ConfigReadResponse {
+  path: string
+  content: string | null
+  sha256: string | null
+  totalBytes: number | null
+  returnedBytes: number
+  omittedLines: number
+  truncated: boolean
+  redactedCount: number
+  unavailable?: boolean
+  reason?: string
+}
+
+export interface RestoreDiffRequest {
+  jobId: string
+  relPath: string
+  targetPath: string
+}
+
+export interface RestoreDiffResponse {
+  jobId: string
+  relPath: string
+  targetPath: string
+  restoredPath: string
+  restoredSha256: string | null
+  targetSha256: string | null
+  targetExists: boolean
+  identical: boolean
+  unifiedDiff: string | null
+  addedLines: number | null
+  removedLines: number | null
+  totalBytes: number
+  returnedBytes: number
+  omittedLines: number
+  truncated: boolean
+  redactedCount: number
+  unavailable?: boolean
+  reason?: string
+}
+
+export interface RestoreVerifyRequest {
+  restoreJobId: string
+  relPath: string
+  verifyType?: RestoreVerifyType
+}
+
+export interface RestoreApplyPreviewRequest {
+  restoreJobId: string
+  relPath: string
+  targetPath: string
+  verifyType?: RestoreVerifyType
+  reloadUnit?: string
+  probeUrl?: string
+}
+
+export interface RestoreApplyPreviewResponse {
+  confirmToken: string
+  expiresAt: number
+  restoreJobId: string
+  relPath: string
+  targetPath: string
+  restoredPath: string
+  rollbackBackupPath: string
+  restoredSha256: string
+  targetSha256: string | null
+  targetExists: boolean
+  identical: boolean
+  unifiedDiff: string | null
+  addedLines: number | null
+  removedLines: number | null
+  truncated: boolean
+  omittedLines: number
+  redactedCount: number
+  verifyType: RestoreVerifyType
+  reloadUnit?: string
+  probeUrl?: string
+  availableSpaceBytes: number | null
+  spaceCheckPassed: boolean
+  warnings: string[]
+}
+
+export interface RestoreApplyRequest {
+  confirmToken: string
+  restoreJobId: string
+  relPath: string
+  targetPath: string
+  expectedSha256: string
+  verifyType?: RestoreVerifyType
+  reloadUnit?: string
+  probeUrl?: string
+}
+
+export interface ServiceControlRequest {
+  targetType: ServiceControlTargetType
+  target: string
+  operation: ServiceControlOperation
+  reason?: string
+}
+
+export interface VaultUnlockRequest {
+  vaultId: string
+  retryAfterUnlock?: boolean
+  minLockAgeSec?: number
+}
+
+// ---------------------------------------------------------------------------
 // Deploy Tools Contract (P1 / P4)
 // ---------------------------------------------------------------------------
 
@@ -764,6 +971,69 @@ export function validateRequestId(value: unknown): string {
 export function validatePointId(value: unknown): string {
   if (typeof value !== 'string' || !POINT_ID_RE.test(value) || value.includes('..')) {
     throw new Error('Invalid snapshot point identifier')
+  }
+  return value
+}
+
+const SHA256_RE = /^[a-f0-9]{64}$/
+const UNIT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}$/
+const CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const VALID_VERIFY_TYPES = new Set<RestoreVerifyType>(['auto', 'json', 'yaml', 'nginx', 'caddy', 'sha256', 'text'])
+
+export function validateAbsPath(value: unknown, label = 'path'): string {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.length > 4096) {
+    throw new Error(`Invalid ${label}: must be an absolute path`)
+  }
+  if (CONTROL_CHAR_RE.test(value) || value.includes('\\')) {
+    throw new Error(`Invalid ${label}: contains control characters or backslashes`)
+  }
+  const segments = value.split('/').slice(1)
+  if (segments.length === 0 || segments.some((s) => s === '' || s === '.' || s === '..')) {
+    throw new Error(`Invalid ${label}: must not contain empty, ".", or ".." segments`)
+  }
+  return value
+}
+
+export function validateUnitName(value: unknown): string {
+  if (typeof value !== 'string' || !UNIT_NAME_RE.test(value) || value.includes('..')) {
+    throw new Error('Invalid systemd unit name')
+  }
+  return value
+}
+
+export function validateContainerName(value: unknown): string {
+  if (typeof value !== 'string' || !CONTAINER_NAME_RE.test(value) || value.includes('..')) {
+    throw new Error('Invalid container name')
+  }
+  return value
+}
+
+export function validateSha256Hex(value: unknown): string {
+  if (typeof value !== 'string' || !SHA256_RE.test(value)) {
+    throw new Error('Invalid SHA-256 hex digest')
+  }
+  return value
+}
+
+export function validateVerifyType(value: unknown): RestoreVerifyType {
+  if (typeof value !== 'string' || !VALID_VERIFY_TYPES.has(value as RestoreVerifyType)) {
+    throw new Error('Invalid verifyType')
+  }
+  return value as RestoreVerifyType
+}
+
+export function validateProbeUrl(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 512 || CONTROL_CHAR_RE.test(value)) {
+    throw new Error('Invalid probeUrl')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error('Invalid probeUrl: must be a valid http/https URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid probeUrl: only http and https protocols are allowed')
   }
   return value
 }
@@ -896,6 +1166,77 @@ function validateVerbPayload(action: RpcVerb, data: Record<string, unknown>): vo
     }
     case 'vault.retry': {
       validateServerId(data.vaultId)
+      break
+    }
+    case 'vault.unlock': {
+      validateServerId(data.vaultId)
+      break
+    }
+    case 'logs.tail': {
+      if (data.unit !== undefined) validateUnitName(data.unit)
+      if (data.container !== undefined) validateContainerName(data.container)
+      if (data.logPath !== undefined) validateAbsPath(data.logPath, 'logPath')
+      if (data.lines !== undefined) {
+        if (typeof data.lines !== 'number' || !Number.isInteger(data.lines) || data.lines < 1 || data.lines > 1000) {
+          throw new Error('logs.tail lines must be an integer between 1 and 1000')
+        }
+      }
+      break
+    }
+    case 'runtime.inspect': {
+      if (data.units !== undefined) {
+        if (!Array.isArray(data.units) || data.units.length > 50) {
+          throw new Error('runtime.inspect units must be an array of at most 50 unit names')
+        }
+        for (const u of data.units) validateUnitName(u)
+      }
+      break
+    }
+    case 'config.read': {
+      validateAbsPath(data.path, 'path')
+      break
+    }
+    case 'restore.diff': {
+      validateJobId(data.jobId)
+      validateRelativePath(data.relPath, { allowRoot: false })
+      validateAbsPath(data.targetPath, 'targetPath')
+      break
+    }
+    case 'restore.verify': {
+      validateJobId(data.restoreJobId)
+      validateRelativePath(data.relPath, { allowRoot: false })
+      if (data.verifyType !== undefined) validateVerifyType(data.verifyType)
+      break
+    }
+    case 'restore.apply.preview': {
+      validateJobId(data.restoreJobId)
+      validateRelativePath(data.relPath, { allowRoot: false })
+      validateAbsPath(data.targetPath, 'targetPath')
+      if (data.verifyType !== undefined) validateVerifyType(data.verifyType)
+      if (data.reloadUnit !== undefined) validateUnitName(data.reloadUnit)
+      if (data.probeUrl !== undefined) validateProbeUrl(data.probeUrl)
+      break
+    }
+    case 'restore.apply': {
+      validateConfirmToken(data.confirmToken)
+      validateJobId(data.restoreJobId)
+      validateRelativePath(data.relPath, { allowRoot: false })
+      validateAbsPath(data.targetPath, 'targetPath')
+      validateSha256Hex(data.expectedSha256)
+      if (data.verifyType !== undefined) validateVerifyType(data.verifyType)
+      if (data.reloadUnit !== undefined) validateUnitName(data.reloadUnit)
+      if (data.probeUrl !== undefined) validateProbeUrl(data.probeUrl)
+      break
+    }
+    case 'service.control': {
+      if (data.targetType !== 'systemd' && data.targetType !== 'container') {
+        throw new Error('service.control targetType must be "systemd" or "container"')
+      }
+      if (data.targetType === 'systemd') validateUnitName(data.target)
+      else validateContainerName(data.target)
+      if (data.operation !== 'restart' && data.operation !== 'reload') {
+        throw new Error('service.control operation must be "restart" or "reload"')
+      }
       break
     }
     default:

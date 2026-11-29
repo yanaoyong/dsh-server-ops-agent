@@ -5,7 +5,9 @@ import type {
   Capability,
   DiffResponse,
   JobStatus,
+  RestoreApplyPreviewResponse,
   RestorePreviewResponse,
+  RestoreVerifyType,
   SnapshotListResponse,
   SnapshotSummary,
   VaultDescriptor,
@@ -130,6 +132,15 @@ export function TimeMachineTab({
   const [selectedPaths, setSelectedPaths] = useState<string[]>([])
   const [restoreSourceVault, setRestoreSourceVault] = useState<string>('')
   const [previewModal, setPreviewModal] = useState<RestorePreviewResponse | null>(null)
+  const [applyModalJob, setApplyModalJob] = useState<JobStatus | null>(null)
+  const [applyRelPath, setApplyRelPath] = useState<string>('')
+  const [applyTargetPath, setApplyTargetPath] = useState<string>('')
+  const [applyVerifyType, setApplyVerifyType] = useState<RestoreVerifyType>('auto')
+  const [applyReloadUnit, setApplyReloadUnit] = useState<string>('')
+  const [applyProbeUrl, setApplyProbeUrl] = useState<string>('')
+  const [applyPreview, setApplyPreview] = useState<RestoreApplyPreviewResponse | null>(null)
+  const [applyBusy, setApplyBusy] = useState(false)
+  const [applyError, setApplyError] = useState<string | null>(null)
   const [emergencyOpen, setEmergencyOpen] = useState(false)
 
   const [activeJob, setActiveJob] = useState<JobStatus | null>(
@@ -440,6 +451,79 @@ export function TimeMachineTab({
     }
   }
 
+  function openApplyModal(job: JobStatus) {
+    const rawPaths = Array.isArray(job.result?.paths)
+      ? (job.result?.paths as unknown[]).filter((p): p is string => typeof p === 'string')
+      : []
+    const defaultRel = rawPaths[0] ?? ''
+    setApplyModalJob(job)
+    setApplyRelPath(defaultRel)
+    setApplyTargetPath(defaultRel ? `/${defaultRel}` : '')
+    setApplyVerifyType('auto')
+    setApplyReloadUnit('')
+    setApplyProbeUrl('')
+    setApplyPreview(null)
+    setApplyError(null)
+  }
+
+  async function handlePreviewApply() {
+    if (!applyModalJob || !applyRelPath.trim() || !applyTargetPath.trim()) {
+      setApplyError('请填写隔离区相对路径与目标线上绝对路径。')
+      return
+    }
+    const boundJobId = applyModalJob.jobId
+    setApplyBusy(true)
+    setApplyError(null)
+    setApplyPreview(null)
+    try {
+      const preview = await api.previewRestoreApply(
+        {
+          restoreJobId: boundJobId,
+          relPath: applyRelPath.trim(),
+          targetPath: applyTargetPath.trim(),
+          verifyType: applyVerifyType,
+          ...(applyReloadUnit.trim() ? { reloadUnit: applyReloadUnit.trim() } : {}),
+          ...(applyProbeUrl.trim() ? { probeUrl: applyProbeUrl.trim() } : {})
+        },
+        serverId
+      )
+      setApplyPreview((prev) => (preview.restoreJobId === boundJobId ? preview : prev))
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : '生成四重锁差异预览失败')
+    } finally {
+      setApplyBusy(false)
+    }
+  }
+
+  async function handleConfirmApply() {
+    if (!applyModalJob || !applyPreview || applyPreview.restoreJobId !== applyModalJob.jobId) return
+    setApplyBusy(true)
+    setApplyError(null)
+    try {
+      const job = await api.executeRestoreApply(
+        {
+          confirmToken: applyPreview.confirmToken,
+          restoreJobId: applyPreview.restoreJobId,
+          relPath: applyPreview.relPath,
+          targetPath: applyPreview.targetPath,
+          expectedSha256: applyPreview.restoredSha256,
+          verifyType: applyPreview.verifyType,
+          ...(applyPreview.reloadUnit ? { reloadUnit: applyPreview.reloadUnit } : {}),
+          ...(applyPreview.probeUrl ? { probeUrl: applyPreview.probeUrl } : {})
+        },
+        serverId
+      )
+      setApplyModalJob(null)
+      setApplyPreview(null)
+      setActiveJob(job)
+      setJobsDrawerOpen(true)
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : '提交四重锁原子回填失败')
+    } finally {
+      setApplyBusy(false)
+    }
+  }
+
   async function copyRestoredDir(dir: string) {
     try {
       await navigator.clipboard.writeText(dir)
@@ -553,15 +637,22 @@ export function TimeMachineTab({
               <strong>
                 {activeJob.kind === 'restore'
                   ? '恢复任务'
-                  : activeJob.kind === 'snapshot'
-                    ? '即时快照'
-                    : '备份重试'}{' '}
+                  : activeJob.kind === 'restore-apply'
+                    ? '四重锁原子回填'
+                    : activeJob.kind === 'snapshot'
+                      ? '即时快照'
+                      : '备份重试'}{' '}
                 · {activeJob.state === 'done' ? '已完成' : activeJob.state === 'failed' ? '失败' : '执行中'}
               </strong>
               <span className="ops-caption ops-mono">{activeJob.jobId}</span>
             </div>
             {activeJob.progress?.message && <div className="ops-caption">{activeJob.progress.message}</div>}
             {activeJob.error && <div className="ops-caption is-text-bad">{activeJob.error}</div>}
+            {activeJob.kind === 'restore-apply' && activeJob.result?.rolledBack === true && (
+              <div className="ops-caption is-text-warn">
+                验收失败已自动秒级回滚原文件（留底：{String(activeJob.result?.rollbackPath ?? 'rollback-orig/')}）
+              </div>
+            )}
             {activeJob.progress?.percent !== undefined && activeJob.state !== 'done' && (
               <div className="ops-meter-track">
                 <div
@@ -570,7 +661,7 @@ export function TimeMachineTab({
                 />
               </div>
             )}
-            {restoredDirectory && (
+            {restoredDirectory && activeJob.kind === 'restore' && (
               <div className="ops-restored-receipt">
                 <span className="ops-mono">{restoredDirectory}</span>
                 <button
@@ -579,6 +670,20 @@ export function TimeMachineTab({
                   onClick={() => void copyRestoredDir(restoredDirectory)}
                 >
                   {copiedPath ? '已复制路径' : '复制路径'}
+                </button>
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-primary ops-btn-xs"
+                  onClick={() => openApplyModal(activeJob)}
+                >
+                  对比并四重锁回填
+                </button>
+                <button
+                  type="button"
+                  className="ops-btn ops-btn-info ops-btn-xs"
+                  onClick={() => onOpenAgent(`apply-restore:${activeJob.jobId}`)}
+                >
+                  ✨ 去工作区对比并安全回填
                 </button>
               </div>
             )}
@@ -989,6 +1094,15 @@ export function TimeMachineTab({
                     {job.error && <span className="ops-caption is-text-bad">{job.error}</span>}
                   </div>
                   <div className="ops-job-row-right ops-tabular">
+                    {job.kind === 'restore' && job.state === 'done' && (
+                      <button
+                        type="button"
+                        className="ops-btn ops-btn-secondary ops-btn-xs"
+                        onClick={() => openApplyModal(job)}
+                      >
+                        四重锁回填
+                      </button>
+                    )}
                     <span className="ops-caption">{formatBeijingFull(job.createdAt)}</span>
                     <span
                       className={`ops-pill is-${job.state === 'done' ? 'ok' : job.state === 'failed' ? 'bad' : 'warn'}`}
@@ -1063,6 +1177,179 @@ export function TimeMachineTab({
                 onClick={() => void handleConfirmRestore()}
               >
                 {actionBusy ? '提交恢复任务…' : '确认提交恢复'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Four-Lock Atomic Apply Modal (Strictly ID-Bound to applyModalJob.jobId) */}
+      {applyModalJob && (
+        <div
+          className="ops-modal-backdrop"
+          role="presentation"
+          onClick={() => {
+            setApplyModalJob(null)
+            setApplyPreview(null)
+          }}
+        >
+          <div
+            className="ops-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="四重锁原子回填确认"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ops-modal-head">
+              <h3>四重锁原子回填（{applyModalJob.jobId}）</h3>
+              <button
+                type="button"
+                className="ops-icon-btn"
+                onClick={() => {
+                  setApplyModalJob(null)
+                  setApplyPreview(null)
+                }}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="ops-modal-body">
+              <div className="ops-inline-alert is-ok">
+                四重锁保护：① 隔离区体检校验 → ② 原件留底至 rollback-orig/ → ③ 脱敏 Exact Diff 强确认 → ④ 原子替换与探针失败秒级回滚。
+              </div>
+              <div className="ops-form ops-form-compact">
+                <label className="ops-field">
+                  <span>隔离区相对路径（files/ 内）</span>
+                  <input
+                    type="text"
+                    value={applyRelPath}
+                    onChange={(e) => {
+                      setApplyRelPath(e.target.value)
+                      setApplyPreview(null)
+                    }}
+                    placeholder="etc/nginx/sites-enabled/default"
+                  />
+                </label>
+                <label className="ops-field">
+                  <span>目标线上绝对路径</span>
+                  <input
+                    type="text"
+                    value={applyTargetPath}
+                    onChange={(e) => {
+                      setApplyTargetPath(e.target.value)
+                      setApplyPreview(null)
+                    }}
+                    placeholder="/etc/nginx/sites-enabled/default"
+                  />
+                </label>
+                <div className="ops-form-row ops-form-row-two">
+                  <label className="ops-field">
+                    <span>校验类型</span>
+                    <select
+                      value={applyVerifyType}
+                      onChange={(e) => {
+                        setApplyVerifyType(e.target.value as RestoreVerifyType)
+                        setApplyPreview(null)
+                      }}
+                    >
+                      <option value="auto">自动识别 (auto)</option>
+                      <option value="nginx">Nginx 配置 (nginx -t)</option>
+                      <option value="caddy">Caddyfile (caddy validate)</option>
+                      <option value="json">JSON 语法</option>
+                      <option value="yaml">YAML 语法</option>
+                      <option value="text">UTF-8 文本</option>
+                      <option value="sha256">仅 SHA-256</option>
+                    </select>
+                  </label>
+                  <label className="ops-field">
+                    <span>关联重载服务（可选）</span>
+                    <input
+                      type="text"
+                      value={applyReloadUnit}
+                      onChange={(e) => {
+                        setApplyReloadUnit(e.target.value)
+                        setApplyPreview(null)
+                      }}
+                      placeholder="nginx.service"
+                    />
+                  </label>
+                </div>
+                <label className="ops-field">
+                  <span>验收探针 URL（可选，失败自动回滚）</span>
+                  <input
+                    type="text"
+                    value={applyProbeUrl}
+                    onChange={(e) => {
+                      setApplyProbeUrl(e.target.value)
+                      setApplyPreview(null)
+                    }}
+                    placeholder="http://127.0.0.1/healthz"
+                  />
+                </label>
+              </div>
+
+              {applyError && (
+                <div className="ops-inline-alert is-bad" role="alert">
+                  {applyError}
+                </div>
+              )}
+
+              {applyPreview && applyPreview.restoreJobId === applyModalJob.jobId && (
+                <div className="ops-preview-paths">
+                  <dl className="ops-preview-dl">
+                    <dt>原件留底路径</dt>
+                    <dd className="ops-mono">{applyPreview.rollbackBackupPath}</dd>
+                    <dt>SHA-256 校验</dt>
+                    <dd className="ops-mono">{applyPreview.restoredSha256.slice(0, 24)}…</dd>
+                    <dt>差异统计</dt>
+                    <dd className="ops-tabular">
+                      +{applyPreview.addedLines ?? 0} / -{applyPreview.removedLines ?? 0}
+                      {applyPreview.redactedCount > 0 ? ` · 已脱敏 ${applyPreview.redactedCount} 处` : ''}
+                      {applyPreview.truncated ? ` · 已截断（省略 ${applyPreview.omittedLines} 行）` : ''}
+                    </dd>
+                  </dl>
+                  <pre className="ops-pre-block">
+                    {applyPreview.unifiedDiff || '（与当前线上文件内容完全一致）'}
+                  </pre>
+                  {applyPreview.warnings.map((w, idx) => (
+                    <p key={idx} className="ops-caption is-text-warn">
+                      {w}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="ops-modal-foot">
+              <button
+                type="button"
+                className="ops-btn ops-btn-ghost"
+                onClick={() => {
+                  setApplyModalJob(null)
+                  setApplyPreview(null)
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="ops-btn ops-btn-secondary"
+                disabled={applyBusy}
+                onClick={() => void handlePreviewApply()}
+              >
+                {applyBusy ? '计算差异中…' : '1. 预览 Exact Diff'}
+              </button>
+              <button
+                type="button"
+                className="ops-btn ops-btn-primary"
+                disabled={
+                  applyBusy ||
+                  !applyPreview ||
+                  applyPreview.restoreJobId !== applyModalJob.jobId ||
+                  !applyPreview.spaceCheckPassed
+                }
+                onClick={() => void handleConfirmApply()}
+              >
+                {applyBusy ? '提交中…' : '2. 确认四重锁原子回填'}
               </button>
             </div>
           </div>

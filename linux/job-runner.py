@@ -16,6 +16,7 @@ Treats every file in jobs/ as untrusted input:
 
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -28,17 +29,27 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 JOB_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{3,63}$')
 VAULT_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$')
 POINT_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,95}$')
+SHA256_RE = re.compile(r'^[a-f0-9]{64}$')
+UNIT_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}$')
+CONTAINER_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$')
 CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 ACTION_TO_KIND = {
     'restore': 'restore',
+    'restore.verify': 'verify',
+    'restore.apply': 'restore-apply',
     'snapshot.now': 'snapshot',
     'vault.retry': 'vault-retry',
+    'vault.unlock': 'vault-unlock',
+    'service.control': 'service-control',
+    'restore.purge_expired': 'purge-restores',
     'restic.init': 'verify',
     'catalog.materialize': 'browse',
 }
@@ -48,6 +59,80 @@ SCHEMA_VERSION = 1
 DEFAULT_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
 DEFAULT_RESTORE_TTL_HOURS = 24
 DEFAULT_RESTORE_MAX_TOTAL_MB = 4096
+
+# Hard L3 forbidden targets (never writable by restore.apply, never controllable by service.control)
+L3_FORBIDDEN_PATH_PREFIXES = (
+    '/etc/shadow',
+    '/etc/gshadow',
+    '/etc/sudoers',
+    '/etc/sudoers.d',
+    '/etc/ssh',
+    '/etc/pam.d',
+    '/etc/server-ops-agent/vaults.d',
+    '/etc/server-ops-agent/llm.d',
+    '/etc/server-ops-agent/notifiers.d',
+    '/etc/server-ops-agent/rules.yaml',
+    '/etc/server-ops-agent/profile.yaml',
+    '/proc',
+    '/sys',
+    '/dev',
+    '/boot',
+    '/root/.ssh',
+)
+
+DEFAULT_APPLY_ALLOW_ROOTS = (
+    '/etc/nginx',
+    '/etc/caddy',
+    '/etc/supervisor',
+    '/etc/haproxy',
+    '/etc/apache2',
+    '/etc/redis',
+    '/etc/postgresql',
+    '/etc/mysql',
+    '/etc/systemd/system',
+    '/var/www',
+    '/srv',
+    '/opt',
+    '/data',
+)
+
+L3_FORBIDDEN_UNITS = frozenset((
+    'ssh',
+    'ssh.service',
+    'sshd',
+    'sshd.service',
+    'systemd-journald',
+    'systemd-journald.service',
+    'dbus',
+    'dbus.service',
+    'networking',
+    'networking.service',
+    'systemd-networkd',
+    'systemd-networkd.service',
+    'ufw',
+    'ufw.service',
+    'firewalld',
+    'firewalld.service',
+    'iptables',
+    'iptables.service',
+    'nftables',
+    'nftables.service',
+    'server-ops-agent',
+    'server-ops-agent.service',
+    'server-ops-oncall',
+    'server-ops-oncall.service',
+    'server-ops-jobs',
+    'server-ops-jobs.service',
+    'server-ops-jobs.path',
+))
+
+
+class JobFailureWithResult(ValueError):
+    """Structured job failure carrying partial/rollback result metadata for the receipt."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
 
 
 def env_path(key, default):
@@ -85,6 +170,14 @@ def infer_kind_from_job_id(job_id):
             return 'snapshot'
         if job_id.startswith('job-retry-'):
             return 'vault-retry'
+        if job_id.startswith('job-unlock-'):
+            return 'vault-unlock'
+        if job_id.startswith('job-apply-'):
+            return 'restore-apply'
+        if job_id.startswith('job-svc-'):
+            return 'service-control'
+        if job_id.startswith('job-purge-'):
+            return 'purge-restores'
         if job_id.startswith('job-restore-'):
             return 'restore'
     return 'verify'
@@ -771,6 +864,547 @@ def execute_catalog_materialize(payload, vaults_dir, catalog_root, expected_root
     return {'vaultId': vault_id, 'point': point, 'materialized': True}
 
 
+def open_isolated_restored_file(restore_root_fd: int, restore_job_id: str, rel_path: str, expected_root_uid: int):
+    """Traverse restore_root/<restoreJobId>/files/<relPath> strictly via O_NOFOLLOW dirfds."""
+    if not isinstance(restore_job_id, str) or not JOB_ID_RE.fullmatch(restore_job_id):
+        raise ValueError('Invalid restoreJobId')
+    rel_path = validate_relative_path(rel_path)
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+
+    parts = [restore_job_id, 'files'] + rel_path.split('/')
+    cur_fd = os.dup(restore_root_fd)
+    try:
+        for seg in parts[:-1]:
+            try:
+                nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as err:
+                raise ValueError(f'Restored directory segment invalid or symlink ({seg}): {err.strerror or err}') from err
+            os.close(cur_fd)
+            cur_fd = nxt
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_root_uid:
+                raise ValueError(f'Restored directory segment ownership/type check failed: {seg}')
+
+        try:
+            ffd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as err:
+            raise ValueError(f'Restored file missing or symlink ({rel_path}): {err.strerror or err}') from err
+    finally:
+        os.close(cur_fd)
+
+    try:
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError('Restored source is not a regular file')
+        if fst.st_size > 32 * 1024 * 1024:
+            raise ValueError('Restored file exceeds 32 MiB apply/verify limit')
+        with os.fdopen(ffd, 'rb') as fh:
+            data = fh.read()
+        return data, fst
+    except Exception:
+        try:
+            os.close(ffd)
+        except OSError:
+            pass
+        raise
+
+
+def infer_verify_type(rel_path: str, requested=None) -> str:
+    if isinstance(requested, str) and requested in ('json', 'yaml', 'nginx', 'caddy', 'sha256', 'text'):
+        return requested
+    lower = rel_path.lower()
+    if lower.endswith('.json'):
+        return 'json'
+    if lower.endswith(('.yaml', '.yml')):
+        return 'yaml'
+    if 'caddyfile' in lower:
+        return 'caddy'
+    if 'nginx' in lower and lower.endswith('.conf'):
+        return 'nginx'
+    return 'sha256'
+
+
+def validate_yaml_minimal(text: str):
+    """Lightweight syntax sanity check for YAML without external dependencies."""
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if '\t' in raw:
+            raise ValueError(f'YAML syntax error at line {lineno}: tab indentation is not allowed')
+        stripped = raw.split('#', 1)[0].strip()
+        if not stripped or stripped in ('---', '...'):
+            continue
+        if stripped.startswith(('-', '[', '{', '"', "'")):
+            continue
+        if ':' not in stripped:
+            raise ValueError(f'YAML syntax error at line {lineno}: missing key/value separator ":"')
+
+
+def verify_restored_bytes(data: bytes, rel_path: str, restored_abs: Path, verify_type: str):
+    digest = hashlib.sha256(data).hexdigest()
+    eff_type = infer_verify_type(rel_path, verify_type)
+    detail = f'verified ({eff_type})'
+
+    if eff_type == 'json':
+        try:
+            json.loads(data.decode('utf-8'))
+        except Exception as exc:
+            raise ValueError(f'JSON validation failed: {exc}') from exc
+        detail = 'JSON syntax valid'
+    elif eff_type == 'yaml':
+        try:
+            validate_yaml_minimal(data.decode('utf-8'))
+        except Exception as exc:
+            raise ValueError(f'YAML validation failed: {exc}') from exc
+        detail = 'YAML syntax valid'
+    elif eff_type == 'text':
+        try:
+            data.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ValueError(f'UTF-8 text validation failed: {exc}') from exc
+        detail = 'UTF-8 text valid'
+    elif eff_type == 'nginx':
+        nginx_bin = shutil.which('nginx')
+        if nginx_bin:
+            # Test isolated file with minimal wrapper config when verifying a site/include snippet
+            with tempfile.NamedTemporaryFile('w', suffix='.conf', delete=False, encoding='utf-8') as tf:
+                src_text = data.decode('utf-8', errors='replace')
+                if 'events' in src_text and 'http' in src_text:
+                    tf.write(src_text)
+                else:
+                    tf.write(f'events {{}}\nhttp {{\n  include {restored_abs};\n}}\n')
+                wrapper = tf.name
+            try:
+                rc, _, stderr = run_monitored_command(
+                    [nginx_bin, '-t', '-c', wrapper],
+                    {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'},
+                    timeout_sec=15,
+                )
+                if rc != 0:
+                    raise ValueError(f'nginx -t failed: {stderr.strip()[:240]}')
+                detail = 'nginx -t passed'
+            finally:
+                try:
+                    os.unlink(wrapper)
+                except OSError:
+                    pass
+        else:
+            # Structural brace balance check when nginx binary is absent
+            src_text = data.decode('utf-8', errors='replace')
+            depth = 0
+            for ch in src_text:
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth < 0:
+                        raise ValueError('nginx config brace mismatch (unexpected "}")')
+            if depth != 0:
+                raise ValueError('nginx config brace mismatch (unclosed "{")')
+            detail = 'nginx structural syntax check passed (nginx binary absent)'
+    elif eff_type == 'caddy':
+        caddy_bin = shutil.which('caddy')
+        if caddy_bin:
+            rc, _, stderr = run_monitored_command(
+                [caddy_bin, 'validate', '--config', str(restored_abs), '--adapter', 'caddyfile'],
+                {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'},
+                timeout_sec=15,
+            )
+            if rc != 0:
+                raise ValueError(f'caddy validate failed: {stderr.strip()[:240]}')
+            detail = 'caddy validate passed'
+        else:
+            src_text = data.decode('utf-8', errors='replace')
+            depth = 0
+            for ch in src_text:
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth < 0:
+                        raise ValueError('Caddyfile brace mismatch')
+            if depth != 0:
+                raise ValueError('Caddyfile unclosed block')
+            detail = 'Caddyfile structural check passed (caddy binary absent)'
+
+    return {
+        'verified': True,
+        'verifyType': eff_type,
+        'sha256': digest,
+        'bytes': len(data),
+        'detail': detail,
+    }
+
+
+def execute_restore_verify(payload, restore_root, restore_root_fd, expected_root_uid):
+    restore_job_id = payload.get('restoreJobId')
+    rel_path = payload.get('relPath')
+    verify_type = payload.get('verifyType') or 'auto'
+    data, _ = open_isolated_restored_file(restore_root_fd, restore_job_id, rel_path, expected_root_uid)
+    restored_abs = restore_root / restore_job_id / 'files' / rel_path
+    res = verify_restored_bytes(data, rel_path, restored_abs, verify_type)
+    res['restoreJobId'] = restore_job_id
+    res['relPath'] = rel_path
+    res['restoredPath'] = str(restored_abs)
+    return res
+
+
+def validate_apply_target_path(target_path: str) -> Path:
+    if not isinstance(target_path, str) or not target_path.startswith('/') or len(target_path) > 4096:
+        raise ValueError('targetPath must be an absolute path')
+    if CONTROL_CHAR_RE.search(target_path) or '\\' in target_path:
+        raise ValueError('targetPath contains invalid characters')
+    segments = target_path.split('/')[1:]
+    if not segments or any(s in ('', '.', '..') for s in segments):
+        raise ValueError('targetPath must not contain empty, ".", or ".." segments')
+    norm = os.path.normpath(target_path)
+    for pref in L3_FORBIDDEN_PATH_PREFIXES:
+        if norm == pref or norm.startswith(pref + '/'):
+            raise ValueError(f'L3 security boundary blocks writing to {pref}')
+    if norm.lower().endswith(('.pem', '.key', '.p12', '.pfx')):
+        raise ValueError('L3 security boundary blocks overwriting private key material')
+
+    allow_roots = list(DEFAULT_APPLY_ALLOW_ROOTS)
+    env_roots = os.environ.get('SERVER_OPS_APPLY_ALLOW_ROOTS', '').strip()
+    if env_roots:
+        for r in env_roots.split(os.pathsep):
+            r = r.strip()
+            if r.startswith('/'):
+                allow_roots.append(os.path.normpath(r))
+
+    if not any(norm == r or norm.startswith(r.rstrip('/') + '/') for r in allow_roots):
+        raise ValueError(f'targetPath is outside allowlisted apply directories: {norm}')
+    return Path(norm)
+
+
+def atomic_write_file_dirfd(parent_fd: int, filename: str, content: bytes, mode: int, uid: int, gid: int):
+    tmp_name = f'.tmp-apply-{os.getpid()}-{secrets.token_hex(6)}'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.fchmod(fh.fileno(), stat.S_IMODE(mode))
+            if os.geteuid() == 0:
+                try:
+                    os.fchown(fh.fileno(), uid, gid)
+                except OSError:
+                    pass
+        os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        try:
+            os.fsync(parent_fd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+
+
+def run_http_probe(probe_url: str, timeout_sec: float = 5.0):
+    if not isinstance(probe_url, str) or not (probe_url.startswith('http://') or probe_url.startswith('https://')):
+        raise ValueError('Invalid probeUrl')
+    req = urllib.request.Request(probe_url, method='GET', headers={'User-Agent': 'dsh-server-ops-probe/3'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = getattr(resp, 'status', 200)
+            if not (200 <= status < 400):
+                raise ValueError(f'Probe returned HTTP {status}')
+            return {'statusCode': status, 'ok': True}
+    except urllib.error.HTTPError as err:
+        raise ValueError(f'Probe returned HTTP {err.code}') from err
+    except Exception as err:
+        raise ValueError(f'Probe failed: {err}') from err
+
+
+def execute_restore_apply(
+    payload,
+    restore_root: Path,
+    restore_root_fd: int,
+    expected_root_uid: int,
+    min_free_bytes: int,
+    dry_run: bool,
+):
+    """Four-Lock Atomic Apply (Lock 1 verify -> Lock 2 rollback-orig -> Lock 4 replace + probe + auto-rollback)."""
+    restore_job_id = payload.get('restoreJobId')
+    rel_path = validate_relative_path(payload.get('relPath'))
+    target_path = validate_apply_target_path(payload.get('targetPath'))
+    expected_sha = payload.get('expectedSha256')
+    verify_type = payload.get('verifyType') or 'auto'
+    reload_unit = payload.get('reloadUnit')
+    probe_url = payload.get('probeUrl')
+
+    if not isinstance(expected_sha, str) or not SHA256_RE.fullmatch(expected_sha):
+        raise ValueError('restore.apply requires valid expectedSha256')
+    if reload_unit is not None:
+        if not isinstance(reload_unit, str) or not UNIT_NAME_RE.fullmatch(reload_unit) or '..' in reload_unit:
+            raise ValueError('Invalid reloadUnit')
+        if reload_unit in L3_FORBIDDEN_UNITS:
+            raise ValueError(f'L3 security boundary forbids reloading {reload_unit}')
+
+    # Lock 1: Read & verify restored file inside verified isolated directory
+    restored_bytes, _ = open_isolated_restored_file(restore_root_fd, restore_job_id, rel_path, expected_root_uid)
+    actual_sha = hashlib.sha256(restored_bytes).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(f'Restored file SHA-256 mismatch ({actual_sha} != {expected_sha})')
+    restored_abs = restore_root / restore_job_id / 'files' / rel_path
+    verify_info = verify_restored_bytes(restored_bytes, rel_path, restored_abs, verify_type)
+
+    # Space check before touching live filesystem
+    check_space_fd(restore_root_fd, min_free_bytes)
+
+    # Open target parent directory without following symlinks on final dir
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        target_parent_fd = os.open(str(target_path.parent), dir_flags)
+    except OSError as err:
+        raise ValueError(f'Refusing to open target parent {target_path.parent}: {err.strerror or err}') from err
+
+    try:
+        check_space_fd(target_parent_fd, min_free_bytes)
+        target_name = target_path.name
+        orig_exists = False
+        orig_bytes = b''
+        orig_mode = 0o644
+        orig_uid = expected_root_uid
+        orig_gid = os.getegid()
+
+        # Check existing target via O_NOFOLLOW (strictly rejects symlinks!)
+        try:
+            lst = os.stat(target_name, dir_fd=target_parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(lst.st_mode):
+                raise ValueError(f'Refusing to overwrite symlink target: {target_path}')
+            if not stat.S_ISREG(lst.st_mode):
+                raise ValueError(f'Refusing to overwrite non-regular target: {target_path}')
+            tfd = os.open(target_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=target_parent_fd)
+            with os.fdopen(tfd, 'rb') as fh:
+                orig_bytes = fh.read()
+            orig_exists = True
+            orig_mode = stat.S_IMODE(lst.st_mode)
+            orig_uid = lst.st_uid
+            orig_gid = lst.st_gid
+        except FileNotFoundError:
+            orig_exists = False
+
+        # Lock 2: Back up original target into restore_root/<restoreJobId>/rollback-orig/<relPath>
+        job_dir_fd = os.open(restore_job_id, dir_flags, dir_fd=restore_root_fd)
+        try:
+            rb_root_fd = create_verified_subdir(job_dir_fd, 'rollback-orig', expected_root_uid, exist_ok=True)
+            try:
+                rel_parts = rel_path.split('/')
+                if len(rel_parts) > 1:
+                    ensure_nested_subdirs_dirfd(rb_root_fd, rel_parts[:-1], expected_root_uid)
+                rb_parent_fd = os.dup(rb_root_fd)
+                try:
+                    for seg in rel_parts[:-1]:
+                        nxt = os.open(seg, dir_flags, dir_fd=rb_parent_fd)
+                        os.close(rb_parent_fd)
+                        rb_parent_fd = nxt
+                    if orig_exists:
+                        atomic_write_file_dirfd(rb_parent_fd, rel_parts[-1], orig_bytes, orig_mode, orig_uid, orig_gid)
+                finally:
+                    os.close(rb_parent_fd)
+
+                meta_bytes = (
+                    json.dumps(
+                        {
+                            'schemaVersion': SCHEMA_VERSION,
+                            'targetPath': str(target_path),
+                            'relPath': rel_path,
+                            'origExists': orig_exists,
+                            'origMode': oct(orig_mode),
+                            'origUid': orig_uid,
+                            'origGid': orig_gid,
+                            'origSha256': hashlib.sha256(orig_bytes).hexdigest() if orig_exists else None,
+                            'appliedSha256': actual_sha,
+                            'backedUpAt': int(time.time()),
+                        },
+                        indent=2,
+                    )
+                    + '\n'
+                ).encode('utf-8')
+                atomic_write_file_dirfd(rb_root_fd, '.rollback-meta.json', meta_bytes, 0o640, expected_root_uid, resolve_read_gid())
+            finally:
+                os.close(rb_root_fd)
+        finally:
+            os.close(job_dir_fd)
+
+        rollback_path = str(restore_root / restore_job_id / 'rollback-orig' / rel_path)
+
+        if dry_run:
+            return {
+                'applied': True,
+                'rolledBack': False,
+                'dryRun': True,
+                'targetPath': str(target_path),
+                'rollbackPath': rollback_path,
+                'sha256': actual_sha,
+                'verify': verify_info,
+            }
+
+        # Lock 4: Atomic replace on live target preserving uid/gid/mode
+        atomic_write_file_dirfd(target_parent_fd, target_name, restored_bytes, orig_mode, orig_uid, orig_gid)
+
+        def do_rollback():
+            if orig_exists:
+                atomic_write_file_dirfd(target_parent_fd, target_name, orig_bytes, orig_mode, orig_uid, orig_gid)
+            else:
+                try:
+                    os.unlink(target_name, dir_fd=target_parent_fd)
+                except OSError:
+                    pass
+            if reload_unit:
+                run_monitored_command(
+                    ['systemctl', 'reload-or-restart', reload_unit],
+                    {'PATH': '/usr/local/bin:/usr/bin:/bin'},
+                    timeout_sec=30,
+                )
+
+        # Optional reload & health probe verification -> automatic instant rollback on any failure!
+        reload_info = None
+        if reload_unit:
+            rc, _, stderr = run_monitored_command(
+                ['systemctl', 'reload-or-restart', reload_unit],
+                {'PATH': '/usr/local/bin:/usr/bin:/bin'},
+                timeout_sec=30,
+            )
+            if rc != 0:
+                do_rollback()
+                err_detail = f'Reload of {reload_unit} failed (rc={rc}): {stderr.strip()[:200]}'
+                raise JobFailureWithResult(
+                    f'{err_detail}; automatically rolled back from {rollback_path}',
+                    {
+                        'applied': False,
+                        'rolledBack': True,
+                        'targetPath': str(target_path),
+                        'rollbackPath': rollback_path,
+                        'reloadUnit': reload_unit,
+                        'probeError': err_detail,
+                    },
+                )
+            reload_info = {'unit': reload_unit, 'reloaded': True}
+
+        probe_info = None
+        if probe_url:
+            try:
+                probe_info = run_http_probe(probe_url, timeout_sec=5.0)
+            except Exception as probe_err:
+                do_rollback()
+                err_detail = str(probe_err)[:240]
+                raise JobFailureWithResult(
+                    f'Post-apply probe failed ({err_detail}); automatically rolled back from {rollback_path}',
+                    {
+                        'applied': False,
+                        'rolledBack': True,
+                        'targetPath': str(target_path),
+                        'rollbackPath': rollback_path,
+                        'probeUrl': probe_url,
+                        'probeError': err_detail,
+                    },
+                )
+
+        return {
+            'applied': True,
+            'rolledBack': False,
+            'targetPath': str(target_path),
+            'rollbackPath': rollback_path,
+            'sha256': actual_sha,
+            'origMode': oct(orig_mode),
+            'verify': verify_info,
+            **({'reload': reload_info} if reload_info else {}),
+            **({'probe': probe_info} if probe_info else {}),
+        }
+    finally:
+        os.close(target_parent_fd)
+
+
+def execute_service_control(payload, dry_run: bool):
+    target_type = payload.get('targetType')
+    target = payload.get('target')
+    operation = payload.get('operation')
+    if target_type not in ('systemd', 'container'):
+        raise ValueError('Invalid targetType')
+    if operation not in ('restart', 'reload'):
+        raise ValueError('Invalid service operation')
+
+    if target_type == 'systemd':
+        if not isinstance(target, str) or not UNIT_NAME_RE.fullmatch(target) or '..' in target:
+            raise ValueError('Invalid systemd unit name')
+        if target in L3_FORBIDDEN_UNITS or f'{target}.service' in L3_FORBIDDEN_UNITS:
+            raise ValueError(f'L3 security boundary forbids controlling unit: {target}')
+        if dry_run:
+            return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True, 'dryRun': True}
+        cmd = ['systemctl', 'reload-or-restart' if operation == 'reload' else 'restart', target]
+        rc, _, stderr = run_monitored_command(cmd, {'PATH': '/usr/local/bin:/usr/bin:/bin'}, timeout_sec=30)
+        if rc != 0:
+            raise ValueError(f'systemctl {operation} {target} failed (rc={rc}): {stderr.strip()[:200]}')
+        return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True}
+
+    if not isinstance(target, str) or not CONTAINER_NAME_RE.fullmatch(target) or '..' in target:
+        raise ValueError('Invalid container name')
+    if dry_run:
+        return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True, 'dryRun': True}
+    cmd = ['docker', 'restart', target] if operation == 'restart' else ['docker', 'kill', '-s', 'HUP', target]
+    rc, _, stderr = run_monitored_command(cmd, {'PATH': '/usr/local/bin:/usr/bin:/bin'}, timeout_sec=30)
+    if rc != 0:
+        raise ValueError(f'docker {operation} {target} failed (rc={rc}): {stderr.strip()[:200]}')
+    return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True}
+
+
+def has_active_restic_process() -> bool:
+    """Check /proc/<pid>/cmdline (never /proc/*/environ) for any active restic process."""
+    if not os.path.isdir('/proc'):
+        return False
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f'/proc/{entry}/cmdline', 'rb') as fh:
+                raw = fh.read(4096)
+            if not raw:
+                continue
+            argv = [p.decode('utf-8', errors='ignore') for p in raw.split(b'\x00') if p]
+            if argv and os.path.basename(argv[0]) == 'restic':
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def execute_vault_unlock(payload, vaults_dir, expected_root_uid, dry_run: bool):
+    vault_id = payload.get('vaultId')
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        raise ValueError('Invalid vaultId')
+    if dry_run:
+        return {
+            'vaultId': vault_id,
+            'unlocked': True,
+            'retried': bool(payload.get('retryAfterUnlock')),
+            'dryRun': True,
+        }
+    if has_active_restic_process():
+        raise ValueError('Active restic process detected; refusing to unlock repository')
+
+    vault_cfg = load_vault_secret_config(vaults_dir, vault_id, expected_root_uid)
+    if vault_cfg.get('engine') != 'restic' or not isinstance(vault_cfg.get('repository'), str):
+        raise ValueError('vault.unlock is only supported for restic vaults')
+
+    cmd = ['restic', '-r', vault_cfg['repository'], 'unlock']
+    rc, _, stderr = run_monitored_command(cmd, build_restic_env(vault_cfg), timeout_sec=120)
+    if rc != 0:
+        raise ValueError(f'restic unlock failed (rc={rc}): {stderr.strip()[:200]}')
+
+    retried = False
+    if payload.get('retryAfterUnlock'):
+        execute_snapshot_now({'vaultId': vault_id, 'label': 'after-unlock'}, vaults_dir, expected_root_uid, dry_run=False)
+        retried = True
+    return {'vaultId': vault_id, 'unlocked': True, 'retried': retried}
+
+
 def process_all_jobs():
     os.umask(0o027)
     jobs_dir = env_path('SERVER_OPS_JOBS_DIR', '/var/lib/server-ops-agent/jobs')
@@ -844,10 +1478,35 @@ def process_all_jobs():
                         min_free_bytes,
                         dry_run,
                     )
+                elif action == 'restore.verify':
+                    result = execute_restore_verify(
+                        payload,
+                        restore_root,
+                        restore_root_fd,
+                        expected_root_uid,
+                    )
+                elif action == 'restore.apply':
+                    result = execute_restore_apply(
+                        payload,
+                        restore_root,
+                        restore_root_fd,
+                        expected_root_uid,
+                        min_free_bytes,
+                        dry_run,
+                    )
                 elif action == 'snapshot.now':
                     result = execute_snapshot_now(payload, vaults_dir, expected_root_uid, dry_run)
                 elif action == 'vault.retry':
                     result = execute_vault_retry(payload, vaults_dir, expected_root_uid, dry_run)
+                elif action == 'vault.unlock':
+                    result = execute_vault_unlock(payload, vaults_dir, expected_root_uid, dry_run)
+                elif action == 'service.control':
+                    result = execute_service_control(payload, dry_run)
+                elif action == 'restore.purge_expired':
+                    removed = purge_expired_restores(
+                        restore_root_fd, expected_root_uid, restore_ttl_hours, restore_max_total_mb
+                    )
+                    result = {'removedCount': removed}
                 elif action == 'restic.init':
                     result = execute_restic_init(payload, vaults_dir, expected_root_uid, dry_run)
                 elif action == 'catalog.materialize':
@@ -876,19 +1535,23 @@ def process_all_jobs():
                 processed.append({'jobId': job_id, 'state': 'done'})
             except Exception as err:
                 err_msg = str(err)[:400]
+                fail_result = err.result if isinstance(err, JobFailureWithResult) else None
                 if job_id:
+                    receipt_body = {
+                        'jobId': job_id,
+                        'kind': kind,
+                        'state': 'failed',
+                        'createdAt': created_at,
+                        'startedAt': now_ts,
+                        'finishedAt': int(time.time()),
+                        'error': err_msg,
+                    }
+                    if isinstance(fail_result, dict):
+                        receipt_body['result'] = fail_result
                     write_receipt(
                         results_dir_fd,
                         job_id,
-                        {
-                            'jobId': job_id,
-                            'kind': kind,
-                            'state': 'failed',
-                            'createdAt': created_at,
-                            'startedAt': now_ts,
-                            'finishedAt': int(time.time()),
-                            'error': err_msg,
-                        },
+                        receipt_body,
                         read_gid,
                     )
                 processed.append({'jobId': job_id or job_name, 'state': 'failed', 'error': err_msg})

@@ -25,13 +25,22 @@ READ_VERBS = frozenset((
     'diff',
     'job.status',
     'job.list',
+    'logs.tail',
+    'runtime.inspect',
+    'config.read',
+    'restore.diff',
 ))
 
 ADMIN_VERBS = frozenset((
     'restore.preview',
     'restore',
+    'restore.verify',
+    'restore.apply.preview',
+    'restore.apply',
     'snapshot.now',
     'vault.retry',
+    'vault.unlock',
+    'service.control',
 ))
 
 

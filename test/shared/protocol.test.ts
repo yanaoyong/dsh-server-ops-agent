@@ -47,13 +47,22 @@ describe('protocol constants and verb routing', () => {
       'browse',
       'diff',
       'job.status',
-      'job.list'
+      'job.list',
+      'logs.tail',
+      'runtime.inspect',
+      'config.read',
+      'restore.diff'
     ])
     expect(ADMIN_VERBS).toEqual([
       'restore.preview',
       'restore',
+      'restore.verify',
+      'restore.apply.preview',
+      'restore.apply',
       'snapshot.now',
-      'vault.retry'
+      'vault.retry',
+      'vault.unlock',
+      'service.control'
     ])
 
     const readSet = new Set<string>(READ_VERBS)

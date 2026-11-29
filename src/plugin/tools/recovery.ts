@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
+  validateAbsPath,
   validateJobId,
   validatePointId,
+  validateProbeUrl,
   validateRelativePath,
   validateServerId,
+  validateUnitName,
+  validateVerifyType,
+  type ChangeKind,
   type DiffResponse,
   type JobStatus,
-  type RestorePreviewResponse
+  type RestoreApplyPreviewResponse,
+  type RestoreDiffResponse,
+  type RestorePreviewResponse,
+  type RestoreVerifyType
 } from '../../shared/protocol.js'
 import type { PluginRuntimeBridge } from '../runtime-bridge.js'
 import {
@@ -24,11 +32,13 @@ import {
 export const RECOVERY_TOOL_NAMES = [
   'find_missing_workspace_items',
   'recover_workspace_items',
-  'read_workspace_recovery'
+  'read_workspace_recovery',
+  'verify_and_diff_restore',
+  'apply_restored_file'
 ] as const
 
 export const RECOVERY_INSTRUCTIONS =
-  '用户怀疑误删文件时，先调用 find_missing_workspace_items 按北京时间区间比较快照差异，将候选路径与快照时间点清晰列给用户核对。仅在用户确认需要恢复的项目后调用 recover_workspace_items：该工具会先预览隔离目标目录，再弹出真人确认卡并声明绝不覆盖原文件，只有在用户明确点击确认后才会提交恢复任务。恢复状态为 queued/running 时调用 read_workspace_recovery 跟进，只有 state 为 done 才能告知恢复完成。'
+  '排查误删或配置变更时，调用 find_missing_workspace_items 按北京时间区间或快照点比较差异（支持 kinds: added/modified/deleted；若 metadataComplete=false 则 modified 诚实为 null）。需要恢复文件时，先调用 recover_workspace_items 经真人确认卡恢复到隔离目录（不覆盖原文件），随后可调用 verify_and_diff_restore 在隔离区做语法/SHA-256 校验并与线上文件输出脱敏 Exact Diff；仅在校验通过且用户明确要求覆盖回填线上时，调用 apply_restored_file 经四重锁确认卡执行原子替换（覆盖前原件自动备份至 rollback-orig/，探针验收失败自动秒级回滚）。'
 
 export interface RecoveryToolOptions {
   pollAttempts?: number
@@ -71,12 +81,13 @@ export function registerRecoveryTools(
     toPoint?: string
     directory?: string
     keyword?: string
+    kinds?: ChangeKind[]
     limit?: number
     cursor?: string
   }>({
     name: 'find_missing_workspace_items',
     description:
-      '按北京时间区间或指定相邻快照点，查找当前主机工作区中消失/删除的文件路径及可恢复版本。',
+      '按北京时间区间或指定相邻快照点，比较当前主机工作区中新增、修改或删除的文件路径（默认仅查 deleted；metadataComplete=false 时 modified 为 null）。',
     parameters: objectSchema({
       day: { type: 'string', description: '北京时间日期 YYYY-MM-DD，或 今天、昨天、前天。' },
       fromTime: { type: 'string', description: '可选：开始时间 HH:mm（默认 00:00）。' },
@@ -86,6 +97,11 @@ export function registerRecoveryTools(
       toPoint: { type: 'string', description: '可选：直接指定结束快照点。' },
       directory: { type: 'string', description: '可选：工作区内相对目录前缀。' },
       keyword: { type: 'string', description: '可选：路径包含的关键词。' },
+      kinds: {
+        type: 'array',
+        items: { type: 'string', enum: ['added', 'modified', 'deleted'] },
+        description: '可选：要筛选的变化类型列表（默认 ["deleted"]，支持 added/modified/deleted）。'
+      },
       limit: { type: 'integer', minimum: 1, maximum: 200, description: '可选：每页条数。' },
       cursor: { type: 'string', description: '可选：翻页游标。' }
     }),
@@ -94,9 +110,13 @@ export function registerRecoveryTools(
       const bridge = getBridge()
       const { host, serverId } = resolveWorkspaceTarget(exec, bridge)
 
+      const validKinds: ChangeKind[] =
+        Array.isArray(args.kinds) && args.kinds.length > 0
+          ? args.kinds.filter((k): k is ChangeKind => k === 'added' || k === 'modified' || k === 'deleted')
+          : ['deleted']
       const payload: Record<string, unknown> = {
         timezone: 'Asia/Shanghai',
-        kinds: ['deleted']
+        kinds: validKinds.length > 0 ? validKinds : ['deleted']
       }
       let windowSummary: { startLabel: string; endLabel: string; fromTs: number; toTs: number } | undefined
 
@@ -333,6 +353,230 @@ export function registerRecoveryTools(
       const validJobId = validateJobId(jobId)
       const job = await bridge.daemon<JobStatus>('job.status', { jobId: validJobId }, serverId)
       return { host, serverId, ...job }
+    }
+  })
+
+  ctx.tools?.register?.<{
+    restoreJobId: string
+    relPath: string
+    targetPath: string
+    verifyType?: RestoreVerifyType
+    runVerify?: boolean
+  }>({
+    name: 'verify_and_diff_restore',
+    description:
+      '时间机器锁 1：在隔离目录对已恢复文件计算脱敏 Exact Diff（对比目标线上路径），并可选提交隔离区语法/SHA-256 体检校验。',
+    parameters: objectSchema(
+      {
+        restoreJobId: { type: 'string', description: '已完成隔离恢复的 jobId。' },
+        relPath: { type: 'string', description: '隔离目录 files/ 下的相对文件路径。' },
+        targetPath: { type: 'string', description: '拟对比的线上目标绝对路径。' },
+        verifyType: {
+          type: 'string',
+          enum: ['auto', 'json', 'yaml', 'nginx', 'caddy', 'sha256', 'text'],
+          description: '可选：隔离区校验类型（默认 auto）。'
+        },
+        runVerify: { type: 'boolean', description: '可选：是否同时触发 root 侧语法/SHA-256 校验（默认 false）。' }
+      },
+      ['restoreJobId', 'relPath', 'targetPath']
+    ),
+    output: jsonToolOutput,
+    async execute({ restoreJobId, relPath, targetPath, verifyType, runVerify }, exec) {
+      const bridge = getBridge()
+      const { host, serverId } = resolveWorkspaceTarget(exec, bridge)
+      const validJobId = validateJobId(restoreJobId)
+      const validRel = validateRelativePath(relPath, { allowRoot: false })
+      const validTarget = validateAbsPath(targetPath, 'targetPath')
+      const validVerifyType = verifyType !== undefined ? validateVerifyType(verifyType) : undefined
+
+      const diff = await bridge.daemon<RestoreDiffResponse>(
+        'restore.diff',
+        { jobId: validJobId, relPath: validRel, targetPath: validTarget },
+        serverId
+      )
+
+      let verifyJob: JobStatus | undefined
+      if (runVerify) {
+        verifyJob = await bridge.daemon<JobStatus>(
+          'restore.verify',
+          {
+            restoreJobId: validJobId,
+            relPath: validRel,
+            ...(validVerifyType ? { verifyType: validVerifyType } : {})
+          },
+          serverId
+        )
+        for (let attempt = 0; attempt < pollAttempts; attempt++) {
+          if (verifyJob.state === 'done' || verifyJob.state === 'failed') break
+          if (attempt > 0) {
+            try {
+              await delay(pollDelayMs, undefined, { signal: exec?.signal })
+            } catch {
+              break
+            }
+          }
+          verifyJob = await bridge.daemon<JobStatus>('job.status', { jobId: verifyJob.jobId }, serverId)
+        }
+      }
+
+      return {
+        host,
+        serverId,
+        diff,
+        ...(verifyJob ? { verifyJob } : {})
+      }
+    }
+  })
+
+  ctx.tools?.register?.<{
+    restoreJobId: string
+    relPath: string
+    targetPath: string
+    verifyType?: RestoreVerifyType
+    reloadUnit?: string
+    probeUrl?: string
+  }>({
+    name: 'apply_restored_file',
+    description:
+      '时间机器四重锁原子回填：先预览脱敏 Exact Diff 与原件备份路径，经真人强确认卡签发 confirmToken 后原子替换线上文件，若重载或探针失败自动秒级回滚。',
+    parameters: objectSchema(
+      {
+        restoreJobId: { type: 'string', description: '已完成隔离恢复的 jobId。' },
+        relPath: { type: 'string', description: '隔离目录 files/ 下的相对文件路径。' },
+        targetPath: { type: 'string', description: '目标线上文件绝对路径。' },
+        verifyType: {
+          type: 'string',
+          enum: ['auto', 'json', 'yaml', 'nginx', 'caddy', 'sha256', 'text'],
+          description: '可选：覆盖前校验类型（默认 auto）。'
+        },
+        reloadUnit: { type: 'string', description: '可选：替换后需要重载的 systemd 服务单元名。' },
+        probeUrl: { type: 'string', description: '可选：替换/重载后用于自动验收的 HTTP 健康检查 URL（失败自动秒级回滚）。' }
+      },
+      ['restoreJobId', 'relPath', 'targetPath']
+    ),
+    output: jsonToolOutput,
+    async execute({ restoreJobId, relPath, targetPath, verifyType, reloadUnit, probeUrl }, exec) {
+      const bridge = getBridge()
+      const { host, serverId } = resolveWorkspaceTarget(exec, bridge)
+      const validJobId = validateJobId(restoreJobId)
+      const validRel = validateRelativePath(relPath, { allowRoot: false })
+      const validTarget = validateAbsPath(targetPath, 'targetPath')
+      const validVerifyType = verifyType !== undefined ? validateVerifyType(verifyType) : undefined
+      const validReloadUnit = reloadUnit !== undefined ? validateUnitName(reloadUnit) : undefined
+      const validProbeUrl = probeUrl !== undefined ? validateProbeUrl(probeUrl) : undefined
+
+      // Lock 3 Step 1: Obtain exact diff preview & one-time bound confirmToken
+      const preview = await bridge.daemon<RestoreApplyPreviewResponse>(
+        'restore.apply.preview',
+        {
+          restoreJobId: validJobId,
+          relPath: validRel,
+          targetPath: validTarget,
+          ...(validVerifyType ? { verifyType: validVerifyType } : {}),
+          ...(validReloadUnit ? { reloadUnit: validReloadUnit } : {}),
+          ...(validProbeUrl ? { probeUrl: validProbeUrl } : {})
+        },
+        serverId
+      )
+
+      if (!preview.spaceCheckPassed) {
+        return {
+          status: 'space_check_failed',
+          host,
+          serverId,
+          preview
+        }
+      }
+
+      const confirmId =
+        'apply_' +
+        createHash('sha256')
+          .update(JSON.stringify([serverId, preview.restoreJobId, preview.relPath, preview.targetPath, preview.restoredSha256]))
+          .digest('hex')
+          .slice(0, 24)
+
+      const diffPreviewText = (preview.unifiedDiff ?? '')
+        .split('\n')
+        .slice(0, 25)
+        .join('\n')
+
+      const questionParts = [
+        `确认将主机 ${host} 隔离区文件 ${sanitizeDisplayPath(preview.relPath)} 原子回填至线上路径 ${sanitizeDisplayPath(preview.targetPath)}？`,
+        `校验方式：${preview.verifyType} · SHA-256：${preview.restoredSha256.slice(0, 16)}…`,
+        `差异统计：+${preview.addedLines ?? 0} / -${preview.removedLines ?? 0}${preview.truncated ? `（已截断，省略 ${preview.omittedLines} 行）` : ''}`,
+        `覆盖前原件留底路径：${preview.rollbackBackupPath}`,
+        ...(preview.reloadUnit ? [`关联重载服务：${preview.reloadUnit}`] : []),
+        ...(preview.probeUrl ? [`验收探针：${preview.probeUrl}（失败自动秒级回滚）`] : []),
+        ...(diffPreviewText ? ['脱敏 Diff 摘要：', diffPreviewText] : [])
+      ]
+
+      const { approved, feedback } = await askUserConfirmation(ctx, exec, {
+        id: confirmId,
+        header: '四重锁原子回填确认',
+        question: questionParts.join('\n'),
+        acceptLabel: '确认原子回填',
+        acceptDescription: '备份原件至 rollback-orig/ 后原子替换（探针失败自动回滚）',
+        rejectLabel: '取消回填',
+        rejectDescription: '不修改线上文件，保留隔离区副本',
+        acceptedCustomTexts: ['确认原子回填', '确认回填']
+      })
+
+      if (!approved) {
+        return {
+          status: 'not_submitted',
+          host,
+          serverId,
+          feedback,
+          preview: {
+            restoreJobId: preview.restoreJobId,
+            relPath: preview.relPath,
+            targetPath: preview.targetPath,
+            rollbackBackupPath: preview.rollbackBackupPath
+          }
+        }
+      }
+
+      const submitted = await bridge.daemon<JobStatus>(
+        'restore.apply',
+        {
+          confirmToken: preview.confirmToken,
+          restoreJobId: preview.restoreJobId,
+          relPath: preview.relPath,
+          targetPath: preview.targetPath,
+          expectedSha256: preview.restoredSha256,
+          verifyType: preview.verifyType,
+          ...(preview.reloadUnit ? { reloadUnit: preview.reloadUnit } : {}),
+          ...(preview.probeUrl ? { probeUrl: preview.probeUrl } : {})
+        },
+        serverId
+      )
+
+      let latest = submitted
+      for (let attempt = 0; attempt < pollAttempts; attempt++) {
+        if (latest.state === 'done' || latest.state === 'failed') break
+        if (attempt > 0) {
+          try {
+            await delay(pollDelayMs, undefined, { signal: exec?.signal })
+          } catch {
+            break
+          }
+        }
+        latest = await bridge.daemon<JobStatus>('job.status', { jobId: submitted.jobId }, serverId)
+      }
+
+      return {
+        status: latest.state,
+        host,
+        serverId,
+        jobId: latest.jobId,
+        applied: Boolean(latest.result?.applied),
+        rolledBack: Boolean(latest.result?.rolledBack),
+        rollbackPath:
+          typeof latest.result?.rollbackPath === 'string'
+            ? latest.result.rollbackPath
+            : preview.rollbackBackupPath,
+        job: latest
+      }
     }
   })
 }

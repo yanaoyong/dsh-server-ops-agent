@@ -3,6 +3,8 @@ import type {
   ActivityListResponse,
   BrowseRequest,
   BrowseResponse,
+  ConfigReadRequest,
+  ConfigReadResponse,
   DeployProbeResult,
   DiffRequest,
   DiffResponse,
@@ -10,19 +12,31 @@ import type {
   JobListRequest,
   JobListResponse,
   JobStatus,
+  LogsTailRequest,
+  LogsTailResponse,
   OverviewResponse,
   ReportDetailResponse,
   ResourceHistoryRequest,
   ResourceHistoryResponse,
+  RestoreApplyPreviewRequest,
+  RestoreApplyPreviewResponse,
+  RestoreApplyRequest,
+  RestoreDiffRequest,
+  RestoreDiffResponse,
   RestorePreviewRequest,
   RestorePreviewResponse,
   RestoreRequest,
+  RestoreVerifyRequest,
+  RuntimeInspectRequest,
+  RuntimeInspectResponse,
+  ServiceControlRequest,
   ServiceInfo,
   SnapshotListRequest,
   SnapshotListResponse,
   SnapshotNowRequest,
   VaultRetryRequest,
-  VaultStatusResponse
+  VaultStatusResponse,
+  VaultUnlockRequest
 } from '../shared/protocol.js'
 import type { UiScenarioFixture } from '../shared/fixtures.js'
 
@@ -125,6 +139,15 @@ export interface OpsApiClient {
   diffSnapshots(req: DiffRequest, serverId?: string): Promise<DiffResponse>
   previewRestore(req: RestorePreviewRequest, serverId?: string): Promise<RestorePreviewResponse>
   executeRestore(req: RestoreRequest, serverId?: string): Promise<JobStatus>
+  diffRestore(req: RestoreDiffRequest, serverId?: string): Promise<RestoreDiffResponse>
+  verifyRestore(req: RestoreVerifyRequest, serverId?: string): Promise<JobStatus>
+  previewRestoreApply(req: RestoreApplyPreviewRequest, serverId?: string): Promise<RestoreApplyPreviewResponse>
+  executeRestoreApply(req: RestoreApplyRequest, serverId?: string): Promise<JobStatus>
+  tailLogs(req: LogsTailRequest, serverId?: string): Promise<LogsTailResponse>
+  inspectRuntime(req?: RuntimeInspectRequest, serverId?: string): Promise<RuntimeInspectResponse>
+  readSanitizedConfig(req: ConfigReadRequest, serverId?: string): Promise<ConfigReadResponse>
+  controlService(req: ServiceControlRequest, serverId?: string): Promise<JobStatus>
+  unlockVault(req: VaultUnlockRequest, serverId?: string): Promise<JobStatus>
   triggerSnapshotNow(req?: SnapshotNowRequest, serverId?: string): Promise<JobStatus>
   retryVault(req: VaultRetryRequest, serverId?: string): Promise<JobStatus>
   getJobStatus(jobId: string, serverId?: string): Promise<JobStatus>
@@ -345,6 +368,33 @@ export function createHttpOpsApi(endpoint = '/server-operations/api'): OpsApiCli
     executeRestore(req, serverId) {
       return request<JobStatus>('restore', req as unknown as Record<string, unknown>, serverId)
     },
+    diffRestore(req, serverId) {
+      return request<RestoreDiffResponse>('restore.diff', req as unknown as Record<string, unknown>, serverId)
+    },
+    verifyRestore(req, serverId) {
+      return request<JobStatus>('restore.verify', req as unknown as Record<string, unknown>, serverId)
+    },
+    previewRestoreApply(req, serverId) {
+      return request<RestoreApplyPreviewResponse>('restore.apply.preview', req as unknown as Record<string, unknown>, serverId)
+    },
+    executeRestoreApply(req, serverId) {
+      return request<JobStatus>('restore.apply', req as unknown as Record<string, unknown>, serverId)
+    },
+    tailLogs(req, serverId) {
+      return request<LogsTailResponse>('logs.tail', req as unknown as Record<string, unknown>, serverId)
+    },
+    inspectRuntime(req = {}, serverId) {
+      return request<RuntimeInspectResponse>('runtime.inspect', req as unknown as Record<string, unknown>, serverId)
+    },
+    readSanitizedConfig(req, serverId) {
+      return request<ConfigReadResponse>('config.read', req as unknown as Record<string, unknown>, serverId)
+    },
+    controlService(req, serverId) {
+      return request<JobStatus>('service.control', req as unknown as Record<string, unknown>, serverId)
+    },
+    unlockVault(req, serverId) {
+      return request<JobStatus>('vault.unlock', req as unknown as Record<string, unknown>, serverId)
+    },
     triggerSnapshotNow(req = {}, serverId) {
       return request<JobStatus>('snapshot.now', req as unknown as Record<string, unknown>, serverId)
     },
@@ -481,6 +531,124 @@ export function createFixtureOpsApi(fixture: UiScenarioFixture): OpsApiClient {
         kind: 'restore',
         state: 'queued',
         createdAt: Math.floor(Date.now() / 1000)
+      }
+    },
+    async diffRestore(req) {
+      return {
+        jobId: req.jobId,
+        relPath: req.relPath,
+        targetPath: req.targetPath,
+        restoredPath: `/var/lib/server-ops-agent-root/restores/${req.jobId}/files/${req.relPath}`,
+        restoredSha256: 'a'.repeat(64),
+        targetSha256: 'b'.repeat(64),
+        targetExists: true,
+        identical: false,
+        unifiedDiff: `--- live:${req.targetPath}\n+++ restored:${req.relPath}\n@@ -1 +1 @@\n-old\n+new`,
+        addedLines: 1,
+        removedLines: 1,
+        totalBytes: 80,
+        returnedBytes: 80,
+        omittedLines: 0,
+        truncated: false,
+        redactedCount: 0
+      }
+    },
+    async verifyRestore() {
+      return {
+        jobId: 'job-verify-fixture',
+        kind: 'verify',
+        state: 'done',
+        createdAt: Math.floor(Date.now() / 1000),
+        result: { verified: true, verifyType: 'auto', sha256: 'a'.repeat(64) }
+      }
+    },
+    async previewRestoreApply(req) {
+      return {
+        confirmToken: 'app_fixture_token_0123456789abcdef',
+        expiresAt: Math.floor(Date.now() / 1000) + 900,
+        restoreJobId: req.restoreJobId,
+        relPath: req.relPath,
+        targetPath: req.targetPath,
+        restoredPath: `/var/lib/server-ops-agent-root/restores/${req.restoreJobId}/files/${req.relPath}`,
+        rollbackBackupPath: `/var/lib/server-ops-agent-root/restores/${req.restoreJobId}/rollback-orig/${req.relPath}`,
+        restoredSha256: 'a'.repeat(64),
+        targetSha256: 'b'.repeat(64),
+        targetExists: true,
+        identical: false,
+        unifiedDiff: `--- live:${req.targetPath}\n+++ restored:${req.relPath}\n@@ -1 +1 @@\n-old\n+new`,
+        addedLines: 1,
+        removedLines: 1,
+        truncated: false,
+        omittedLines: 0,
+        redactedCount: 0,
+        verifyType: req.verifyType ?? 'auto',
+        ...(req.reloadUnit ? { reloadUnit: req.reloadUnit } : {}),
+        ...(req.probeUrl ? { probeUrl: req.probeUrl } : {}),
+        availableSpaceBytes: 20 * 1024 ** 3,
+        spaceCheckPassed: true,
+        warnings: ['覆盖前原线上文件将自动备份至 rollback-orig/（保留原属主与权限）。']
+      }
+    },
+    async executeRestoreApply() {
+      return {
+        jobId: 'job-apply-fixture',
+        kind: 'restore-apply',
+        state: 'done',
+        createdAt: Math.floor(Date.now() / 1000),
+        result: { applied: true, rolledBack: false }
+      }
+    },
+    async tailLogs(req) {
+      return {
+        source: req.unit ?? req.container ?? req.logPath ?? 'fixture',
+        lines: ['2026-11-29T10:00:00Z INFO service healthy'],
+        lineCount: 1,
+        totalLines: 1,
+        omittedLines: 0,
+        totalBytes: 42,
+        returnedBytes: 42,
+        truncated: false,
+        redactedCount: 0
+      }
+    },
+    async inspectRuntime() {
+      return {
+        collectedAt: Math.floor(Date.now() / 1000),
+        processes: [],
+        ports: [],
+        units: [],
+        redactedCount: 0,
+        truncated: false
+      }
+    },
+    async readSanitizedConfig(req) {
+      return {
+        path: req.path,
+        content: '# sanitized fixture config\n',
+        sha256: 'c'.repeat(64),
+        totalBytes: 27,
+        returnedBytes: 27,
+        omittedLines: 0,
+        truncated: false,
+        redactedCount: 0
+      }
+    },
+    async controlService() {
+      return {
+        jobId: 'job-svc-fixture',
+        kind: 'service-control',
+        state: 'done',
+        createdAt: Math.floor(Date.now() / 1000),
+        result: { executed: true }
+      }
+    },
+    async unlockVault() {
+      return {
+        jobId: 'job-unlock-fixture',
+        kind: 'vault-unlock',
+        state: 'done',
+        createdAt: Math.floor(Date.now() / 1000),
+        result: { unlocked: true }
       }
     },
     async triggerSnapshotNow() {

@@ -1,17 +1,20 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, chownSync, mkdirSync, rmSync } from 'node:fs'
+import { chmodSync, chownSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 import {
   type ActivityListRequest,
   type AgentObservationsResponse,
   type BrowseRequest,
+  type ConfigReadRequest,
   type DiffRequest,
   type IncidentDetailRequest,
   type JobListRequest,
   type JobStatusRequest,
+  type LogsTailRequest,
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
   PACKAGE_NAME,
@@ -19,17 +22,25 @@ import {
   PROTOCOL_VERSION,
   type ReportDetailRequest,
   type ResourceHistoryRequest,
+  type RestoreApplyPreviewRequest,
+  type RestoreApplyRequest,
+  type RestoreDiffRequest,
+  type RestoreDiffResponse,
   type RestorePreviewRequest,
   type RestoreRequest,
+  type RestoreVerifyRequest,
   type RpcRequest,
   type RpcResponse,
+  type RuntimeInspectRequest,
+  type ServiceControlRequest,
   type ServiceInfo,
   type SnapshotListRequest,
   type SnapshotNowRequest,
   type SocketChannel,
   socketForVerb,
   validateRequest,
-  type VaultRetryRequest
+  type VaultRetryRequest,
+  type VaultUnlockRequest
 } from '../shared/protocol.js'
 import { BackupCatalogManager } from './backup/index.js'
 import { JobManager } from './jobs.js'
@@ -52,6 +63,7 @@ export interface DaemonOptions {
   hostname?: string
   serverId?: string
   probeScriptPath?: string
+  inspectScriptPath?: string
   probeRunner?: ProbeRunner
   minRestoreFreeBytes?: number
   autoStartSampler?: boolean
@@ -87,6 +99,8 @@ export class ServerOpsDaemon {
   private readonly nowFn: () => number
   private readonly readGroupName: string
   private readonly adminGroupName: string
+  private readonly restoreRoot: string
+  private readonly inspectScriptPath?: string
   private readServer: net.Server | null = null
   private adminServer: net.Server | null = null
 
@@ -124,6 +138,8 @@ export class ServerOpsDaemon {
       options.resultsDir ?? process.env.SERVER_OPS_RESULTS ?? path.join(rootStateDir, 'results')
     const restoreRoot =
       options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(dataRoot, 'restores')
+    this.restoreRoot = restoreRoot
+    this.inspectScriptPath = options.inspectScriptPath
     const probesDir =
       options.probesDir ?? process.env.SERVER_OPS_PROBES_DIR ?? path.join(rootStateDir, 'probes')
 
@@ -327,6 +343,30 @@ export class ServerOpsDaemon {
       }
     }
 
+    // Enforce socket channel isolation BEFORE payload schema validation so unauthorized callers
+    // always receive FORBIDDEN_SOCKET rather than payload schema hints.
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>
+      if (typeof rec.action === 'string') {
+        let expectedEarly: SocketChannel | null = null
+        try {
+          expectedEarly = socketForVerb(rec.action)
+        } catch {
+          expectedEarly = null
+        }
+        if (expectedEarly !== null && expectedEarly !== channel) {
+          const requestId = typeof rec.requestId === 'string' ? rec.requestId : undefined
+          return {
+            ok: false,
+            protocolVersion: PROTOCOL_VERSION,
+            ...(requestId ? { requestId } : {}),
+            error: `Action "${rec.action}" is not allowed on ${channel}.sock (requires ${expectedEarly}.sock)`,
+            errorCode: 'FORBIDDEN_SOCKET'
+          }
+        }
+      }
+    }
+
     let req: RpcRequest
     try {
       req = validateRequest(parsed)
@@ -456,6 +496,18 @@ export class ServerOpsDaemon {
       case 'job.list':
         return this.jobManager.listJobs(data as unknown as JobListRequest)
 
+      case 'logs.tail':
+        return this.runReadonlyInspect('logs.tail', data as unknown as LogsTailRequest)
+
+      case 'runtime.inspect':
+        return this.runReadonlyInspect('runtime.inspect', data as unknown as RuntimeInspectRequest)
+
+      case 'config.read':
+        return this.runReadonlyInspect('config.read', data as unknown as ConfigReadRequest)
+
+      case 'restore.diff':
+        return this.runReadonlyInspect('restore.diff', data as unknown as RestoreDiffRequest)
+
       // Admin verbs (only reachable via admin.sock)
       case 'restore.preview':
         return this.jobManager.createRestorePreview(
@@ -466,11 +518,76 @@ export class ServerOpsDaemon {
       case 'restore':
         return this.jobManager.submitRestore(data as unknown as RestoreRequest, req.requestId)
 
+      case 'restore.verify':
+        return this.jobManager.submitRestoreVerify(data as unknown as RestoreVerifyRequest, req.requestId)
+
+      case 'restore.apply.preview': {
+        const previewReq = data as unknown as RestoreApplyPreviewRequest
+        const diff = this.runReadonlyInspect('restore.diff', {
+          jobId: previewReq.restoreJobId,
+          relPath: previewReq.relPath,
+          targetPath: previewReq.targetPath
+        }) as RestoreDiffResponse
+        return this.jobManager.createRestoreApplyPreview(previewReq, diff, req.requestId)
+      }
+
+      case 'restore.apply':
+        return this.jobManager.submitRestoreApply(data as unknown as RestoreApplyRequest, req.requestId)
+
       case 'snapshot.now':
         return this.jobManager.submitSnapshotNow(data as unknown as SnapshotNowRequest, req.requestId)
 
       case 'vault.retry':
         return this.jobManager.submitVaultRetry(data as unknown as VaultRetryRequest, req.requestId)
+
+      case 'vault.unlock':
+        return this.jobManager.submitVaultUnlock(data as unknown as VaultUnlockRequest, req.requestId)
+
+      case 'service.control':
+        return this.jobManager.submitServiceControl(data as unknown as ServiceControlRequest, req.requestId)
     }
+  }
+
+  private resolveInspectScript(): string {
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const candidates = [
+      this.inspectScriptPath,
+      process.env.SERVER_OPS_INSPECT_SCRIPT,
+      path.resolve(here, 'probes/readonly-inspect.py'),
+      path.resolve(here, '../../linux/probes/readonly-inspect.py'),
+      '/opt/server-ops-agent/current/probes/readonly-inspect.py'
+    ].filter((p): p is string => Boolean(p))
+    const found = candidates.find((p) => existsSync(p))
+    if (!found) {
+      throw new Error('readonly-inspect.py probe script not found')
+    }
+    return found
+  }
+
+  private runReadonlyInspect(action: string, data: unknown): unknown {
+    const script = this.resolveInspectScript()
+    const allowRoots: string[] = []
+    if (this.loadedProfile.profile.caddyfilePath) {
+      allowRoots.push(this.loadedProfile.profile.caddyfilePath)
+      allowRoots.push(path.dirname(this.loadedProfile.profile.caddyfilePath))
+    }
+    for (const d of this.loadedProfile.profile.watchDirs ?? []) {
+      allowRoots.push(d)
+    }
+    const stdout = execFileSync('/usr/bin/python3', ['-I', script], {
+      input: JSON.stringify({ action, data, allowRoots }),
+      env: {
+        ...process.env,
+        SERVER_OPS_RESTORE_ROOT: this.restoreRoot
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024
+    })
+    const parsed = JSON.parse(stdout.trim()) as { ok?: boolean; data?: unknown; error?: string }
+    if (!parsed.ok) {
+      throw new Error(parsed.error || `readonly-inspect ${action} failed`)
+    }
+    return parsed.data
   }
 }

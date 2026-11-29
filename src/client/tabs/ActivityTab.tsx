@@ -152,6 +152,16 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
           <div className="ops-caption">备份摘要：{detail.backupReceipt.detail}</div>
         )}
 
+        <div className="ops-activity-actions">
+          <button
+            type="button"
+            className="ops-btn ops-btn-secondary ops-btn-xs"
+            onClick={() => onOpenAgent(`explain-report:${detail.id}`)}
+          >
+            ✨ 让 Agent 解读这份早报
+          </button>
+        </div>
+
         <details className="ops-details-box">
           <summary>
             采样覆盖与缺测详情（{detail.coverage.length} 项信号 · 缺测 {totalGaps} 段）
@@ -309,7 +319,7 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
                     <button
                       type="button"
                       className="ops-btn ops-btn-info ops-btn-sm"
-                      onClick={() => onOpenAgent(`record:${item.id}`)}
+                      onClick={() => onOpenAgent(isReport ? `explain-report:${item.id}` : `record:${item.id}`)}
                     >
                       在 Agent 会话中深挖
                     </button>
