@@ -6,6 +6,7 @@ import {
   validatePointId,
   validateRelativePath,
   validateServerId,
+  type BackupAdviseResponse,
   type BrowseResponse,
   type JobStatus,
   type SnapshotListResponse,
@@ -23,6 +24,7 @@ export const BACKUP_TOOL_NAMES = [
   'read_backup_status',
   'list_backup_snapshots',
   'browse_backup_files',
+  'advise_backup_coverage',
   'trigger_backup_snapshot',
   'retry_backup_destination',
   'read_backup_job'
@@ -126,6 +128,36 @@ export function registerBackupTools(
       if (args.vaultId !== undefined) payload.vaultId = validateServerId(args.vaultId)
       const result = await bridge.daemon<BrowseResponse>('browse', payload, serverId)
       return { host, serverId, ...result }
+    }
+  })
+
+  ctx.tools?.register?.<{ configuredSources?: string[]; recentDays?: number }>({
+    name: 'advise_backup_coverage',
+    description:
+      '只读盘点当前主机 /etc/ 近期变更配置、自定义 systemd 单元、站点目录与挂载卷，对照已配置备份源给出漏备盲区与可排除膨胀目录建议。',
+    parameters: objectSchema({
+      configuredSources: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 64,
+        description: '可选：显式指定当前已纳入备份的源目录列表（省略则使用主机默认监控目录）。'
+      },
+      recentDays: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 90,
+        description: '可选：认定近期变更的天数窗口（默认 14）。'
+      }
+    }),
+    output: jsonToolOutput,
+    async execute({ configuredSources, recentDays }, exec) {
+      const bridge = getBridge()
+      const { host, serverId } = resolveWorkspaceTarget(exec, bridge)
+      const payload: Record<string, unknown> = {}
+      if (configuredSources !== undefined) payload.configuredSources = configuredSources
+      if (recentDays !== undefined) payload.recentDays = recentDays
+      const res = await bridge.daemon<BackupAdviseResponse>('backup.advise', payload, serverId)
+      return { host, serverId, ...res }
     }
   })
 

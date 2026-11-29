@@ -159,6 +159,69 @@ describe('P2 Client UI · All 5 Fixtures Rendering', () => {
     expect(html).toContain('由运维 Agent 引导部署')
     expect(html).not.toMatch(/<textarea\b/i)
   })
+
+  it('V3 UI: renders Overview 24h AI oncall summary, Activity AI approval tab, and SettingsDrawer oncall config panel', () => {
+    const v3Fixture = {
+      ...fixtureHealthy,
+      overview: {
+        ...fixtureHealthy.overview,
+        oncallSummary: {
+          enabled: true,
+          mode: 'llm' as const,
+          runsLast24h: 3,
+          pendingProposals: 2,
+          lastRunAt: fixtureHealthy.overview.collectedAt - 120,
+          lastRunSummary: '夜间 nginx 502 已定位为上游 worker 内存溢出，已生成 L2 审批提案',
+          morningAiComment: '过去 24h 核心服务稳定，建议关注 /data 增长速率。',
+          budget: {
+            dayKey: '2026-11-29',
+            runsToday: 3,
+            maxDailyRuns: 30,
+            tokensToday: 12000,
+            maxDailyTokens: 200000,
+            exhausted: false
+          }
+        }
+      }
+    }
+
+    const overviewHtml = renderToStaticMarkup(
+      React.createElement(OpsApp, { initialFixture: v3Fixture, initialTab: 'overview' })
+    )
+    expect(overviewHtml).toContain('24h 服务端值守')
+    expect(overviewHtml).toContain('规则受控 AI 值守')
+    expect(overviewHtml).toContain('待审批 L2 提案 (2)')
+    expect(overviewHtml).toContain('夜间 nginx 502 已定位为上游 worker 内存溢出')
+
+    const activityHtml = renderToStaticMarkup(
+      React.createElement(OpsApp, { initialFixture: v3Fixture, initialTab: 'activity' })
+    )
+    expect(activityHtml).toContain('AI 值守与审批')
+    expect(activityHtml).not.toMatch(/<textarea\b/i)
+
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(SettingsDrawer, {
+        open: true,
+        onClose: () => {},
+        activeServerId: 'srv-v3',
+        activeSyncedAt: fixtureHealthy.overview.collectedAt,
+        servers: [
+          {
+            serverId: 'srv-v3',
+            host: 'v3-host',
+            port: 22,
+            username: 'ops',
+            lastConnectedAt: fixtureHealthy.overview.collectedAt,
+            lastSyncedAt: fixtureHealthy.overview.collectedAt
+          }
+        ],
+        onConnectionChange: () => {},
+        onReconnect: async () => {}
+      })
+    )
+    expect(drawerHtml).toContain('24h')
+    expect(drawerHtml).toContain('rules.yaml')
+  })
 })
 
 describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () => {

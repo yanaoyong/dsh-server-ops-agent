@@ -27,6 +27,11 @@ const FORBIDDEN_TAR_ENTRY_RE = /(?:^|\/)(?:test\/|.*\.test\.[cm]?[jt]sx?$|\.env(
 const REPO_PRIVACY_PATTERNS = [
   { label: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { label: 'api-key', re: /\bsk-[A-Za-z0-9]{20,}\b/ },
+  { label: 'feishu-webhook', re: /https:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9_-]{12,}/ },
+  { label: 'dingtalk-webhook', re: /https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=[A-Za-z0-9_-]{12,}/ },
+  { label: 'wecom-webhook', re: /https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=[A-Za-z0-9_-]{12,}/ },
+  { label: 'telegram-bot-token', re: /https:\/\/api\.telegram\.org\/bot[0-9]{6,}:[A-Za-z0-9_-]{16,}/ },
+  { label: 'slack-webhook', re: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/ },
   { label: 'macos-home-path', re: /\/Users\/[A-Za-z0-9._-]+\// },
   { label: 'leaked-prod-server-id', re: new RegExp('b7b1' + '7209cfd4', 'i') },
   { label: 'leaked-private-host-alias', re: new RegExp('MyCloud' + 'Server') },
@@ -85,6 +90,8 @@ import re, sys, tarfile
 
 tar_path = sys.argv[1]
 abs_re = re.compile(rb'(?:/Users/|/home/)[^\\s\\'"\`*)}\\]]+')
+secret_re = re.compile(rb'(?:\\bsk-[A-Za-z0-9]{20,}\\b|https://open\\.feishu\\.cn/open-apis/bot/v2/hook/[A-Za-z0-9_-]{12,}|https://oapi\\.dingtalk\\.com/robot/send\\?access_token=[A-Za-z0-9_-]{12,}|https://qyapi\\.weixin\\.qq\\.com/cgi-bin/webhook/send\\?key=[A-Za-z0-9_-]{12,}|https://api\\.telegram\\.org/bot[0-9]{6,}:[A-Za-z0-9_-]{16,}|https://hooks\\.slack\\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+)')
+pem_re = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----')
 forbidden_name_re = re.compile(r'(?:^|/)(?:test/|.*\\.test\\.[cm]?[jt]sx?$|\\.env(?:\\.|$)|id_ed25519|id_rsa)', re.I)
 
 errors = []
@@ -103,6 +110,13 @@ with tarfile.open(tar_path, 'r:gz') as tar:
         hit = abs_re.search(raw)
         if hit:
             errors.append(f'Absolute path leaked in {m.name}: {hit.group(0).decode("utf-8", errors="replace")}')
+        sec_hit = secret_re.search(raw)
+        if sec_hit:
+            errors.append(f'Secret/Webhook leaked in {m.name}')
+        # dist/plugin.js bundles ssh2 which includes OpenSSH PEM header parser literals;
+        # check PEM private key headers strictly on every other file (including linux-release.tgz & dist/server.js).
+        if m.name != 'package/dist/plugin.js' and pem_re.search(raw):
+            errors.append(f'Private key header leaked in {m.name}')
 
 if errors:
     for e in errors:

@@ -187,6 +187,11 @@ const TOOL_MANIFEST: Record<string, ToolManifestEntry> = {
     requiresConfirmation: false,
     sampleArgs: () => ({ point: '20261128T220000Z', path: '' })
   },
+  advise_backup_coverage: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({})
+  },
   trigger_backup_snapshot: {
     writes: true,
     requiresConfirmation: false,
@@ -317,6 +322,15 @@ function createGateBridge(): {
           llmConfigured: false,
           notifierConfigured: false,
           budget: { dayKey: '2026-11-29', runsToday: 0, maxDailyRuns: 30, tokensToday: 0, maxDailyTokens: 200000, exhausted: false }
+        } as T
+      }
+      if (action === 'backup.advise') {
+        return {
+          generatedAt: 1764374400,
+          coveredPaths: ['/etc/nginx'],
+          recommendations: [],
+          bloatFindings: [],
+          summary: '当前备份覆盖良好'
         } as T
       }
       if (action === 'agent.decide') {

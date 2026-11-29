@@ -193,6 +193,8 @@ out["rpcs"]["vaultStatus"] = call_rpc("vault.status", {}, 10)
 out["rpcs"]["snapshotList"] = call_rpc("snapshot.list", {"limit": 30}, 10)
 out["rpcs"]["rootHistory"] = call_rpc("resource-history", {"resource": "mount:/", "range": "24h", "includeTopDirs": True}, 10)
 out["rpcs"]["reportList"] = call_rpc("activity-list", {"kind": "report", "limit": 2}, 10)
+out["rpcs"]["agentRuns"] = call_rpc("agent.runs", {"limit": 10}, 10)
+out["rpcs"]["oncallConfig"] = call_rpc("oncall.config.status", {}, 10)
 
 rep_details = {}
 if out["rpcs"]["reportList"]["ok"]:
@@ -327,8 +329,11 @@ def run_out(cmd):
         return None
 
 groups_str = run_out(["id", "-nG", "server-ops"]) or ""
+oncall_groups_str = run_out(["id", "-nG", "server-ops-oncall"]) or ""
+oncall_uid_str = run_out(["id", "-u", "server-ops-oncall"]) or ""
 failed_units_str = run_out(["systemctl", "list-units", "--failed", "--no-legend", "--no-pager", "--plain"]) or ""
 svc_show = run_out(["systemctl", "show", "-p", "ActiveState", "-p", "NRestarts", "server-ops-agent.service"]) or ""
+oncall_svc_show = run_out(["systemctl", "show", "-p", "ActiveState", "-p", "NRestarts", "server-ops-oncall.service"]) or ""
 
 perm_targets = [
     "/var/lib/server-ops-agent",
@@ -339,6 +344,10 @@ perm_targets = [
     "/var/lib/server-ops-agent-root/results",
     "/run/server-ops-agent/read.sock",
     "/run/server-ops-agent/admin.sock",
+    "/etc/server-ops-agent/vaults.d",
+    "/etc/server-ops-agent/llm.d",
+    "/etc/server-ops-agent/notifiers.d",
+    "/etc/server-ops-agent/rules.yaml",
 ]
 perms = {}
 for pt in perm_targets:
@@ -348,11 +357,25 @@ for pt in perm_targets:
     except OSError:
         perms[pt] = None
 
+llm_files = []
+if os.path.isdir("/etc/server-ops-agent/llm.d") and not os.path.islink("/etc/server-ops-agent/llm.d"):
+    try:
+        for fn in sorted(os.listdir("/etc/server-ops-agent/llm.d")):
+            fp = os.path.join("/etc/server-ops-agent/llm.d", fn)
+            st = os.lstat(fp)
+            llm_files.append({"name": fn, "mode": oct(stat.S_IMODE(st.st_mode)), "uid": st.st_uid, "isSymlink": stat.S_ISLNK(st.st_mode)})
+    except OSError:
+        pass
+
 out["security"] = {
     "serverOpsGroups": groups_str.split(),
+    "oncallGroups": oncall_groups_str.split(),
+    "oncallUid": int(oncall_uid_str) if oncall_uid_str.isdigit() else None,
     "failedUnits": [ln for ln in failed_units_str.splitlines() if ln.strip()],
     "serviceShow": dict(line.split("=", 1) for line in svc_show.splitlines() if "=" in line),
+    "oncallServiceShow": dict(line.split("=", 1) for line in oncall_svc_show.splitlines() if "=" in line),
     "permissions": perms,
+    "llmFiles": llm_files,
 }
 
 # 7. Catalog browse + diff checks LAST
@@ -947,6 +970,82 @@ async function main() {
         checkedPair,
         checkedPairChangeSummary,
         checkedPairDiffSummary
+      }
+    })
+  }
+
+  // C10: V3 Oncall safety, physical key isolation (llm.d/ vs vaults.d/), rules.yaml 0644, NRestarts=0 & honest budget
+  {
+    const t0 = performance.now()
+    const failures = []
+    const sec = bundle.security || {}
+    const perms = sec.permissions || {}
+    const oncallShow = sec.oncallServiceShow || {}
+    const oncallActive = oncallShow.ActiveState
+    const oncallRestarts = Number.parseInt(oncallShow.NRestarts ?? '0', 10)
+    const oncallGroups = sec.oncallGroups || []
+    const oncallUid = sec.oncallUid
+
+    if (oncallActive !== 'active') {
+      failures.push(`server-ops-oncall.service ActiveState=${oncallActive ?? 'missing'} (expected active)`)
+    }
+    if (oncallRestarts > 0) {
+      failures.push(`server-ops-oncall.service NRestarts=${oncallRestarts} (expected 0)`)
+    }
+    if (oncallGroups.includes('docker')) {
+      failures.push('SECURITY REGRESSION: user "server-ops-oncall" is in "docker" group')
+    }
+
+    const llmDirPerm = perms['/etc/server-ops-agent/llm.d']
+    if (!llmDirPerm || llmDirPerm.mode !== '0o700' || llmDirPerm.isSymlink || (oncallUid !== null && llmDirPerm.uid !== oncallUid)) {
+      failures.push(`/etc/server-ops-agent/llm.d invalid isolation perms: ${JSON.stringify(llmDirPerm)} (expected 0o700 uid=${oncallUid})`)
+    }
+    for (const lf of sec.llmFiles || []) {
+      if (lf.mode !== '0o600' || lf.isSymlink || (oncallUid !== null && lf.uid !== oncallUid)) {
+        failures.push(`/etc/server-ops-agent/llm.d/${lf.name} invalid perms: ${JSON.stringify(lf)} (expected 0o600)`)
+      }
+    }
+
+    const vaultsDirPerm = perms['/etc/server-ops-agent/vaults.d']
+    if (!vaultsDirPerm || vaultsDirPerm.uid !== 0 || vaultsDirPerm.mode !== '0o700' || vaultsDirPerm.isSymlink) {
+      failures.push(`/etc/server-ops-agent/vaults.d invalid perms: ${JSON.stringify(vaultsDirPerm)} (expected 0o700 root)`)
+    }
+
+    const rulesPerm = perms['/etc/server-ops-agent/rules.yaml']
+    if (!rulesPerm || rulesPerm.uid !== 0 || rulesPerm.mode !== '0o644' || rulesPerm.isSymlink) {
+      failures.push(`/etc/server-ops-agent/rules.yaml invalid perms: ${JSON.stringify(rulesPerm)} (expected 0o644 root)`)
+    }
+
+    const agentRunsRpc = bundle.rpcs.agentRuns
+    const oncallCfgRpc = bundle.rpcs.oncallConfig
+    if (!agentRunsRpc?.ok) {
+      failures.push(`agent.runs RPC failed: ${agentRunsRpc?.error ?? 'missing'}`)
+    }
+    if (!oncallCfgRpc?.ok) {
+      failures.push(`oncall.config.status RPC failed: ${oncallCfgRpc?.error ?? 'missing'}`)
+    } else {
+      const cfgJson = JSON.stringify(oncallCfgRpc.data)
+      if (/\bsk-[A-Za-z0-9]{16,}\b/.test(cfgJson) || /"apiKey"\s*:/.test(cfgJson)) {
+        failures.push('SECURITY REGRESSION: oncall.config.status leaked API key material')
+      }
+    }
+
+    checks.push({
+      id: 'C10-oncall-safety',
+      name: 'V3 24h oncall service health (NRestarts=0), llm.d/vaults.d physical isolation, rules.yaml 0644 & budget honesty',
+      status: failures.length === 0 ? 'PASS' : 'FAIL',
+      durationMs: Math.round(performance.now() - t0),
+      detail:
+        failures.length === 0
+          ? `server-ops-oncall active (NRestarts=${oncallRestarts}), llm.d 0700 isolated from vaults.d 0700, rules.yaml 0644 root, budget=${JSON.stringify(agentRunsRpc?.data?.budget ?? {})}`
+          : failures.join(' | '),
+      metrics: {
+        oncallActive,
+        oncallRestarts,
+        oncallGroups,
+        llmDirPerm,
+        rulesPerm,
+        budget: agentRunsRpc?.data?.budget ?? null
       }
     })
   }

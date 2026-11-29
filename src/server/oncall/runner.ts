@@ -19,6 +19,7 @@ import {
 } from '../../shared/rules.js'
 import { OncallEngine, type OncallNotifierAdapter, type OncallRpcAdapter } from './engine.js'
 import { FetchOncallLlmClient } from './llm-client.js'
+import { OutboundWebhookNotifier } from './notifier.js'
 
 export function loadRulesFromDisk(rulesPath: string): { rules: OncallRules; exists: boolean } {
   if (!existsSync(rulesPath)) {
@@ -106,7 +107,7 @@ export class OncallServiceRunner {
     this.rulesPath = options.rulesPath ?? process.env.SERVER_OPS_RULES ?? '/etc/server-ops-agent/rules.yaml'
     this.llmClient = new FetchOncallLlmClient(options.llmDir)
     this.pollIntervalMs = Math.max(2_000, options.pollIntervalMs ?? 30_000)
-    this.notifier = options.notifier
+    this.notifier = options.notifier ?? new OutboundWebhookNotifier()
     this.nowFn = options.nowFn ?? (() => Math.floor(Date.now() / 1000))
   }
 
@@ -199,8 +200,11 @@ export class OncallServiceRunner {
       for (const inc of alerts.items) {
         if (this.seenIncidentIds.has(inc.id)) continue
         this.seenIncidentIds.add(inc.id)
+        const isPrecursor =
+          typeof inc.signal === 'string' &&
+          (inc.signal.startsWith('precursor:') || inc.signal === 'backup:mass-deletion')
         await engine.handleEvent({
-          kind: 'incident',
+          kind: isPrecursor ? 'trend_precursor' : 'incident',
           refId: inc.id,
           title: inc.title,
           signal: inc.signal

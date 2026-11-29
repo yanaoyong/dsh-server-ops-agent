@@ -159,6 +159,14 @@ export function normalizeSnapshotChangeSummary(
     existingReason === 'metadata_incomplete' ||
     raw?.modified === null
 
+  const anomalyFields: Pick<SnapshotChangeSummary, 'anomaly' | 'deletedRatio'> = {}
+  if (raw?.anomaly === 'mass_deletion') {
+    anomalyFields.anomaly = 'mass_deletion'
+  }
+  if (typeof raw?.deletedRatio === 'number' && Number.isFinite(raw.deletedRatio)) {
+    anomalyFields.deletedRatio = raw.deletedRatio
+  }
+
   if (isNonNegativeInt(raw?.added) && isNonNegativeInt(raw?.deleted)) {
     if (pairMetadataIncomplete) {
       return {
@@ -166,7 +174,8 @@ export function normalizeSnapshotChangeSummary(
         modified: null,
         deleted: raw.deleted,
         totalFiles,
-        reason: 'metadata_incomplete'
+        reason: 'metadata_incomplete',
+        ...anomalyFields
       }
     }
     if (isNonNegativeInt(raw?.modified)) {
@@ -174,7 +183,8 @@ export function normalizeSnapshotChangeSummary(
         added: raw.added,
         modified: raw.modified,
         deleted: raw.deleted,
-        totalFiles
+        totalFiles,
+        ...anomalyFields
       }
     }
   }

@@ -32,6 +32,7 @@ READ_VERBS = frozenset((
     'agent.runs',
     'agent.proposals',
     'oncall.config.status',
+    'backup.advise',
 ))
 
 ADMIN_VERBS = frozenset((

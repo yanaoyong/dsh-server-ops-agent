@@ -48,6 +48,7 @@ const entries = [
   ['linux/probes/log-evidence.py', 'probes/log-evidence.py', 0o644],
   ['linux/probes/retained-probe.py', 'probes/retained-probe.py', 0o644],
   ['linux/probes/readonly-inspect.py', 'probes/readonly-inspect.py', 0o755],
+  ['linux/probes/backup-advisor.py', 'probes/backup-advisor.py', 0o755],
   ['DSH-Linux-首次连接.md', 'DSH-Linux-首次连接.md', 0o644],
   ['LICENSE', 'LICENSE', 0o644]
 ]

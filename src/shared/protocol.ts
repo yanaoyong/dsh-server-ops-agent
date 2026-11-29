@@ -32,7 +32,8 @@ export const READ_VERBS = [
   'restore.diff',
   'agent.runs',
   'agent.proposals',
-  'oncall.config.status'
+  'oncall.config.status',
+  'backup.advise'
 ] as const
 
 export const ADMIN_VERBS = [
@@ -529,6 +530,8 @@ export interface SnapshotChangeSummary {
   deleted: number | null
   totalFiles?: number | null
   reason?: SnapshotChangeSummaryReason
+  anomaly?: 'mass_deletion' | (string & {})
+  deletedRatio?: number
 }
 
 export interface SnapshotSummary {
@@ -997,6 +1000,29 @@ export interface OncallConfigStatusResponse {
   llmBaseUrl?: string | null
   notifierConfigured: boolean
   budget: OncallBudgetStatus
+}
+
+export interface BackupAdviseMissingItem {
+  path: string
+  kind: string
+  reason: string
+  estimatedBytes: number | null
+}
+
+export interface BackupAdviseBloatItem {
+  path: string
+  category: string
+  estimatedBytes: number
+  approximate: boolean
+  suggestedExclude: string
+}
+
+export interface BackupAdviseResponse {
+  collectedAt: number
+  configuredSources: string[]
+  missingCoverage: BackupAdviseMissingItem[]
+  bloatCandidates: BackupAdviseBloatItem[]
+  summary: string
 }
 
 // ---------------------------------------------------------------------------

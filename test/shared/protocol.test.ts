@@ -54,7 +54,8 @@ describe('protocol constants and verb routing', () => {
       'restore.diff',
       'agent.runs',
       'agent.proposals',
-      'oncall.config.status'
+      'oncall.config.status',
+      'backup.advise'
     ])
     expect(ADMIN_VERBS).toEqual([
       'restore.preview',

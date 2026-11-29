@@ -593,6 +593,9 @@ export class ServerOpsDaemon {
         } satisfies OncallConfigStatusResponse
       }
 
+      case 'backup.advise':
+        return this.runBackupAdvisor(data)
+
       // Admin verbs (only reachable via admin.sock)
       case 'restore.preview':
         return this.jobManager.createRestorePreview(
@@ -788,6 +791,34 @@ export class ServerOpsDaemon {
     const parsed = JSON.parse(stdout.trim()) as { ok?: boolean; data?: unknown; error?: string }
     if (!parsed.ok) {
       throw new Error(parsed.error || `readonly-inspect ${action} failed`)
+    }
+    return parsed.data
+  }
+
+  private runBackupAdvisor(data: Record<string, unknown>): unknown {
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const candidates = [
+      process.env.SERVER_OPS_ADVISOR_SCRIPT,
+      path.resolve(here, 'probes/backup-advisor.py'),
+      path.resolve(here, '../../linux/probes/backup-advisor.py'),
+      '/opt/server-ops-agent/current/probes/backup-advisor.py'
+    ].filter((p): p is string => Boolean(p))
+    const script = candidates.find((p) => existsSync(p))
+    if (!script) {
+      throw new Error('backup-advisor.py probe script not found')
+    }
+    const configuredSources = Array.isArray(data.configuredSources)
+      ? data.configuredSources
+      : (this.loadedProfile.profile.watchDirs ?? [])
+    const stdout = execFileSync('/usr/bin/python3', ['-I', script], {
+      input: JSON.stringify({ ...data, configuredSources }),
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024
+    })
+    const parsed = JSON.parse(stdout.trim()) as { ok?: boolean; data?: unknown; error?: string }
+    if (!parsed.ok) {
+      throw new Error(parsed.error || 'backup-advisor failed')
     }
     return parsed.data
   }

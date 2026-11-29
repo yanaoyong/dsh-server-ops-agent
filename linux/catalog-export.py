@@ -400,6 +400,12 @@ def populate_change_summaries(snapshots: list, snaps_out: Path, snaps_fd: int) -
         }
         if diff_counts.get('reason'):
             summary['reason'] = diff_counts['reason']
+        prev_total = prev.get('changeSummary', {}).get('totalFiles') if isinstance(prev.get('changeSummary'), dict) else None
+        if isinstance(prev_total, int) and prev_total >= 5 and isinstance(diff_counts['deleted'], int):
+            deleted_ratio = diff_counts['deleted'] / prev_total
+            if deleted_ratio >= 0.5:
+                summary['anomaly'] = 'mass_deletion'
+                summary['deletedRatio'] = round(deleted_ratio, 3)
         cur['changeSummary'] = summary
 
 

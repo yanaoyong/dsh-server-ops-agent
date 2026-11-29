@@ -721,6 +721,82 @@ export class OpsSampler {
       m.sparkline = this.ledger.getSparkline(host, mountSignalName(m.mount), 'usedPct', 16)
     }
 
+    // V3 Phase 3: Trend precursors (STRICTLY guarded by lowConfidence !== true) & mass-deletion anomaly
+    await this.ledger.enqueueWrite(() => {
+      for (const m of mounts) {
+        const isDiskPrecursor =
+          m.lowConfidence !== true &&
+          m.estimatedDaysLeft !== null &&
+          Number.isFinite(m.estimatedDaysLeft) &&
+          m.estimatedDaysLeft <= 7
+        this.ledger.observe(
+          host,
+          `precursor:disk:${m.mount}`,
+          isDiskPrecursor ? 'bad' : 'ok',
+          {
+            mount: m.mount,
+            estimatedDaysLeft: m.estimatedDaysLeft,
+            delta24hBytes: m.delta24hBytes,
+            lowConfidence: Boolean(m.lowConfidence)
+          },
+          ts,
+          {
+            openCase: isDiskPrecursor,
+            minConsecutiveBad: 2,
+            severity: 'warn',
+            title: `趋势前兆：${m.mount} 预计 ${m.estimatedDaysLeft} 天内耗尽`,
+            summary: `${m.mount} 连续增长趋势稳定，预计 ${m.estimatedDaysLeft} 天内达到上限`
+          }
+        )
+      }
+
+      for (const c of certs) {
+        if (c.daysLeft <= th.certAlertDays) {
+          this.ledger.observe(
+            host,
+            `precursor:tls:${c.host}`,
+            'bad',
+            { host: c.host, daysLeft: c.daysLeft, expiresAt: c.expiresAt },
+            ts,
+            {
+              openCase: true,
+              minConsecutiveBad: 1,
+              severity: 'warn',
+              title: `趋势前兆：证书 ${c.host} 将于 ${c.daysLeft} 天后过期`,
+              summary: `TLS 证书临近过期（剩余 ${c.daysLeft} 天）`
+            }
+          )
+        }
+      }
+
+      // Check latest backup snapshot for mass-deletion anomaly (>= 50% files deleted in one snapshot)
+      const latestSnap = this.backupManager.listSnapshots({ limit: 1 }).snapshots[0]
+      if (latestSnap?.changeSummary?.anomaly === 'mass_deletion') {
+        const pct =
+          typeof latestSnap.changeSummary.deletedRatio === 'number'
+            ? Math.round(latestSnap.changeSummary.deletedRatio * 100)
+            : 50
+        this.ledger.observe(
+          host,
+          'backup:mass-deletion',
+          'bad',
+          {
+            point: latestSnap.point,
+            deleted: latestSnap.changeSummary.deleted,
+            deletedRatio: latestSnap.changeSummary.deletedRatio ?? null
+          },
+          ts,
+          {
+            openCase: true,
+            minConsecutiveBad: 1,
+            severity: 'bad',
+            title: `备份异常预警：快照 ${latestSnap.point} 检测到约 ${pct}% 文件大面积删除`,
+            summary: `最新快照删除 ${latestSnap.changeSummary.deleted ?? 0} 项文件（占比约 ${pct}%），请立即核查是否误删`
+          }
+        )
+      }
+    })
+
     const cpuSummary: CpuMetricSummary = {
       load1: Number(raw.cpu.load1.toFixed(2)),
       load5: Number(raw.cpu.load5.toFixed(2)),

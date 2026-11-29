@@ -490,7 +490,7 @@ install -m 0755 "$source_dir/container-probe.py" "$release/container-probe.py"
 if [ -f "$source_dir/manifest.json" ]; then
   install -m 0644 "$source_dir/manifest.json" "$release/manifest.json"
 fi
-for probe in linux-probe.py log-evidence.py retained-probe.py readonly-inspect.py; do
+for probe in linux-probe.py log-evidence.py retained-probe.py readonly-inspect.py backup-advisor.py; do
   if [ -f "$source_dir/probes/$probe" ]; then
     install -m 0644 "$source_dir/probes/$probe" "$release/probes/$probe"
   fi
