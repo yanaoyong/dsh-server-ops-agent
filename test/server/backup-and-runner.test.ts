@@ -528,4 +528,94 @@ describe('catalog-export.py, backup read adapters (duplicity-legacy & restic), a
     // linux-probe.py must NEVER invoke docker directly
     expect(linuxProbe).not.toMatch(/['"]docker['"]/)
   })
+
+  it('catalog-export.py persists non-ok status on missing password / remote failure while isolating healthy sibling vaults', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'dsh-cat-fault-'))
+    dirs.push(tmp)
+
+    const vaultsDir = path.join(tmp, 'vaults.d')
+    const catalogRoot = path.join(tmp, 'catalog')
+    const snapsJson = path.join(tmp, 'snaps.json')
+    const lsDir = path.join(tmp, 'ls-json')
+    const pwFile = path.join(tmp, 'good.pw')
+    mkdirSync(vaultsDir, { recursive: true })
+    mkdirSync(catalogRoot, { recursive: true })
+    mkdirSync(lsDir, { recursive: true })
+    writeFileSync(pwFile, 'dummy-test-pw\n')
+
+    writeFileSync(
+      snapsJson,
+      JSON.stringify([
+        {
+          id: 'aaaaaaaaaaaaaaaa1111111111111111',
+          short_id: 'aaaaaaaa',
+          time: '2026-11-29T01:00:00Z',
+          tags: ['qa']
+        }
+      ])
+    )
+    writeFileSync(
+      path.join(lsDir, 'aaaaaaaa.jsonl'),
+      JSON.stringify({ struct_type: 'node', path: '/app/readme.md', type: 'file', size: 42, mtime: '2026-11-29T01:00:00Z' }) + '\n'
+    )
+
+    // Healthy sibling vault
+    writeFileSync(
+      path.join(vaultsDir, 'vault-ok.json'),
+      JSON.stringify({
+        id: 'vault-ok',
+        engine: 'restic',
+        role: 'local',
+        provider: 'local',
+        repository: tmp,
+        passwordFile: pwFile,
+        snapshotsJsonFile: snapsJson,
+        lsJsonDir: lsDir
+      })
+    )
+
+    // Faulty vault with missing passwordFile AND previously-ok status.json
+    const brokenCatDir = path.join(catalogRoot, 'vault-missing-pw')
+    mkdirSync(brokenCatDir, { recursive: true })
+    writeFileSync(
+      path.join(brokenCatDir, 'status.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        vaultId: 'vault-missing-pw',
+        engine: 'restic',
+        status: 'ok',
+        lastSuccessAt: 1700000000,
+        snapshotCount: 2
+      })
+    )
+    writeFileSync(
+      path.join(vaultsDir, 'vault-missing-pw.json'),
+      JSON.stringify({
+        id: 'vault-missing-pw',
+        engine: 'restic',
+        role: 'remote',
+        provider: 'rclone',
+        repository: '/nonexistent-repo',
+        passwordFile: path.join(tmp, 'does-not-exist.pw')
+      })
+    )
+
+    const catalogScript = path.join(rootDir, 'linux/catalog-export.py')
+    const out = execFileSync(
+      '/usr/bin/python3',
+      ['-I', catalogScript, '--vaults-dir', vaultsDir, '--catalog-root', catalogRoot],
+      { encoding: 'utf8' }
+    )
+    const parsed = JSON.parse(out) as { exported: Array<Record<string, unknown>> }
+    expect(parsed.exported).toHaveLength(2)
+
+    const okStatus = JSON.parse(readFileSync(path.join(catalogRoot, 'vault-ok', 'status.json'), 'utf8'))
+    expect(okStatus.status).toBe('ok')
+    expect(okStatus.snapshotCount).toBe(1)
+
+    const badStatus = JSON.parse(readFileSync(path.join(catalogRoot, 'vault-missing-pw', 'status.json'), 'utf8'))
+    expect(badStatus.status).toBe('bad')
+    expect(badStatus.lastSuccessAt).toBe(1700000000)
+    expect(String(badStatus.lastError)).toMatch(/Missing password file/i)
+  })
 })

@@ -24,6 +24,7 @@ export const SSH_KEEPALIVE_INTERVAL_MS = 15_000
 export const SSH_KEEPALIVE_COUNT_MAX = 3
 export const SSH_READY_TIMEOUT_MS = 10_000
 export const SSH_REQUEST_TIMEOUT_MS = 30_000
+export const SSH_MAX_CONCURRENT_EXECS = 6
 export const SSH_BRIDGE_COMMAND = '/usr/local/bin/dsh-server-ops'
 
 const SAFE_ERROR_RE = /^[\u3400-\u9fffA-Za-z0-9 、，。()·:_/.,;"'-]{1,180}$/u
@@ -53,6 +54,7 @@ export interface SshConnectionOptions {
   keepaliveIntervalMs?: number
   readyTimeoutMs?: number
   requestTimeoutMs?: number
+  maxConcurrentExecs?: number
   authResolver?: (config: SshEndpointConfig) => Promise<SshAuthEntry[]>
 }
 
@@ -372,12 +374,15 @@ export class SshConnection {
   private readonly keepaliveIntervalMs: number
   private readonly readyTimeoutMs: number
   private readonly requestTimeoutMs: number
+  private readonly maxConcurrentExecs: number
   private readonly authResolver: (config: SshEndpointConfig) => Promise<SshAuthEntry[]>
 
   private client: SshClientLike | null = null
   private connecting: Promise<SshClientLike> | null = null
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private pending = 0
+  private activeExecs = 0
+  private execWaiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = []
   private closed = false
 
   constructor(config: SshEndpointConfig, options: SshConnectionOptions = {}) {
@@ -389,6 +394,10 @@ export class SshConnection {
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? SSH_KEEPALIVE_INTERVAL_MS
     this.readyTimeoutMs = options.readyTimeoutMs ?? SSH_READY_TIMEOUT_MS
     this.requestTimeoutMs = options.requestTimeoutMs ?? SSH_REQUEST_TIMEOUT_MS
+    this.maxConcurrentExecs = Math.max(
+      1,
+      Math.min(10, Math.floor(options.maxConcurrentExecs ?? SSH_MAX_CONCURRENT_EXECS))
+    )
     this.authResolver = options.authResolver ?? resolveAuthMethods
   }
 
@@ -545,6 +554,36 @@ export class SshConnection {
     return body as T
   }
 
+  private async acquireExecSlot(): Promise<void> {
+    if (this.closed) throw new Error('SSH 连接已关闭')
+    if (this.activeExecs < this.maxConcurrentExecs) {
+      this.activeExecs += 1
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.execWaiters.push({ resolve, reject })
+    })
+    if (this.closed) {
+      this.releaseExecSlot()
+      throw new Error('SSH 连接已关闭')
+    }
+  }
+
+  private releaseExecSlot(): void {
+    while (this.execWaiters.length > 0) {
+      const next = this.execWaiters.shift()
+      if (!next) break
+      if (this.closed) {
+        next.reject(new Error('SSH 连接已关闭'))
+      } else {
+        // Transfer this activeExecs slot directly to the woken waiter (zero microtask race).
+        next.resolve()
+        return
+      }
+    }
+    this.activeExecs = Math.max(0, this.activeExecs - 1)
+  }
+
   async run(
     command: string,
     input: string | Buffer,
@@ -558,17 +597,22 @@ export class SshConnection {
     }
     this.pending += 1
     try {
-      if (!this.connecting) {
-        this.connecting = this.connect().catch((error) => {
-          this.client?.destroy()
-          this.client = null
-          this.connecting = null
-          this.verified = null
-          throw error
-        })
+      await this.acquireExecSlot()
+      try {
+        if (!this.connecting) {
+          this.connecting = this.connect().catch((error) => {
+            this.client?.destroy()
+            this.client = null
+            this.connecting = null
+            this.verified = null
+            throw error
+          })
+        }
+        const client = await this.connecting
+        return await this.exec(client, command, input, timeoutMs, limitBytes)
+      } finally {
+        this.releaseExecSlot()
       }
-      const client = await this.connecting
-      return await this.exec(client, command, input, timeoutMs, limitBytes)
     } finally {
       this.pending -= 1
       if (this.pending === 0 && !this.closed) {
@@ -685,6 +729,10 @@ export class SshConnection {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer)
       this.idleTimer = null
+    }
+    const waiters = this.execWaiters.splice(0)
+    for (const waiter of waiters) {
+      waiter.reject(new Error('SSH 连接已关闭'))
     }
     const active = this.client
     this.client = null

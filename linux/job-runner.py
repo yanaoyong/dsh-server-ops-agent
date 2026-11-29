@@ -400,14 +400,28 @@ def run_monitored_command(cmd, env, restore_root_fd=None, min_free_bytes=None, t
 
 
 def build_restic_env(vault_cfg):
-    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC'}
+    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC', 'HOME': '/root'}
     if vault_cfg.get('passwordFile'):
-        env['RESTIC_PASSWORD_FILE'] = str(vault_cfg['passwordFile'])
+        pw_path = Path(str(vault_cfg['passwordFile']))
+        if not pw_path.is_file():
+            raise ValueError('Missing restic password file (check vault passwordFile configuration)')
+        env['RESTIC_PASSWORD_FILE'] = str(pw_path)
     if vault_cfg.get('rcloneConfig'):
         env['RCLONE_CONFIG'] = str(vault_cfg['rcloneConfig'])
     if vault_cfg.get('cacheDir'):
         env['RESTIC_CACHE_DIR'] = str(vault_cfg['cacheDir'])
     return env
+
+
+def format_restic_job_error(action_label: str, rc: int, stderr: str) -> str:
+    detail = ' '.join((stderr or '').split())[:180]
+    lower = detail.lower()
+    if 'already locked' in lower or 'create lock' in lower or 'stale lock' in lower:
+        return (
+            f'{action_label} failed (rc={rc}, stale lock: confirm no active backup is running, '
+            f'then run "restic unlock" as root): {detail}'
+        )
+    return f'{action_label} failed (rc={rc}): {detail}'
 
 
 def ensure_nested_subdirs_dirfd(root_fd: int, rel_parent_parts, expected_uid: int):
@@ -441,8 +455,10 @@ def execute_restore(payload, vaults_dir, restore_root, restore_root_fd, expected
         os.close(job_dir_fd)
 
     isolated_dir = restore_root / job_id / 'files'
+    succeeded = False
     try:
         if dry_run:
+            succeeded = True
             return {
                 'vaultId': vault_id,
                 'point': point,
@@ -470,7 +486,7 @@ def execute_restore(payload, vaults_dir, restore_root, restore_root_fd, expected
                 min_free_bytes=min_free_bytes,
             )
             if rc != 0:
-                raise ValueError(f'restic restore failed (rc={rc}): {stderr.strip()[:200]}')
+                raise ValueError(format_restic_job_error('restic restore', rc, stderr))
         elif engine == 'duplicity-legacy':
             repo_url = vault_cfg.get('repository')
             passphrase_file = vault_cfg.get('passphraseFile')
@@ -519,6 +535,7 @@ def execute_restore(payload, vaults_dir, restore_root, restore_root_fd, expected
         else:
             raise ValueError(f'Unsupported backup engine: {engine}')
 
+        succeeded = True
         return {
             'vaultId': vault_id,
             'point': point,
@@ -529,6 +546,8 @@ def execute_restore(payload, vaults_dir, restore_root, restore_root_fd, expected
         }
     finally:
         os.close(files_dir_fd)
+        if not succeeded:
+            safe_rmtree_dirfd(restore_root_fd, job_id, expected_root_uid)
 
 
 def execute_snapshot_now(payload, vaults_dir, expected_root_uid, dry_run):
@@ -566,7 +585,7 @@ def execute_snapshot_now(payload, vaults_dir, expected_root_uid, dry_run):
             cmd.append(src)
         rc, _, stderr = run_monitored_command(cmd, build_restic_env(vault_cfg))
         if rc != 0:
-            raise ValueError(f'restic backup failed: {stderr.strip()[:200]}')
+            raise ValueError(format_restic_job_error('restic backup', rc, stderr))
         return {'vaultId': vault_id, 'triggered': True}
 
     raise ValueError(f'No capture mechanism configured for vault {vault_id}')

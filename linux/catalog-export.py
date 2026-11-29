@@ -723,9 +723,12 @@ def export_restic(
     """
     vault_id = vault_cfg['id']
     repo = vault_cfg.get('repository', '')
-    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC'}
+    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC', 'HOME': '/root'}
     if vault_cfg.get('passwordFile'):
-        env['RESTIC_PASSWORD_FILE'] = str(vault_cfg['passwordFile'])
+        pw_path = Path(str(vault_cfg['passwordFile']))
+        if not pw_path.is_file():
+            raise RuntimeError(f'Missing password file for vault {vault_id} (check passwordFile configuration)')
+        env['RESTIC_PASSWORD_FILE'] = str(pw_path)
     if vault_cfg.get('rcloneConfig'):
         env['RCLONE_CONFIG'] = str(vault_cfg['rcloneConfig'])
     if vault_cfg.get('cacheDir'):
@@ -743,7 +746,7 @@ def export_restic(
             stdin=subprocess.DEVNULL,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f'restic snapshots failed: {proc.stderr.strip()[:200]}')
+            raise RuntimeError(format_restic_export_error(proc.stderr))
         snaps_raw = json.loads(proc.stdout or '[]')
 
     repo_size_bytes = None
@@ -891,6 +894,70 @@ def export_restic(
     return {'vaultId': vault_id, 'engine': 'restic', 'snapshots': len(snapshots)}
 
 
+def format_restic_export_error(stderr: str) -> str:
+    detail = ' '.join((stderr or '').split())
+    lower = detail.lower()
+    snippet = detail[:160] if detail else 'unknown restic error'
+    if 'already locked' in lower or 'create lock' in lower or 'stale lock' in lower:
+        return (
+            'restic repository locked (stale lock: confirm no active backup is running, '
+            f'then run "restic unlock" as root): {snippet}'
+        )
+    if (
+        '401' in lower
+        or '403' in lower
+        or 'unauthorized' in lower
+        or 'expired' in lower
+        or 'token' in lower
+        or 'rclone' in lower
+        or 'authentication' in lower
+        or 'credential' in lower
+    ):
+        return f'remote backup auth expired or failed: {snippet}'
+    if 'password' in lower or 'wrong password' in lower:
+        return f'restic password error: {snippet}'
+    return f'restic snapshots failed: {snippet}'
+
+
+def write_vault_error_status(
+    out_dir: Path,
+    out_dir_fd: int,
+    vault_cfg: dict,
+    error_message: str,
+    read_gid: int,
+):
+    """Persist non-ok status.json on vault export failure without losing prior success metadata."""
+    now_ts = int(time.time())
+    prior = {}
+    if stat_regular_in_dirfd(out_dir_fd, 'status.json') is not None:
+        try:
+            loaded = json.loads((out_dir / 'status.json').read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                prior = loaded
+        except (OSError, ValueError):
+            prior = {}
+
+    payload = {
+        'schemaVersion': SCHEMA_VERSION,
+        'vaultId': vault_cfg['id'],
+        'engine': vault_cfg.get('engine') or prior.get('engine') or 'restic',
+        'status': 'bad',
+        'lastSuccessAt': prior.get('lastSuccessAt'),
+        'lastAttemptAt': now_ts,
+        'lastError': error_message[:300],
+        'snapshotCount': prior.get('snapshotCount', 0),
+        'repoSizeBytes': prior.get('repoSizeBytes'),
+        'locatorHint': prior.get('locatorHint') or vault_cfg.get('locatorHint') or '',
+        'encrypted': True,
+        'exportedAt': now_ts,
+    }
+    if prior.get('remoteCopies'):
+        payload['remoteCopies'] = prior['remoteCopies']
+    if prior.get('resticVersion'):
+        payload['resticVersion'] = prior['resticVersion']
+    atomic_write_json_dirfd(out_dir_fd, 'status.json', payload, read_gid)
+
+
 def main():
     os.umask(0o027)
     parser = argparse.ArgumentParser(description='Export keyless backup catalogs for server-ops-agent')
@@ -938,6 +1005,13 @@ def main():
                             results.append(
                                 export_restic(cfg, out_dir, out_dir_fd, expected_uid, read_gid, args.point)
                             )
+                    except Exception as vault_err:
+                        err_text = str(vault_err)[:300]
+                        try:
+                            write_vault_error_status(out_dir, out_dir_fd, cfg, err_text, read_gid)
+                        except Exception:
+                            pass
+                        results.append({'vault': vault_id, 'status': 'bad', 'error': err_text})
                     finally:
                         os.close(out_dir_fd)
                 except Exception as err:

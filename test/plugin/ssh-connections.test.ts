@@ -433,4 +433,59 @@ describe('connections KV store, overview cache, and reconnect', () => {
     expect(afterRemove.servers.map((s) => s.serverId)).toEqual(['srv-beta-02'])
     expect(getCachedOverview('srv-alpha-01').cached).toBe(false)
   })
+
+  it('bounds concurrent SSH exec channels under OpenSSH MaxSessions when >10 requests run concurrently', async () => {
+    let inFlight = 0
+    let peakInFlight = 0
+
+    const conn = new SshConnection(
+      {
+        host: '198.51.100.30',
+        port: 22,
+        user: 'opsuser',
+        fingerprint: TEST_FINGERPRINT,
+        keyPath: ''
+      },
+      {
+        maxConcurrentExecs: 4,
+        authResolver: async () => [{ type: 'publickey', username: 'opsuser', key: 'fake' }],
+        clientFactory: () => {
+          const base = new FakeSshClient(TEST_HOST_KEY, (_cmd, _input) => ({
+            code: 0,
+            stdout:
+              JSON.stringify({
+                ok: true,
+                protocolVersion: PROTOCOL_VERSION,
+                data: makeServiceInfo('srv-conc-01', 'node-conc')
+              }) + '\n'
+          }))
+          const origExec = base.exec.bind(base)
+          base.exec = (command, cb) => {
+            inFlight += 1
+            peakInFlight = Math.max(peakInFlight, inFlight)
+            setTimeout(() => {
+              origExec(command, (err, channel) => {
+                channel.once('close', () => {
+                  inFlight -= 1
+                })
+                cb(err, channel)
+              })
+            }, 5)
+          }
+          return base
+        }
+      }
+    )
+
+    try {
+      const replies = await Promise.all(
+        Array.from({ length: 16 }, () => conn.request('service-info', {}))
+      )
+      expect(replies).toHaveLength(16)
+      expect(peakInFlight).toBeLessThanOrEqual(4)
+      expect(inFlight).toBe(0)
+    } finally {
+      conn.close()
+    }
+  })
 })
