@@ -14,6 +14,7 @@ import type {
   DiffResponse,
   EntryKind,
   HealthState,
+  SnapshotChangeSummary,
   SnapshotListRequest,
   SnapshotListResponse,
   SnapshotSummary,
@@ -106,6 +107,61 @@ export function readJsonIfExists<T>(filePath: string): T | null {
     return JSON.parse(readFileSync(filePath, 'utf8')) as T
   } catch {
     return null
+  }
+}
+
+function isNonNegativeInt(val: unknown): val is number {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0
+}
+
+/**
+ * Normalizes a snapshot's changeSummary honestly against on-disk catalog availability.
+ * Preserves `null` and `reason` verbatim — never coerces `null` into `0`.
+ */
+export function normalizeSnapshotChangeSummary(
+  raw: SnapshotChangeSummary | undefined,
+  ctx: { hasDb: boolean; prevHasDb: boolean; isOldest: boolean }
+): SnapshotChangeSummary {
+  const existingReason =
+    typeof raw?.reason === 'string' && raw.reason.trim().length > 0 ? raw.reason.trim() : undefined
+
+  if (!ctx.hasDb) {
+    return {
+      added: null,
+      modified: null,
+      deleted: null,
+      totalFiles: null,
+      reason: existingReason ?? 'unindexed'
+    }
+  }
+
+  const totalFiles = isNonNegativeInt(raw?.totalFiles) ? raw.totalFiles : null
+
+  if (ctx.isOldest || !ctx.prevHasDb) {
+    return {
+      added: null,
+      modified: null,
+      deleted: null,
+      totalFiles,
+      reason: existingReason ?? (ctx.isOldest ? 'oldest_snapshot' : 'prev_unindexed')
+    }
+  }
+
+  if (isNonNegativeInt(raw?.added) && isNonNegativeInt(raw?.modified) && isNonNegativeInt(raw?.deleted)) {
+    return {
+      added: raw.added,
+      modified: raw.modified,
+      deleted: raw.deleted,
+      totalFiles
+    }
+  }
+
+  return {
+    added: null,
+    modified: null,
+    deleted: null,
+    totalFiles,
+    ...(existingReason ? { reason: existingReason } : {})
   }
 }
 

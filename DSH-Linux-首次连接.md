@@ -1,6 +1,6 @@
-# 在 DSH 连接并部署 Linux 服务器（`v0.4.0-beta.3`）
+# 在 DSH 连接并部署 Linux 服务器（`v0.4.0-beta.4`）
 
-本指南适用于公开 beta `0.4.0-beta.3`。
+本指南适用于公开 beta `0.4.0-beta.4`。
 
 - **DSH 兼容范围**：`>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`（已在 `0.2.2-rc.5` 验收）。
 - **Linux 服务端要求**：`systemd`、OpenSSH、Python 3、`flock`、`tar`、`sha256sum` 及可运行 Node.js 22 的 glibc 环境（支持 Linux `arm64` 与 `x86_64`）。两端保持相同版本号。
@@ -16,9 +16,9 @@
    ```text
    https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json
    ```
-3. **通过 GitHub Release 离线 `.tgz` 安装**：从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.4.0-beta.3.tgz` 并核对 `SHA256SUMS` 后运行：
+3. **通过 GitHub Release 离线 `.tgz` 安装**：从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.4.0-beta.4.tgz` 并核对 `SHA256SUMS` 后运行：
    ```sh
-   dsh plugin --profile <你的profile> add "file:/path/to/dsh-server-ops-agent-0.4.0-beta.3.tgz" --offline
+   dsh plugin --profile <你的profile> add "file:/path/to/dsh-server-ops-agent-0.4.0-beta.4.tgz" --offline
    ```
 
 ---

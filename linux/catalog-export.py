@@ -179,6 +179,184 @@ def inspect_exported_sqlite(db_path: Path):
         return 0, False
 
 
+def sql_norm_kind(col_expr: str) -> str:
+    return (
+        f"(CASE lower({col_expr}) "
+        "WHEN 'reg' THEN 'file' WHEN 'file' THEN 'file' "
+        "WHEN 'dir' THEN 'dir' WHEN 'directory' THEN 'dir' "
+        "WHEN 'sym' THEN 'symlink' WHEN 'symlink' THEN 'symlink' "
+        "ELSE 'other' END)"
+    )
+
+
+def compute_sqlite_diff_summary(prev_db: Path, cur_db: Path) -> dict:
+    """Compute exact {added, modified, deleted} between two exported dict-schema SQLites.
+
+    Uses ATTACH DATABASE + parents.dir_hash Merkle fast path (matching contract.ts
+    executeSqlAttachedDiff semantics exactly) so 1.14M-row pairs finish in < 1s with low RAM.
+    """
+    conn = sqlite3.connect(':memory:', uri=True)
+    try:
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('ATTACH DATABASE ? AS before_db', (f'{prev_db.resolve().as_uri()}?mode=ro',))
+        conn.execute('ATTACH DATABASE ? AS after_db', (f'{cur_db.resolve().as_uri()}?mode=ro',))
+
+        b_pcols = {r[1] for r in conn.execute("PRAGMA before_db.table_info('parents')").fetchall()}
+        a_pcols = {r[1] for r in conn.execute("PRAGMA after_db.table_info('parents')").fetchall()}
+        b_kind = sql_norm_kind('b.kind')
+        a_kind = sql_norm_kind('a.kind')
+
+        if 'dir_hash' in b_pcols and 'dir_hash' in a_pcols:
+            conn.execute('CREATE TEMP TABLE changed_parents(b_id INTEGER, a_id INTEGER)')
+            conn.execute(
+                'INSERT INTO changed_parents(b_id, a_id) '
+                'SELECT bp.id, ap.id '
+                'FROM before_db.parents bp '
+                'LEFT JOIN after_db.parents ap ON ap.path = bp.path '
+                'WHERE ap.id IS NULL OR bp.dir_hash != ap.dir_hash'
+            )
+            conn.execute(
+                'INSERT INTO changed_parents(b_id, a_id) '
+                'SELECT NULL, ap.id '
+                'FROM after_db.parents ap '
+                'LEFT JOIN before_db.parents bp ON bp.path = ap.path '
+                'WHERE bp.id IS NULL'
+            )
+
+            del_cnt, mod_cnt = conn.execute(
+                'SELECT '
+                '  COALESCE(SUM(CASE WHEN a.name IS NULL THEN 1 ELSE 0 END), 0), '
+                '  COALESCE(SUM(CASE WHEN a.name IS NOT NULL AND ('
+                f'    {b_kind} != {a_kind} '
+                '    OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) '
+                '    OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime)'
+                '  ) THEN 1 ELSE 0 END), 0) '
+                'FROM changed_parents m '
+                'JOIN before_db.files b ON b.parent_id = m.b_id '
+                'LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name '
+                'WHERE m.b_id IS NOT NULL'
+            ).fetchone()
+
+            add_cnt = conn.execute(
+                'SELECT COUNT(*) '
+                'FROM changed_parents m '
+                'JOIN after_db.files a ON a.parent_id = m.a_id '
+                'LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name '
+                'WHERE m.a_id IS NOT NULL AND b.name IS NULL'
+            ).fetchone()[0]
+        else:
+            conn.execute('CREATE TEMP TABLE b_to_a(b_id INTEGER PRIMARY KEY, a_id INTEGER) WITHOUT ROWID')
+            conn.execute('CREATE TEMP TABLE a_to_b(a_id INTEGER PRIMARY KEY, b_id INTEGER) WITHOUT ROWID')
+            conn.execute(
+                'INSERT INTO b_to_a(b_id, a_id) '
+                'SELECT bp.id, ap.id FROM before_db.parents bp '
+                'LEFT JOIN after_db.parents ap ON ap.path = bp.path'
+            )
+            conn.execute(
+                'INSERT INTO a_to_b(a_id, b_id) '
+                'SELECT ap.id, bp.id FROM after_db.parents ap '
+                'LEFT JOIN before_db.parents bp ON bp.path = ap.path'
+            )
+
+            del_cnt, mod_cnt = conn.execute(
+                'SELECT '
+                '  COALESCE(SUM(CASE WHEN a.name IS NULL THEN 1 ELSE 0 END), 0), '
+                '  COALESCE(SUM(CASE WHEN a.name IS NOT NULL AND ('
+                f'    {b_kind} != {a_kind} '
+                '    OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) '
+                '    OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime)'
+                '  ) THEN 1 ELSE 0 END), 0) '
+                'FROM before_db.files b '
+                'JOIN b_to_a m ON m.b_id = b.parent_id '
+                'LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name'
+            ).fetchone()
+
+            add_cnt = conn.execute(
+                'SELECT COUNT(*) '
+                'FROM after_db.files a '
+                'JOIN a_to_b m ON m.a_id = a.parent_id '
+                'LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name '
+                'WHERE b.name IS NULL'
+            ).fetchone()[0]
+
+        return {
+            'added': int(add_cnt),
+            'modified': int(mod_cnt),
+            'deleted': int(del_cnt),
+        }
+    finally:
+        conn.close()
+
+
+def populate_change_summaries(snapshots: list, snaps_out: Path, snaps_fd: int) -> None:
+    """Re-sync indexed/state/totalFiles against on-disk SQLites and compute honest changeSummary.
+
+    - Unindexed snapshot -> added/modified/deleted/totalFiles are all None with reason='unindexed'.
+    - Oldest snapshot (indexed) -> added/modified/deleted are None with reason='oldest_snapshot'.
+    - Indexed snapshot whose chronological predecessor is unindexed -> None with reason='prev_unindexed'.
+    - Adjacent materialized pair -> exact SQLite diff counts {added, modified, deleted}.
+    """
+    ordered = sorted(snapshots, key=lambda s: (int(s.get('ts') or 0), str(s.get('point') or '')))
+    on_disk = {}
+    for snap in ordered:
+        dest_name = f"{snap['point']}.sqlite"
+        on_disk[snap['point']] = stat_regular_in_dirfd(snaps_fd, dest_name) is not None
+
+    for idx, cur in enumerate(ordered):
+        pt = cur['point']
+        dest_name = f'{pt}.sqlite'
+        if not on_disk[pt]:
+            cur['indexed'] = False
+            cur['state'] = 'unindexed'
+            cur['metadataComplete'] = False
+            cur['changeSummary'] = {
+                'added': None,
+                'modified': None,
+                'deleted': None,
+                'totalFiles': None,
+                'reason': 'unindexed',
+            }
+            continue
+
+        cur['indexed'] = True
+        cur['state'] = 'indexed'
+        prior_cs = cur.get('changeSummary') if isinstance(cur.get('changeSummary'), dict) else {}
+        total_files = prior_cs.get('totalFiles')
+        if not isinstance(total_files, int) or total_files <= 0:
+            cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
+            total_files = cnt
+
+        if idx == 0:
+            cur['changeSummary'] = {
+                'added': None,
+                'modified': None,
+                'deleted': None,
+                'totalFiles': total_files,
+                'reason': 'oldest_snapshot',
+            }
+            continue
+
+        prev = ordered[idx - 1]
+        prev_pt = prev['point']
+        if not on_disk[prev_pt]:
+            cur['changeSummary'] = {
+                'added': None,
+                'modified': None,
+                'deleted': None,
+                'totalFiles': total_files,
+                'reason': 'prev_unindexed',
+            }
+            continue
+
+        diff_counts = compute_sqlite_diff_summary(snaps_out / f'{prev_pt}.sqlite', snaps_out / dest_name)
+        cur['changeSummary'] = {
+            'added': diff_counts['added'],
+            'modified': diff_counts['modified'],
+            'deleted': diff_counts['deleted'],
+            'totalFiles': total_files,
+        }
+
+
 def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_gid: int) -> int:
     """Create compact path-dictionary SQLite catalog (`parents` with `dir_hash` + `files` WITHOUT ROWID).
 
@@ -521,7 +699,13 @@ def export_duplicity_legacy(
                 'ts': started,
                 'labels': ['duplicity-legacy'],
                 'copies': copies,
-                'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
+                'changeSummary': {
+                    'added': None,
+                    'modified': None,
+                    'deleted': None,
+                    'totalFiles': total_files if indexed else None,
+                    **({'reason': 'unindexed'} if not indexed else {}),
+                },
                 'metadataComplete': bool(indexed and approx_meta),
                 'indexed': indexed,
                 'state': 'indexed' if indexed else 'unindexed',
@@ -542,7 +726,7 @@ def export_duplicity_legacy(
                     'ts': ts,
                     'labels': ['duplicity-legacy'],
                     'copies': [{'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': ts}],
-                    'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
+                    'changeSummary': {'added': None, 'modified': None, 'deleted': None, 'totalFiles': total_files},
                     'metadataComplete': bool(approx_meta),
                     'indexed': True,
                     'state': 'indexed',
@@ -564,19 +748,8 @@ def export_duplicity_legacy(
                 except OSError:
                     pass
 
-        # Re-sync indexed/state/totalFiles truth against actual exported SQLites remaining on disk
-        for snap in snapshots:
-            dest_name = f"{snap['point']}.sqlite"
-            if stat_regular_in_dirfd(snaps_fd, dest_name) is not None:
-                snap['indexed'] = True
-                snap['state'] = 'indexed'
-                if snap['changeSummary']['totalFiles'] <= 0:
-                    cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
-                    snap['changeSummary']['totalFiles'] = cnt
-            else:
-                snap['indexed'] = False
-                snap['state'] = 'unindexed'
-                snap['metadataComplete'] = False
+        # Re-sync indexed/state/totalFiles truth and compute honest adjacent changeSummary counts
+        populate_change_summaries(snapshots, snaps_out, snaps_fd)
     finally:
         os.close(snaps_fd)
 
@@ -824,7 +997,13 @@ def export_restic(
                 'ts': ts,
                 'labels': tags or ['restic'],
                 'copies': [{'vaultId': vault_id, 'code': code, 'provider': provider, 'state': 'ok', 'verifiedAt': ts}],
-                'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
+                'changeSummary': {
+                    'added': None,
+                    'modified': None,
+                    'deleted': None,
+                    'totalFiles': total_files if indexed else None,
+                    **({'reason': 'unindexed'} if not indexed else {}),
+                },
                 'metadataComplete': metadata_complete,
                 'indexed': indexed,
                 'state': 'indexed' if indexed else 'unindexed',
@@ -842,18 +1021,7 @@ def export_restic(
                 except OSError:
                     pass
 
-        for snap in snapshots:
-            dest_name = f"{snap['point']}.sqlite"
-            if stat_regular_in_dirfd(snaps_fd, dest_name) is not None:
-                snap['indexed'] = True
-                snap['state'] = 'indexed'
-                if snap['changeSummary']['totalFiles'] <= 0:
-                    cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
-                    snap['changeSummary']['totalFiles'] = cnt
-            else:
-                snap['indexed'] = False
-                snap['state'] = 'unindexed'
-                snap['metadataComplete'] = False
+        populate_change_summaries(snapshots, snaps_out, snaps_fd)
     finally:
         os.close(snaps_fd)
 

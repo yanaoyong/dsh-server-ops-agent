@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-server-ops-agent` are documented in this file.
 
+## [0.4.0-beta.4] - 2026-11-29
+
+### Fixed
+- **P1-H1 Honest Snapshot `changeSummary` Counts (`INV-change-summary`)**:
+  - Updated `linux/catalog-export.py` (both `duplicity-legacy` and `restic`) to compute exact `{ added, modified, deleted }` counts via SQLite `ATTACH DATABASE` + `parents.dir_hash` Merkle fast path only for chronologically adjacent materialized snapshot pairs.
+  - Emitted `null` counts + explicit `reason` (`unindexed` / `prev_unindexed` / `oldest_snapshot`) whenever the current or preceding adjacent snapshot is unmaterialized or absent, and `totalFiles: null` for unmaterialized snapshots (never fabricating `0/0/0` or `totalFiles: 0`).
+  - Updated `src/shared/protocol.ts`, `src/server/backup/{contract,duplicity-legacy,restic}.ts`, and `src/plugin/tools/backup.ts` to faithfully propagate `null` and `reason` without coercing to `0`.
+  - Updated `src/client/tabs/TimeMachineTab.tsx` to render `— 未计算` with explanatory Chinese tooltips when `changeSummary` counts are `null`.
+- **P2-7 Time Machine Unindexed Notice Localization**: Localized backend `SNAPSHOT_UNINDEXED` / `COMPARE_SNAPSHOT_UNINDEXED` messages in `TimeMachineTab.tsx` to clear Chinese guidance instead of surfacing raw English error strings.
+- **P2-1 Manual Install Asset Name Alignment**: Aligned `buildManualInstallInstructions` in `src/plugin/deployment.ts` with the actual `pack:linux` / GitHub Release asset name `linux-release.tgz`, backed by a unit test assertion.
+- **P2-2 Test Privacy Hygiene**: Replaced the real host `serverId` prefix in `test/client/ui.test.ts` with a synthetic ID and expanded privacy scanning in `scripts/publish-beta.mjs` and `test/client/ui.test.ts` to cover `test/`.
+- **P2-3 N-1 Legacy Job Receipt Compatibility Replay**: Restored `job.status` / `job.list` replay test coverage for `test/fixtures/n-1/job-receipt.v0.4.0-beta.2.json` (without `schemaVersion`) alongside `schemaVersion: 1` enforcement on newly emitted receipts.
+
+### Added
+- **`INV-change-summary` & Gate C `C9-change-summary-honesty`**: Added `assertChangeSummaryHonesty` to `test/invariants/index.ts`, A2 semantic invariant tests for both `duplicity-legacy` and `restic`, and live Gate C check `C9-change-summary-honesty` in `scripts/verify-live.mjs`.
+
 ## [0.4.0-beta.3] - 2026-11-29
 
 ### Fixed (7 Production Issues + Contract & Reliability Hardening)

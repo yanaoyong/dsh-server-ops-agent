@@ -10,7 +10,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,6 +24,56 @@ const linuxShaPath = path.join(rootDir, 'generated/linux-release.sha256')
 
 const ABS_PATH_RE = /(?:\/Users\/|\/home\/)[^\s'"`*)}\]]+/g
 const FORBIDDEN_TAR_ENTRY_RE = /(?:^|\/)(?:test\/|.*\.test\.[cm]?[jt]sx?$|\.env(?:\.|$)|id_ed25519|id_rsa)/i
+const REPO_PRIVACY_PATTERNS = [
+  { label: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { label: 'api-key', re: /\bsk-[A-Za-z0-9]{20,}\b/ },
+  { label: 'macos-home-path', re: /\/Users\/[A-Za-z0-9._-]+\// },
+  { label: 'leaked-prod-server-id', re: new RegExp('b7b1' + '7209cfd4', 'i') },
+  { label: 'leaked-private-host-alias', re: new RegExp('MyCloud' + 'Server') },
+  { label: 'private-backup-name', re: new RegExp('\\bbase' + '-backup\\b', 'i') }
+]
+
+function scanRepoPrivacy() {
+  const dirs = ['src', 'linux', 'docs', 'test']
+  const textExts = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.sh', '.json', '.yaml', '.yml', '.md', '.css'])
+  const violations = []
+  let scanned = 0
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      if (entry === 'node_modules' || entry === '__pycache__' || entry.startsWith('.')) continue
+      const full = path.join(dir, entry)
+      const st = statSync(full)
+      if (st.isDirectory()) {
+        walk(full)
+      } else if (st.isFile() && textExts.has(path.extname(entry))) {
+        scanned++
+        const rel = path.relative(rootDir, full)
+        const content = readFileSync(full, 'utf8')
+        for (const { label, re } of REPO_PRIVACY_PATTERNS) {
+          const m = content.match(re)
+          if (m) {
+            violations.push(`${rel}: matched ${label} (${m[0].slice(0, 40)})`)
+          }
+        }
+      }
+    }
+  }
+
+  for (const relDir of dirs) {
+    const absDir = path.join(rootDir, relDir)
+    try {
+      if (statSync(absDir).isDirectory()) walk(absDir)
+    } catch {
+      // skip missing optional dir
+    }
+  }
+
+  if (violations.length > 0) {
+    throw new Error(`Repository privacy scan failed:\n  - ${violations.join('\n  - ')}`)
+  }
+  console.log(`[ok] repo privacy scan (src/linux/docs/test): ${scanned} files scanned cleanly`)
+}
 
 function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
@@ -67,6 +117,7 @@ print(f'{count} files scanned cleanly')
 }
 
 function runReleaseChecks(pkg) {
+  scanRepoPrivacy()
   const linuxStat = statSync(linuxArchivePath)
   if (linuxStat.size >= 1024 * 1024) {
     throw new Error(`generated/linux-release.tgz (${linuxStat.size} bytes) exceeds 1 MiB`)

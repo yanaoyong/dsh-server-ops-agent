@@ -26,6 +26,7 @@ import {
 } from './ssh-client.js'
 
 const REPOSITORY_URL = 'https://github.com/yanaoyong/dsh-server-ops-agent'
+export const LINUX_RELEASE_ASSET_NAME = 'linux-release.tgz' as const
 const MAX_RELEASE_BYTES = 2 * 1024 * 1024
 
 export interface ReleaseAssetInfo {
@@ -68,7 +69,7 @@ function resolvePackageRoot(): string {
 export async function loadReleaseMetadata(): Promise<ReleaseAssetInfo> {
   const root = resolvePackageRoot()
   const metadataPath = path.join(root, 'generated', 'linux-release.json')
-  const archivePath = path.join(root, 'generated', 'linux-release.tgz')
+  const archivePath = path.join(root, 'generated', LINUX_RELEASE_ASSET_NAME)
   const raw = JSON.parse(await readFile(metadataPath, 'utf8')) as Record<string, unknown>
   const version = typeof raw.version === 'string' ? raw.version : ''
   const digest = typeof raw.digest === 'string' ? raw.digest : ''
@@ -454,7 +455,7 @@ export async function buildManualInstallInstructions(
   }
 
   const tag = `v${version}`
-  const filename = `server-ops-agent-linux-${version}.tgz`
+  const filename = LINUX_RELEASE_ASSET_NAME
   const grantAdmin = options.grantAdmin ?? true
   const lines: string[] = []
 

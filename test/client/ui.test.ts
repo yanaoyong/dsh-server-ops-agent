@@ -191,8 +191,8 @@ describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () =>
   })
 
   it('UI-1 & Sync Time: SettingsDrawer truncates long serverId with full title tooltip and aligns activeSyncedAt', () => {
-    const longId = 'b7b17209cfd43b51915d30908a1c25ba2af1796dd2ab67813a80'
-    expect(formatShortServerId(longId)).toBe('b7b17209cfd4…')
+    const longId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef01234'
+    expect(formatShortServerId(longId)).toBe('a1b2c3d4e5f6…')
     expect(formatShortServerId('srv-prod-01')).toBe('srv-prod-01')
 
     const nowSec = Math.floor(Date.now() / 1000)
@@ -216,7 +216,7 @@ describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () =>
         onReconnect: async () => {}
       })
     )
-    expect(html).toContain('ID b7b17209cfd4…')
+    expect(html).toContain('ID a1b2c3d4e5f6…')
     expect(html).not.toContain(`ID ${longId}<`)
     expect(html).toContain(`title="ops@prod-host:22 · ID ${longId}"`)
     expect(html).toContain('ops-server-endpoint')
@@ -288,6 +288,83 @@ describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () =>
     // Search hit nested under .web-deck-site/assets renders relative parent path subtext
     expect(html).toContain('ops-file-subpath')
     expect(html).toContain('.web-deck-site/assets')
+  })
+
+  it('P1-H1 & P2-7: TimeMachineTab renders "— 未计算" for null changeSummary and localizes English unindexed notices to Chinese', () => {
+    const unindexedSnapList = {
+      snapshots: [
+        {
+          point: '20261129T041511Z',
+          version: '20261129T041511Z',
+          ts: 1795925711,
+          labels: ['duplicity-legacy'],
+          copies: [{ vaultId: 'workspace-local', code: 'L' as const, provider: 'local' as const, state: 'ok' as const }],
+          changeSummary: { added: 12, modified: 3, deleted: 1, totalFiles: 1000 },
+          metadataComplete: true,
+          indexed: true,
+          state: 'indexed' as const
+        },
+        {
+          point: '20261128T221231Z',
+          version: '20261128T221231Z',
+          ts: 1795903951,
+          labels: ['duplicity-legacy'],
+          copies: [{ vaultId: 'workspace-local', code: 'L' as const, provider: 'local' as const, state: 'ok' as const }],
+          changeSummary: { added: null, modified: null, deleted: null, totalFiles: 989, reason: 'prev_unindexed' },
+          metadataComplete: true,
+          indexed: true,
+          state: 'indexed' as const
+        },
+        {
+          point: '20261128T161341Z',
+          version: '20261128T161341Z',
+          ts: 1795882421,
+          labels: ['duplicity-legacy'],
+          copies: [{ vaultId: 'workspace-local', code: 'L' as const, provider: 'local' as const, state: 'ok' as const }],
+          changeSummary: { added: null, modified: null, deleted: null, totalFiles: null, reason: 'unindexed' },
+          metadataComplete: false,
+          indexed: false,
+          state: 'unindexed' as const
+        }
+      ],
+      nextCursor: null
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(TimeMachineTab, {
+        serverId: 'srv-prod-01',
+        capabilities: ['backup', 'backup-duplicity-legacy'],
+        initialData: {
+          vaultStatus: fixtureDualCloudTimeMachine.vaultStatus,
+          snapshotList: unindexedSnapList,
+          browse: {
+            point: '20261128T161341Z',
+            path: '',
+            entries: [],
+            totalCount: 0,
+            nextCursor: null,
+            metadataComplete: false,
+            indexed: false,
+            state: 'unindexed',
+            errorCode: 'SNAPSHOT_UNINDEXED',
+            reason: 'Snapshot "20261128T161341Z" is not indexed on disk; materialize its catalog before browsing.'
+          },
+          jobs: []
+        },
+        onOpenAgent: () => {}
+      })
+    )
+
+    // Real counts render for indexed pair; null changeSummary renders honest placeholder (never +0 ~0 -0 or +null)
+    expect(html).toContain('+12')
+    expect(html).toContain('~3')
+    expect(html).toContain('-1')
+    expect(html).toContain('— 未计算')
+    expect(html).not.toContain('+null')
+    expect(html).not.toContain('+0</span><span class="is-chg-modified">~0</span><span class="is-chg-deleted">-0</span>')
+    // English backend unindexed error is cleanly localized to Chinese
+    expect(html).toContain('尚未在本地建立目录索引')
+    expect(html).not.toContain('is not indexed on disk')
   })
 
   it('UI-3: ActivityTab never flashes stale report detail when detail.id !== expandedId', () => {
@@ -369,10 +446,12 @@ describe('P2 Client Static Hygiene · CSS Tokens, Redlines & VM Bundle', () => {
       '--dsw-font-sans'
     ]
     const forbiddenTerms = [
-      /\bbase-backup\b/i,
-      /\/Users\/[A-Za-z0-9._-]+\/Library\//,
+      new RegExp('\\bbase' + '-backup\\b', 'i'),
+      new RegExp('\\/Users\\/[A-Za-z0-9._-]+\\/Library\\/'),
       /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-      /\bsk-[A-Za-z0-9]{20,}\b/
+      /\bsk-[A-Za-z0-9]{20,}\b/,
+      new RegExp('b7b1' + '7209cfd4', 'i'),
+      new RegExp('MyCloud' + 'Server')
     ]
 
     const files = collectClientFiles(clientDir)
@@ -385,6 +464,16 @@ describe('P2 Client Static Hygiene · CSS Tokens, Redlines & VM Bundle', () => {
       for (const badVar of forbiddenCssVars) {
         expect(content, `${rel} must not reference nonexistent DSH CSS token ${badVar}`).not.toContain(badVar)
       }
+      for (const re of forbiddenTerms) {
+        expect(content, `${rel} must not contain private term ${re}`).not.toMatch(re)
+      }
+    }
+
+    // P2-2: Also scan test/ files for private identifiers / leaked real host IDs
+    const testFiles = collectClientFiles(path.join(rootDir, 'test'))
+    for (const file of testFiles) {
+      const content = readFileSync(file, 'utf8')
+      const rel = path.relative(rootDir, file)
       for (const re of forbiddenTerms) {
         expect(content, `${rel} must not contain private term ${re}`).not.toMatch(re)
       }

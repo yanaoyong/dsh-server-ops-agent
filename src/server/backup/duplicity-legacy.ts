@@ -19,6 +19,7 @@ import {
   type ExportedSnapshotsFile,
   type ExportedVaultStatus,
   findSnapshotDbPath,
+  normalizeSnapshotChangeSummary,
   readJsonIfExists,
   resolveVaultCatalogDir,
   type RestoreTargetVerification,
@@ -143,13 +144,24 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
   listSnapshots(req: SnapshotListRequest = {}): SnapshotListResponse {
     const limit = Math.min(200, Math.max(1, req.limit ?? 50))
     const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
-    const sorted = [...this.readSnapshotsFile().snapshots].sort((a, b) => b.ts - a.ts)
-    const page = sorted.slice(offset, offset + limit).map((snap) => {
-      const hasDb = Boolean(findSnapshotDbPath(this.catalogDir, snap))
+    const sorted = [...this.readSnapshotsFile().snapshots].sort(
+      (a, b) => b.ts - a.ts || b.point.localeCompare(a.point)
+    )
+    const hasDbFlags = sorted.map((snap) => Boolean(findSnapshotDbPath(this.catalogDir, snap)))
+    const page = sorted.slice(offset, offset + limit).map((snap, relIdx) => {
+      const idx = offset + relIdx
+      const hasDb = hasDbFlags[idx]
+      const isOldest = idx === sorted.length - 1
+      const prevHasDb = !isOldest && hasDbFlags[idx + 1]
       return {
         ...snap,
         indexed: hasDb,
-        state: hasDb ? ('indexed' as const) : ('unindexed' as const)
+        state: hasDb ? ('indexed' as const) : ('unindexed' as const),
+        changeSummary: normalizeSnapshotChangeSummary(snap.changeSummary, {
+          hasDb,
+          prevHasDb,
+          isOldest
+        })
       }
     })
     const nextCursor = offset + page.length < sorted.length ? String(offset + page.length) : null

@@ -1,4 +1,4 @@
-# DSH 服务器运维 Agent (`v0.4.0-beta.3`)
+# DSH 服务器运维 Agent (`v0.4.0-beta.4`)
 
 面向 DeepSeek Harness（DSH）的 Linux 运维、备份时间机器与原生运维会话插件。通过既有 SSH 连接直连服务器上的低权限守护进程，**零公网监听端口、桌面端零常驻后台**，在 DSH 内提供统一的监控总览、时间机器恢复与绑定主机的原生运维 Agent 工作区。
 
@@ -62,7 +62,7 @@
    `https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json`
 3. **GitHub Release 离线包与服务端包**：
    从 [GitHub Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载同版本产物并对照 `SHA256SUMS` 校验：
-   - DSH 插件离线包：`dsh-server-ops-agent-0.4.0-beta.3.tgz`
+   - DSH 插件离线包：`dsh-server-ops-agent-0.4.0-beta.4.tgz`
    - Linux 服务端离线包：`linux-release.tgz`
    - 校验清单：`SHA256SUMS`
 
@@ -84,7 +84,7 @@ corepack pnpm run pack:linux
 corepack pnpm test
 npm pack
 cp generated/linux-release.tgz linux-release.tgz
-shasum -a 256 dsh-server-ops-agent-0.4.0-beta.3.tgz linux-release.tgz > SHA256SUMS
+shasum -a 256 dsh-server-ops-agent-0.4.0-beta.4.tgz linux-release.tgz > SHA256SUMS
 ```
 
 `corepack pnpm run pack:linux` 会生成小于 1 MiB 的零依赖 Linux 服务端发行包并内置到 DSH 插件中；发布时将该 Linux 包、插件 `.tgz` 与 `SHA256SUMS` 同步上传至 GitHub Release，并将插件包发布至 npm `beta` 标签。

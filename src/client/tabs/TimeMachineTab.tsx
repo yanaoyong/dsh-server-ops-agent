@@ -72,6 +72,38 @@ function changeLabel(change?: string): string {
   }
 }
 
+export function formatChangeSummaryReason(reason?: string | null): string {
+  switch (reason) {
+    case 'unindexed':
+      return '该快照尚未建立本地目录索引，暂无法计算变更数量'
+    case 'prev_unindexed':
+      return '前一个相邻快照未建立索引，暂无法计算相对变更数量'
+    case 'oldest_snapshot':
+      return '当前为最早快照，无更早基线可对比'
+    default:
+      return '变更数量暂未计算'
+  }
+}
+
+export function formatUnindexedNotice(options: {
+  isDiff: boolean
+  errorCode?: string
+  reason?: string
+}): string {
+  const { isDiff, errorCode, reason } = options
+  if (isDiff || errorCode === 'COMPARE_SNAPSHOT_UNINDEXED') {
+    return '当前快照或上一相邻快照尚未在本地建立目录索引，暂无法直接对比差异。'
+  }
+  if (
+    errorCode === 'SNAPSHOT_UNINDEXED' ||
+    !reason ||
+    /not indexed on disk|materialize/i.test(reason)
+  ) {
+    return '该历史快照尚未在本地建立目录索引，暂无法直接浏览文件列表。请切换至已索引快照，或在服务器端按需建立该快照索引后再查看。'
+  }
+  return reason
+}
+
 export function TimeMachineTab({
   serverId,
   capabilities,
@@ -303,9 +335,11 @@ export function TimeMachineTab({
       diffQuery.data?.indexed === false ||
       diffQuery.data?.state === 'unindexed' ||
       diffQuery.data?.state === 'unavailable')
-  const unindexedReason =
-    (isDiffUnindexed ? diffQuery.data?.reason : browseQuery.data?.reason) ??
-    '该历史快照尚未在本地物化目录索引，无法直接浏览或对比差异。'
+  const unindexedReason = formatUnindexedNotice({
+    isDiff: Boolean(isDiffUnindexed),
+    errorCode: isDiffUnindexed ? diffQuery.data?.errorCode : browseQuery.data?.errorCode,
+    reason: isDiffUnindexed ? diffQuery.data?.reason : browseQuery.data?.reason
+  })
 
   const metadataComplete = onlyChanged
     ? diffQuery.data?.metadataComplete ?? true
@@ -620,9 +654,22 @@ export function TimeMachineTab({
                           </div>
                           {snap.changeSummary && (
                             <div className="ops-snap-changes ops-tabular">
-                              <span className="is-chg-added">+{snap.changeSummary.added}</span>
-                              <span className="is-chg-modified">~{snap.changeSummary.modified}</span>
-                              <span className="is-chg-deleted">-{snap.changeSummary.deleted}</span>
+                              {typeof snap.changeSummary.added === 'number' &&
+                              typeof snap.changeSummary.modified === 'number' &&
+                              typeof snap.changeSummary.deleted === 'number' ? (
+                                <>
+                                  <span className="is-chg-added">+{snap.changeSummary.added}</span>
+                                  <span className="is-chg-modified">~{snap.changeSummary.modified}</span>
+                                  <span className="is-chg-deleted">-{snap.changeSummary.deleted}</span>
+                                </>
+                              ) : (
+                                <span
+                                  className="ops-caption"
+                                  title={formatChangeSummaryReason(snap.changeSummary.reason)}
+                                >
+                                  — 未计算
+                                </span>
+                              )}
                             </div>
                           )}
                         </button>

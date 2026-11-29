@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 1 as const
 export const PACKAGE_NAME = 'dsh-server-ops-agent' as const
-export const PACKAGE_VERSION = '0.4.0-beta.3' as const
+export const PACKAGE_VERSION = '0.4.0-beta.4' as const
 
 export const MAX_REQUEST_BYTES = 1024 * 1024
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -480,11 +480,18 @@ export interface SnapshotCopyPresence {
   verifiedAt?: number | null
 }
 
+export type SnapshotChangeSummaryReason =
+  | 'unindexed'
+  | 'prev_unindexed'
+  | 'oldest_snapshot'
+  | (string & {})
+
 export interface SnapshotChangeSummary {
-  added: number
-  modified: number
-  deleted: number
-  totalFiles?: number
+  added: number | null
+  modified: number | null
+  deleted: number | null
+  totalFiles?: number | null
+  reason?: SnapshotChangeSummaryReason
 }
 
 export interface SnapshotSummary {

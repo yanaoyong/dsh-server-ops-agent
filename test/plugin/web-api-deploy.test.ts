@@ -14,7 +14,13 @@ import {
   type ConnectionStoreState,
   type StorageBackendLike
 } from '../../src/plugin/connections.js'
-import { deployInstall, deployProbe, deployStatus } from '../../src/plugin/deployment.js'
+import {
+  buildManualInstallInstructions,
+  deployInstall,
+  deployProbe,
+  deployStatus,
+  LINUX_RELEASE_ASSET_NAME
+} from '../../src/plugin/deployment.js'
 import {
   createApiHandler,
   type ApiRequestLike,
@@ -346,6 +352,18 @@ describe('Deployment engine (probe, install + reconnect, status)', () => {
       jobRunnerReady: true,
       serverId: fixtureHealthy.serviceInfo.serverId
     })
+  })
+
+  it('P2-1: buildManualInstallInstructions references exact pack:linux / Release asset filename', async () => {
+    const shaLine = (await fs.readFile(path.resolve('generated/linux-release.sha256'), 'utf8')).trim()
+    const packedAssetName = shaLine.split(/\s+/).pop()
+    expect(packedAssetName).toBe(LINUX_RELEASE_ASSET_NAME)
+    expect(packedAssetName).toBe('linux-release.tgz')
+
+    const manual = await buildManualInstallInstructions({ user: 'opsadmin' })
+    expect(manual.instructions).toContain(` ${packedAssetName}`)
+    expect(manual.instructions).toContain(`tar -xzf ${packedAssetName}`)
+    expect(manual.instructions).not.toContain('server-ops-agent-linux-')
   })
 })
 

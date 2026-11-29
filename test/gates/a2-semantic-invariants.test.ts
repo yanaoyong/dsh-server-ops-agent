@@ -16,6 +16,7 @@ import {
   browseCatalogSqlite,
   diffCatalogSnapshots
 } from '../../src/server/backup/index.js'
+import { JobManager } from '../../src/server/jobs.js'
 import { ServerLedger } from '../../src/server/ledger.js'
 import {
   assertBackupHonesty,
@@ -637,6 +638,57 @@ describe('Gate A2 · Semantic Invariants (Oracle) on Adversarial Dirty Data', ()
         React.createElement(OpsApp, { initialFixture: n1Fixture, initialTab: tab })
       )
       expect(html).toContain('dsh-ops-root')
+    }
+  })
+
+  it('P2-3 / INV-compat: legacy v0.4.0-beta.2 job receipt without schemaVersion parses cleanly via job.status and job.list', () => {
+    const receiptPath = path.join(n1FixtureDir, 'job-receipt.v0.4.0-beta.2.json')
+    const rawText = readFileSync(receiptPath, 'utf8')
+    const parsedRaw = JSON.parse(rawText) as Record<string, unknown>
+    expect(Object.hasOwn(parsedRaw, 'schemaVersion')).toBe(false)
+
+    const tmp = makeTempDir('dsh-gate-a2-n1-receipt-')
+    const jobsDir = path.join(tmp, 'jobs')
+    const resultsDir = path.join(tmp, 'results')
+    const restoresDir = path.join(tmp, 'restores')
+    const catalogRoot = path.join(tmp, 'catalog')
+    mkdirSync(jobsDir, { recursive: true })
+    mkdirSync(resultsDir, { recursive: true })
+    mkdirSync(restoresDir, { recursive: true })
+    mkdirSync(catalogRoot, { recursive: true })
+    writeFileSync(path.join(resultsDir, 'job-restore-20261129-01.json'), rawText, 'utf8')
+
+    const ledger = new ServerLedger(path.join(tmp, 'state'))
+    try {
+      const backupManager = new BackupCatalogManager([], catalogRoot)
+      const jobManager = new JobManager({
+        jobsDir,
+        resultsDir,
+        restoreRoot: restoresDir,
+        ledger,
+        backupManager
+      })
+
+      const status = jobManager.getJobStatus('job-restore-20261129-01')
+      expect(status).not.toBeNull()
+      expect(status).toMatchObject({
+        jobId: 'job-restore-20261129-01',
+        kind: 'restore',
+        state: 'done',
+        createdAt: 1764374100,
+        startedAt: 1764374102,
+        finishedAt: 1764374115,
+        result: {
+          vaultId: 'workspace-local',
+          point: '20261128T220000Z',
+          overwriteOriginal: false
+        }
+      })
+
+      const listed = jobManager.listJobs({ limit: 10 })
+      expect(listed.jobs.some((j) => j.jobId === 'job-restore-20261129-01' && j.state === 'done')).toBe(true)
+    } finally {
+      ledger.close()
     }
   })
 
