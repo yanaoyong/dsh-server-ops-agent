@@ -43,22 +43,32 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
 
       const GiB = 1024 ** 3
       const baseTs = 1764374400
-      // 12h ago: 40 GiB available; now: 38 GiB available => +4 GiB/24h growth => 9.5 days left
-      ledger.observe(id.hostId, 'disk:/data', 'ok', { usedPct: 60, availBytes: 40 * GiB }, baseTs - 12 * 3600, {
-        source: 'mac-import'
-      })
-      ledger.observe(id.hostId, 'disk:/data', 'ok', { usedPct: 62, availBytes: 38 * GiB }, baseTs, {
-        source: 'local'
-      })
+      // Continuous 24h steady growth: 42 GiB -> 38 GiB available => +4 GiB/24h => 9.5 days left
+      for (let h = 24; h >= 0; h--) {
+        const ts = baseTs - h * 3600
+        const availBytes = Math.round((38 + (4 * h) / 24) * GiB)
+        ledger.observe(id.hostId, 'disk:/data', 'ok', { usedPct: 62 - h * 0.1, availBytes }, ts, {
+          source: h > 0 ? 'mac-import' : 'local'
+        })
+      }
 
       const delta = ledger.computeMountDelta24h(id.hostId, '/data', baseTs)
       expect(delta.delta24hBytes).toBe(4 * GiB)
       expect(delta.estimatedDaysLeft).toBe(9.5)
 
-      // Check honest gap detection in resource-history
+      // Sparse 2-point series on /var checks honest gap detection & refuses blind extrapolation
+      ledger.observe(id.hostId, 'disk:/var', 'ok', { usedPct: 60, availBytes: 40 * GiB }, baseTs - 12 * 3600, {
+        source: 'mac-import'
+      })
+      ledger.observe(id.hostId, 'disk:/var', 'ok', { usedPct: 62, availBytes: 38 * GiB }, baseTs, {
+        source: 'local'
+      })
+      const sparseDelta = ledger.computeMountDelta24h(id.hostId, '/var', baseTs)
+      expect(sparseDelta.estimatedDaysLeft).toBeNull()
+
       const hist = ledger.queryResourceHistory(
         id.hostId,
-        { resource: 'mount:/data', range: '24h' },
+        { resource: 'mount:/var', range: '24h' },
         60,
         baseTs
       )

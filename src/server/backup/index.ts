@@ -95,6 +95,31 @@ export class BackupCatalogManager {
     }
 
     const vaults: VaultDescriptor[] = this.adapters.map((a) => a.getDescriptor(nowTs))
+    const seenIds = new Set(vaults.map((v) => v.id))
+    const seenRemoteCodes = new Set(vaults.filter((v) => v.role === 'remote').map((v) => v.code))
+    const cloudCopies: BackupCopySummary[] = []
+
+    for (const adapter of this.adapters) {
+      const derived = adapter.getDerivedRemoteVaults?.(nowTs) ?? []
+      for (const rv of derived) {
+        if (!cloudCopies.some((c) => c.vaultId === rv.id || c.code === rv.code)) {
+          cloudCopies.push({
+            vaultId: rv.id,
+            code: rv.code,
+            label: rv.label,
+            provider: rv.provider,
+            status: rv.status,
+            lastSuccessAt: rv.lastSuccessAt
+          })
+        }
+        if (!seenIds.has(rv.id) && !seenRemoteCodes.has(rv.code)) {
+          seenIds.add(rv.id)
+          seenRemoteCodes.add(rv.code)
+          vaults.push(rv)
+        }
+      }
+    }
+
     const primaryEngine = this.getPrimaryEngine()
     const emergencyRecovery = this.buildEmergencyGuide(primaryEngine)
 
@@ -102,6 +127,7 @@ export class BackupCatalogManager {
       enabled: true,
       primaryEngine,
       vaults,
+      ...(cloudCopies.length > 0 ? { cloudCopies } : {}),
       emergencyRecovery
     }
   }

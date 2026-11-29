@@ -3,6 +3,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { VaultProfileConfig } from '../../shared/profile.js'
 import type {
+  BackupCopySummary,
   BackupEngine,
   BrowseEntry,
   BrowseRequest,
@@ -26,7 +27,19 @@ import {
   validateRelativePath
 } from '../../shared/protocol.js'
 
+export interface ExportedRemoteCopyStatus {
+  vaultId: string
+  code: 'L' | 'B' | 'G' | 'R'
+  label?: string
+  provider: VaultProvider
+  status: HealthState
+  lastSuccessAt: number | null
+  lastAttemptAt?: number | null
+  snapshotCount?: number
+}
+
 export interface ExportedVaultStatus {
+  schemaVersion?: number
   vaultId: string
   engine: BackupEngine
   status?: HealthState
@@ -35,6 +48,7 @@ export interface ExportedVaultStatus {
   lastError?: string
   snapshotCount?: number
   repoSizeBytes?: number | null
+  remoteCopies?: ExportedRemoteCopyStatus[]
   locatorHint?: string
   encrypted?: boolean
   resticVersion?: string
@@ -43,6 +57,7 @@ export interface ExportedVaultStatus {
 }
 
 export interface ExportedSnapshotsFile {
+  schemaVersion?: number
   vaultId?: string
   engine?: BackupEngine
   exportedAt?: number
@@ -65,6 +80,7 @@ export interface BackupReadAdapter {
   readonly vault: VaultProfileConfig
   readonly catalogDir: string
   getDescriptor(nowTs: number): VaultDescriptor
+  getDerivedRemoteVaults?(nowTs: number): VaultDescriptor[]
   getLocatorHint(): string
   listSnapshots(req?: SnapshotListRequest): SnapshotListResponse
   browse(req: BrowseRequest): BrowseResponse
@@ -109,6 +125,8 @@ export function normalizeEntryKind(raw: string): EntryKind {
   }
 }
 
+export type CatalogSchemaKind = 'dict' | 'normalized' | 'legacy-blob'
+
 interface CatalogRow {
   parent: string
   name: string
@@ -128,86 +146,87 @@ function decodeText(val: unknown): string {
   return String(val ?? '')
 }
 
-function openReadOnlyCatalog(dbPath: string): { db: DatabaseSync; hasNormalizedColumns: boolean } {
-  const db = new DatabaseSync(dbPath, { readOnly: true })
-  const cols = db.prepare("SELECT name FROM pragma_table_info('files')").all() as Array<{ name: string }>
-  const colSet = new Set(cols.map((c) => c.name))
-  const hasNormalizedColumns = colSet.has('path') && colSet.has('size') && colSet.has('mtime')
-  return { db, hasNormalizedColumns }
+function joinRelPath(parent: string, name: string): string {
+  return parent ? `${parent}/${name}` : name
 }
 
-function loadAllRowsMap(dbPath: string, pathPrefix = ''): Map<string, CatalogRow> {
+function splitParentName(relPath: string): { parent: string; name: string } {
+  const idx = relPath.lastIndexOf('/')
+  if (idx === -1) return { parent: '', name: relPath }
+  return { parent: relPath.slice(0, idx), name: relPath.slice(idx + 1) }
+}
+
+/**
+ * Returns [lowerBound, upperBound] for exact UTF-8 byte-range index seeks matching
+ * `col LIKE prefix || '/%'` (since '/' is 0x2F and '0' is 0x30).
+ */
+function slashPrefixRange(prefix: string): [string, string] {
+  return [`${prefix}/`, `${prefix}0`]
+}
+
+export function detectCatalogSchema(db: DatabaseSync, alias = 'main'): CatalogSchemaKind {
+  const safeAlias = alias === 'main' || alias === 'before_db' || alias === 'after_db' ? alias : 'main'
+  const tables = db
+    .prepare(`SELECT name FROM ${safeAlias}.sqlite_master WHERE type='table'`)
+    .all() as Array<{ name: string }>
+  const tableSet = new Set(tables.map((t) => t.name))
+  if (!tableSet.has('files')) {
+    return 'legacy-blob'
+  }
+  const cols = db
+    .prepare(`SELECT name FROM ${safeAlias}.pragma_table_info('files')`)
+    .all() as Array<{ name: string }>
+  const colSet = new Set(cols.map((c) => c.name))
+  if (tableSet.has('parents') && colSet.has('parent_id')) {
+    return 'dict'
+  }
+  if (colSet.has('path') && colSet.has('size') && colSet.has('mtime')) {
+    return 'normalized'
+  }
+  return 'legacy-blob'
+}
+
+function openReadOnlyCatalog(dbPath: string): { db: DatabaseSync; schema: CatalogSchemaKind } {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const schema = detectCatalogSchema(db, 'main')
+  return { db, schema }
+}
+
+function sqlNormKind(colExpr: string): string {
+  return `(CASE lower(${colExpr}) WHEN 'reg' THEN 'file' WHEN 'file' THEN 'file' WHEN 'dir' THEN 'dir' WHEN 'directory' THEN 'dir' WHEN 'sym' THEN 'symlink' WHEN 'symlink' THEN 'symlink' ELSE 'other' END)`
+}
+
+function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, CatalogRow> {
   const map = new Map<string, CatalogRow>()
   if (!existsSync(dbPath)) return map
-  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  const { db, schema } = openReadOnlyCatalog(dbPath)
   try {
-    if (hasNormalizedColumns) {
-      let rows: Array<{
-        parent: unknown
+    if (schema === 'dict') {
+      const parentRow = db
+        .prepare('SELECT id FROM parents WHERE path = ? LIMIT 1')
+        .get(dirPath) as { id: number } | undefined
+      if (!parentRow) return map
+      const rows = db
+        .prepare('SELECT name, kind, size, mtime FROM files WHERE parent_id = ?')
+        .all(parentRow.id) as Array<{
         name: unknown
-        path: unknown
         kind: unknown
         size: unknown
         mtime: unknown
       }>
-      if (pathPrefix) {
-        const escaped = escapeLike(pathPrefix)
-        rows = db
-          .prepare(
-            "SELECT parent, name, path, kind, size, mtime FROM files WHERE path = ? OR path LIKE ? ESCAPE '\\' ORDER BY path ASC"
-          )
-          .all(pathPrefix, `${escaped}/%`) as typeof rows
-      } else {
-        rows = db
-          .prepare('SELECT parent, name, path, kind, size, mtime FROM files ORDER BY path ASC')
-          .all() as typeof rows
-      }
       for (const r of rows) {
-        const p = decodeText(r.path)
+        const name = decodeText(r.name)
+        const p = joinRelPath(dirPath, name)
         map.set(p, {
-          parent: decodeText(r.parent),
-          name: decodeText(r.name),
+          parent: dirPath,
+          name,
           path: p,
           kind: normalizeEntryKind(decodeText(r.kind)),
           size: typeof r.size === 'number' ? r.size : null,
           mtime: typeof r.mtime === 'number' ? r.mtime : null
         })
       }
-    } else {
-      const rows = db.prepare('SELECT parent, name, kind FROM files').all() as Array<{
-        parent: unknown
-        name: unknown
-        kind: unknown
-      }>
-      for (const r of rows) {
-        const parent = decodeText(r.parent)
-        const name = decodeText(r.name)
-        const fullPath = parent ? `${parent}/${name}` : name
-        if (pathPrefix && fullPath !== pathPrefix && !fullPath.startsWith(`${pathPrefix}/`)) {
-          continue
-        }
-        map.set(fullPath, {
-          parent,
-          name,
-          path: fullPath,
-          kind: normalizeEntryKind(decodeText(r.kind)),
-          size: null,
-          mtime: null
-        })
-      }
-    }
-  } finally {
-    db.close()
-  }
-  return map
-}
-
-function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, CatalogRow> {
-  const map = new Map<string, CatalogRow>()
-  if (!existsSync(dbPath)) return map
-  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
-  try {
-    if (hasNormalizedColumns) {
+    } else if (schema === 'normalized') {
       const rows = db
         .prepare('SELECT parent, name, path, kind, size, mtime FROM files WHERE parent = ?')
         .all(dirPath) as Array<{
@@ -230,10 +249,9 @@ function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, Cat
         })
       }
     } else {
-      const parentParam = dirPath
       const rows = db
         .prepare('SELECT parent, name, kind FROM files WHERE parent = ? OR parent = CAST(? AS BLOB)')
-        .all(parentParam, Buffer.from(parentParam, 'utf8')) as Array<{
+        .all(dirPath, Buffer.from(dirPath, 'utf8')) as Array<{
         parent: unknown
         name: unknown
         kind: unknown
@@ -241,7 +259,7 @@ function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, Cat
       for (const r of rows) {
         const parent = decodeText(r.parent)
         const name = decodeText(r.name)
-        const fullPath = parent ? `${parent}/${name}` : name
+        const fullPath = joinRelPath(parent, name)
         map.set(fullPath, {
           parent,
           name,
@@ -261,10 +279,53 @@ function loadDirectChildrenMap(dbPath: string, dirPath: string): Map<string, Cat
 function loadMatchingRowsMap(dbPath: string, dirPath: string, query: string): Map<string, CatalogRow> {
   const map = new Map<string, CatalogRow>()
   if (!existsSync(dbPath)) return map
-  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  const { db, schema } = openReadOnlyCatalog(dbPath)
   try {
-    if (hasNormalizedColumns) {
-      const pattern = `%${escapeLike(query.toLowerCase())}%`
+    const pattern = `%${escapeLike(query.toLowerCase())}%`
+    if (schema === 'dict') {
+      const fullExpr = "CASE WHEN p.path = '' THEN f.name ELSE p.path || '/' || f.name END"
+      let rows: Array<{
+        parent: unknown
+        name: unknown
+        kind: unknown
+        size: unknown
+        mtime: unknown
+      }>
+      if (dirPath) {
+        const [lo, hi] = slashPrefixRange(dirPath)
+        rows = db
+          .prepare(
+            `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
+             FROM files f
+             JOIN parents p ON p.id = f.parent_id
+             WHERE (p.path = ? OR (p.path >= ? AND p.path < ?))
+               AND lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+          )
+          .all(dirPath, lo, hi, pattern) as typeof rows
+      } else {
+        rows = db
+          .prepare(
+            `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
+             FROM files f
+             JOIN parents p ON p.id = f.parent_id
+             WHERE lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+          )
+          .all(pattern) as typeof rows
+      }
+      for (const r of rows) {
+        const parent = decodeText(r.parent)
+        const name = decodeText(r.name)
+        const p = joinRelPath(parent, name)
+        map.set(p, {
+          parent,
+          name,
+          path: p,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: typeof r.size === 'number' ? r.size : null,
+          mtime: typeof r.mtime === 'number' ? r.mtime : null
+        })
+      }
+    } else if (schema === 'normalized') {
       const rows = (
         dirPath
           ? db
@@ -300,7 +361,29 @@ function loadMatchingRowsMap(dbPath: string, dirPath: string, query: string): Ma
         })
       }
     } else {
-      return loadAllRowsMap(dbPath, dirPath)
+      const qLower = query.toLowerCase()
+      const rows = db.prepare('SELECT parent, name, kind FROM files').all() as Array<{
+        parent: unknown
+        name: unknown
+        kind: unknown
+      }>
+      for (const r of rows) {
+        const parent = decodeText(r.parent)
+        const name = decodeText(r.name)
+        const fullPath = joinRelPath(parent, name)
+        if (dirPath && fullPath !== dirPath && !fullPath.startsWith(`${dirPath}/`)) {
+          continue
+        }
+        if (!fullPath.toLowerCase().includes(qLower)) continue
+        map.set(fullPath, {
+          parent,
+          name,
+          path: fullPath,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: null,
+          mtime: null
+        })
+      }
     }
   } finally {
     db.close()
@@ -322,8 +405,8 @@ export function findSnapshotDbPath(catalogDir: string, snapshot: SnapshotSummary
 }
 
 /**
- * Shared SQLite keyless catalog browser supporting LIKE search, 200-row pagination,
- * and `onlyChanged` comparison against a prior snapshot.
+ * Shared SQLite keyless catalog browser supporting dict, N-1 normalized, and legacy-blob schemas,
+ * LIKE search, 200-row indexed pagination, explicit unindexed honesty, and `onlyChanged` diffing.
  */
 export function browseCatalogSqlite(options: {
   catalogDir: string
@@ -348,6 +431,10 @@ export function browseCatalogSqlite(options: {
       totalCount: 0,
       nextCursor: null,
       metadataComplete: false,
+      indexed: false,
+      state: 'unindexed',
+      errorCode: 'SNAPSHOT_UNINDEXED',
+      reason: `Snapshot "${snapshot.point}" is not indexed on disk; materialize its catalog before browsing.`,
       ...(approximate !== undefined ? { approximate } : {})
     }
   }
@@ -355,106 +442,191 @@ export function browseCatalogSqlite(options: {
   let prevMap: Map<string, CatalogRow> | null = null
   if (compareSnapshot) {
     const prevPath = findSnapshotDbPath(catalogDir, compareSnapshot)
-    if (prevPath) {
+    if (!prevPath) {
+      if (onlyChanged) {
+        return {
+          point: snapshot.point,
+          path: dirPath,
+          entries: [],
+          totalCount: 0,
+          nextCursor: null,
+          metadataComplete: false,
+          indexed: false,
+          state: 'unindexed',
+          errorCode: 'COMPARE_SNAPSHOT_UNINDEXED',
+          reason: `Comparison snapshot "${compareSnapshot.point}" is not indexed on disk; cannot compute onlyChanged diff.`,
+          ...(approximate !== undefined ? { approximate } : {})
+        }
+      }
+    } else {
       prevMap = query
         ? loadMatchingRowsMap(prevPath, dirPath, query)
         : loadDirectChildrenMap(prevPath, dirPath)
     }
   }
 
-  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  const { db, schema } = openReadOnlyCatalog(dbPath)
   try {
-    let candidates: CatalogRow[] = []
-    if (hasNormalizedColumns) {
-      if (query) {
-        const pattern = `%${escapeLike(query.toLowerCase())}%`
-        let rows: Array<{
-          parent: unknown
+    const hasMetadataCols = schema === 'dict' || schema === 'normalized'
+
+    // Fast SQL-paginated path when not filtering by onlyChanged
+    if (!onlyChanged && schema === 'dict') {
+      if (!query) {
+        const parentRow = db
+          .prepare('SELECT id FROM parents WHERE path = ? LIMIT 1')
+          .get(dirPath) as { id: number } | undefined
+        if (!parentRow) {
+          return {
+            point: snapshot.point,
+            path: dirPath,
+            entries: [],
+            totalCount: 0,
+            nextCursor: null,
+            metadataComplete: snapshot.metadataComplete,
+            indexed: true,
+            state: 'indexed',
+            ...(approximate !== undefined ? { approximate } : {})
+          }
+        }
+        const countRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM files WHERE parent_id = ?')
+          .get(parentRow.id) as { cnt: number }
+        const rows = db
+          .prepare(
+            `SELECT name, kind, size, mtime FROM files
+             WHERE parent_id = ?
+             ORDER BY (kind = 'dir') DESC, name ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(parentRow.id, limit, offset) as Array<{
           name: unknown
-          path: unknown
           kind: unknown
           size: unknown
           mtime: unknown
         }>
-        if (dirPath) {
-          const prefixPattern = `${escapeLike(dirPath)}/%`
-          rows = db
-            .prepare(
-              `SELECT parent, name, path, kind, size, mtime FROM files
-               WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
-                 AND lower(path) LIKE ? ESCAPE '\\'
-               ORDER BY (kind = 'dir') DESC, path ASC`
-            )
-            .all(dirPath, prefixPattern, pattern) as typeof rows
-        } else {
-          rows = db
-            .prepare(
-              `SELECT parent, name, path, kind, size, mtime FROM files
-               WHERE lower(path) LIKE ? ESCAPE '\\'
-               ORDER BY (kind = 'dir') DESC, path ASC`
-            )
-            .all(pattern) as typeof rows
-        }
-        candidates = rows.map((r) => ({
-          parent: decodeText(r.parent),
-          name: decodeText(r.name),
-          path: decodeText(r.path),
-          kind: normalizeEntryKind(decodeText(r.kind)),
-          size: typeof r.size === 'number' ? r.size : null,
-          mtime: typeof r.mtime === 'number' ? r.mtime : null
-        }))
-      } else {
-        // Fast indexed directory listing when not filtering by onlyChanged
-        if (!onlyChanged) {
-          const countRow = db
-            .prepare('SELECT COUNT(*) AS cnt FROM files WHERE parent = ?')
-            .get(dirPath) as { cnt: number }
-          const rows = db
-            .prepare(
-              `SELECT parent, name, path, kind, size, mtime FROM files
-               WHERE parent = ?
-               ORDER BY (kind = 'dir') DESC, name ASC
-               LIMIT ? OFFSET ?`
-            )
-            .all(dirPath, limit, offset) as Array<{
-            parent: unknown
-            name: unknown
-            path: unknown
-            kind: unknown
-            size: unknown
-            mtime: unknown
-          }>
-          const entries: BrowseEntry[] = rows.map((r) => {
-            const p = decodeText(r.path)
-            const cur: CatalogRow = {
-              parent: decodeText(r.parent),
-              name: decodeText(r.name),
-              path: p,
-              kind: normalizeEntryKind(decodeText(r.kind)),
-              size: typeof r.size === 'number' ? r.size : null,
-              mtime: typeof r.mtime === 'number' ? r.mtime : null
-            }
-            return toBrowseEntry(cur, prevMap)
-          })
-          const nextCursor = offset + entries.length < countRow.cnt ? String(offset + entries.length) : null
-          return {
-            point: snapshot.point,
-            path: dirPath,
-            entries,
-            totalCount: countRow.cnt,
-            nextCursor,
-            metadataComplete: snapshot.metadataComplete,
-            ...(approximate !== undefined ? { approximate } : {})
+        const entries: BrowseEntry[] = rows.map((r) => {
+          const name = decodeText(r.name)
+          const cur: CatalogRow = {
+            parent: dirPath,
+            name,
+            path: joinRelPath(dirPath, name),
+            kind: normalizeEntryKind(decodeText(r.kind)),
+            size: typeof r.size === 'number' ? r.size : null,
+            mtime: typeof r.mtime === 'number' ? r.mtime : null
           }
+          return toBrowseEntry(cur, prevMap)
+        })
+        const nextCursor = offset + entries.length < countRow.cnt ? String(offset + entries.length) : null
+        return {
+          point: snapshot.point,
+          path: dirPath,
+          entries,
+          totalCount: countRow.cnt,
+          nextCursor,
+          metadataComplete: snapshot.metadataComplete,
+          indexed: true,
+          state: 'indexed',
+          ...(approximate !== undefined ? { approximate } : {})
         }
+      }
 
+      // Dict schema search with SQL LIMIT/OFFSET
+      const pattern = `%${escapeLike(query.toLowerCase())}%`
+      const fullExpr = "CASE WHEN p.path = '' THEN f.name ELSE p.path || '/' || f.name END"
+      let totalCount: number
+      let rows: Array<{
+        parent: unknown
+        name: unknown
+        kind: unknown
+        size: unknown
+        mtime: unknown
+      }>
+      if (dirPath) {
+        const [lo, hi] = slashPrefixRange(dirPath)
+        totalCount = (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM files f
+               JOIN parents p ON p.id = f.parent_id
+               WHERE (p.path = ? OR (p.path >= ? AND p.path < ?))
+                 AND lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+            )
+            .get(dirPath, lo, hi, pattern) as { cnt: number }
+        ).cnt
+        rows = db
+          .prepare(
+            `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
+             FROM files f
+             JOIN parents p ON p.id = f.parent_id
+             WHERE (p.path = ? OR (p.path >= ? AND p.path < ?))
+               AND lower(${fullExpr}) LIKE ? ESCAPE '\\'
+             ORDER BY (f.kind = 'dir') DESC, p.path ASC, f.name ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(dirPath, lo, hi, pattern, limit, offset) as typeof rows
+      } else {
+        totalCount = (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM files f
+               JOIN parents p ON p.id = f.parent_id
+               WHERE lower(${fullExpr}) LIKE ? ESCAPE '\\'`
+            )
+            .get(pattern) as { cnt: number }
+        ).cnt
+        rows = db
+          .prepare(
+            `SELECT p.path AS parent, f.name, f.kind, f.size, f.mtime
+             FROM files f
+             JOIN parents p ON p.id = f.parent_id
+             WHERE lower(${fullExpr}) LIKE ? ESCAPE '\\'
+             ORDER BY (f.kind = 'dir') DESC, p.path ASC, f.name ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(pattern, limit, offset) as typeof rows
+      }
+      const entries = rows.map((r) => {
+        const parent = decodeText(r.parent)
+        const name = decodeText(r.name)
+        return toBrowseEntry(
+          {
+            parent,
+            name,
+            path: joinRelPath(parent, name),
+            kind: normalizeEntryKind(decodeText(r.kind)),
+            size: typeof r.size === 'number' ? r.size : null,
+            mtime: typeof r.mtime === 'number' ? r.mtime : null
+          },
+          prevMap
+        )
+      })
+      const nextCursor = offset + entries.length < totalCount ? String(offset + entries.length) : null
+      return {
+        point: snapshot.point,
+        path: dirPath,
+        entries,
+        totalCount,
+        nextCursor,
+        metadataComplete: snapshot.metadataComplete,
+        indexed: true,
+        state: 'indexed',
+        ...(approximate !== undefined ? { approximate } : {})
+      }
+    }
+
+    if (!onlyChanged && schema === 'normalized') {
+      if (!query) {
+        const countRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM files WHERE parent = ?')
+          .get(dirPath) as { cnt: number }
         const rows = db
           .prepare(
             `SELECT parent, name, path, kind, size, mtime FROM files
              WHERE parent = ?
-             ORDER BY (kind = 'dir') DESC, name ASC`
+             ORDER BY (kind = 'dir') DESC, name ASC
+             LIMIT ? OFFSET ?`
           )
-          .all(dirPath) as Array<{
+          .all(dirPath, limit, offset) as Array<{
           parent: unknown
           name: unknown
           path: unknown
@@ -462,34 +634,116 @@ export function browseCatalogSqlite(options: {
           size: unknown
           mtime: unknown
         }>
-        candidates = rows.map((r) => ({
-          parent: decodeText(r.parent),
-          name: decodeText(r.name),
-          path: decodeText(r.path),
-          kind: normalizeEntryKind(decodeText(r.kind)),
-          size: typeof r.size === 'number' ? r.size : null,
-          mtime: typeof r.mtime === 'number' ? r.mtime : null
-        }))
-      }
-    } else {
-      // Legacy BLOB schema fallback
-      const all = loadAllRowsMap(dbPath, dirPath)
-      const qLower = query.toLowerCase()
-      for (const row of all.values()) {
-        if (query) {
-          if (!row.path.toLowerCase().includes(qLower)) continue
-        } else if (row.parent !== dirPath) {
-          continue
+        const entries: BrowseEntry[] = rows.map((r) => {
+          const cur: CatalogRow = {
+            parent: decodeText(r.parent),
+            name: decodeText(r.name),
+            path: decodeText(r.path),
+            kind: normalizeEntryKind(decodeText(r.kind)),
+            size: typeof r.size === 'number' ? r.size : null,
+            mtime: typeof r.mtime === 'number' ? r.mtime : null
+          }
+          return toBrowseEntry(cur, prevMap)
+        })
+        const nextCursor = offset + entries.length < countRow.cnt ? String(offset + entries.length) : null
+        return {
+          point: snapshot.point,
+          path: dirPath,
+          entries,
+          totalCount: countRow.cnt,
+          nextCursor,
+          metadataComplete: snapshot.metadataComplete,
+          indexed: true,
+          state: 'indexed',
+          ...(approximate !== undefined ? { approximate } : {})
         }
-        candidates.push(row)
       }
-      candidates.sort((a, b) => {
-        const ad = a.kind === 'dir' ? 0 : 1
-        const bd = b.kind === 'dir' ? 0 : 1
-        if (ad !== bd) return ad - bd
-        return a.name.localeCompare(b.name)
-      })
+
+      const pattern = `%${escapeLike(query.toLowerCase())}%`
+      let totalCount: number
+      let rows: Array<{
+        parent: unknown
+        name: unknown
+        path: unknown
+        kind: unknown
+        size: unknown
+        mtime: unknown
+      }>
+      if (dirPath) {
+        const prefixPattern = `${escapeLike(dirPath)}/%`
+        totalCount = (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM files
+               WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
+                 AND lower(path) LIKE ? ESCAPE '\\'`
+            )
+            .get(dirPath, prefixPattern, pattern) as { cnt: number }
+        ).cnt
+        rows = db
+          .prepare(
+            `SELECT parent, name, path, kind, size, mtime FROM files
+             WHERE (parent = ? OR path LIKE ? ESCAPE '\\')
+               AND lower(path) LIKE ? ESCAPE '\\'
+             ORDER BY (kind = 'dir') DESC, path ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(dirPath, prefixPattern, pattern, limit, offset) as typeof rows
+      } else {
+        totalCount = (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM files
+               WHERE lower(path) LIKE ? ESCAPE '\\'`
+            )
+            .get(pattern) as { cnt: number }
+        ).cnt
+        rows = db
+          .prepare(
+            `SELECT parent, name, path, kind, size, mtime FROM files
+             WHERE lower(path) LIKE ? ESCAPE '\\'
+             ORDER BY (kind = 'dir') DESC, path ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(pattern, limit, offset) as typeof rows
+      }
+      const entries = rows.map((r) =>
+        toBrowseEntry(
+          {
+            parent: decodeText(r.parent),
+            name: decodeText(r.name),
+            path: decodeText(r.path),
+            kind: normalizeEntryKind(decodeText(r.kind)),
+            size: typeof r.size === 'number' ? r.size : null,
+            mtime: typeof r.mtime === 'number' ? r.mtime : null
+          },
+          prevMap
+        )
+      )
+      const nextCursor = offset + entries.length < totalCount ? String(offset + entries.length) : null
+      return {
+        point: snapshot.point,
+        path: dirPath,
+        entries,
+        totalCount,
+        nextCursor,
+        metadataComplete: snapshot.metadataComplete,
+        indexed: true,
+        state: 'indexed',
+        ...(approximate !== undefined ? { approximate } : {})
+      }
     }
+
+    // Filtered (`onlyChanged`) or legacy-blob browse
+    const candidatesMap = query
+      ? loadMatchingRowsMap(dbPath, dirPath, query)
+      : loadDirectChildrenMap(dbPath, dirPath)
+    const candidates = [...candidatesMap.values()].sort((a, b) => {
+      const ad = a.kind === 'dir' ? 0 : 1
+      const bd = b.kind === 'dir' ? 0 : 1
+      if (ad !== bd) return ad - bd
+      return query ? a.path.localeCompare(b.path) : a.name.localeCompare(b.name)
+    })
 
     let entries = candidates.map((row) => toBrowseEntry(row, prevMap))
     if (onlyChanged && prevMap) {
@@ -505,7 +759,9 @@ export function browseCatalogSqlite(options: {
       entries: page,
       totalCount,
       nextCursor,
-      metadataComplete: snapshot.metadataComplete && hasNormalizedColumns,
+      metadataComplete: snapshot.metadataComplete && hasMetadataCols,
+      indexed: true,
+      state: 'indexed',
       ...(approximate !== undefined ? { approximate } : {})
     }
   } finally {
@@ -536,6 +792,390 @@ function toBrowseEntry(cur: CatalogRow, prevMap: Map<string, CatalogRow> | null)
     ...(cur.size !== null ? { size: cur.size } : {}),
     ...(cur.mtime !== null ? { mtime: cur.mtime } : {}),
     ...(change !== undefined ? { change } : {})
+  }
+}
+
+/**
+ * Executes snapshot set-difference directly inside SQLite via `ATTACH DATABASE`,
+ * avoiding JS-heap full-table Maps so million-row diffs stay < 2s and < 120 MB RSS delta.
+ */
+function executeSqlAttachedDiff(params: {
+  fromDbPath: string
+  toDbPath: string
+  fromSnap: SnapshotSummary
+  toSnap: SnapshotSummary
+  pathPrefix: string
+  query: string
+  kinds: ChangeKind[] | null
+  limit: number
+  offset: number
+}): DiffResponse {
+  const { fromDbPath, toDbPath, fromSnap, toSnap, pathPrefix, query, kinds, limit, offset } = params
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA temp_store = MEMORY')
+    db.prepare('ATTACH DATABASE ? AS before_db').run(fromDbPath)
+    db.prepare('ATTACH DATABASE ? AS after_db').run(toDbPath)
+
+    const beforeSchema = detectCatalogSchema(db, 'before_db')
+    const afterSchema = detectCatalogSchema(db, 'after_db')
+
+    db.exec(`
+      CREATE TABLE diff_results(
+        path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        change TEXT NOT NULL,
+        before_size INTEGER,
+        after_size INTEGER,
+        before_mtime INTEGER,
+        after_mtime INTEGER
+      )
+    `)
+
+    const queryLike = query ? `%${escapeLike(query.toLowerCase())}%` : null
+    const { parent: prefixParent, name: prefixName } = pathPrefix
+      ? splitParentName(pathPrefix)
+      : { parent: '', name: '' }
+    const [prefixLo, prefixHi] = pathPrefix ? slashPrefixRange(pathPrefix) : ['', '']
+
+    if (beforeSchema === 'dict' && afterSchema === 'dict') {
+      // Build tiny in-memory parent-id crosswalk tables between before_db.parents and after_db.parents
+      db.exec(`
+        CREATE TABLE b_to_a(b_id INTEGER PRIMARY KEY, a_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE a_to_b(a_id INTEGER PRIMARY KEY, b_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
+      `)
+
+      if (pathPrefix) {
+        db.prepare(
+          `INSERT INTO b_to_a(b_id, a_id, path)
+           SELECT bp.id, ap.id, bp.path
+           FROM before_db.parents bp
+           LEFT JOIN after_db.parents ap ON ap.path = bp.path
+           WHERE bp.path = ? OR bp.path = ? OR (bp.path >= ? AND bp.path < ?)`
+        ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+        db.prepare(
+          `INSERT INTO a_to_b(a_id, b_id, path)
+           SELECT ap.id, bp.id, ap.path
+           FROM after_db.parents ap
+           LEFT JOIN before_db.parents bp ON bp.path = ap.path
+           WHERE ap.path = ? OR ap.path = ? OR (ap.path >= ? AND ap.path < ?)`
+        ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+      } else {
+        db.exec(`
+          INSERT INTO b_to_a(b_id, a_id, path)
+          SELECT bp.id, ap.id, bp.path
+          FROM before_db.parents bp
+          LEFT JOIN after_db.parents ap ON ap.path = bp.path;
+
+          INSERT INTO a_to_b(a_id, b_id, path)
+          SELECT ap.id, bp.id, ap.path
+          FROM after_db.parents ap
+          LEFT JOIN before_db.parents bp ON bp.path = ap.path;
+        `)
+      }
+
+      const bPathExpr = "CASE WHEN m.path = '' THEN b.name ELSE m.path || '/' || b.name END"
+      const aPathExpr = "CASE WHEN m.path = '' THEN a.name ELSE m.path || '/' || a.name END"
+      const bKindExpr = sqlNormKind('b.kind')
+      const aKindExpr = sqlNormKind('a.kind')
+
+      const p1Conds: string[] = [
+        `(a.name IS NULL OR ${bKindExpr} != ${aKindExpr} OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))`
+      ]
+      const p1Args: Array<string> = []
+      if (pathPrefix) {
+        p1Conds.push('((m.path = ? AND b.name = ?) OR m.path = ? OR (m.path >= ? AND m.path < ?))')
+        p1Args.push(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+      }
+      if (queryLike) {
+        p1Conds.push(`lower(${bPathExpr}) LIKE ? ESCAPE '\\'`)
+        p1Args.push(queryLike)
+      }
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           ${bPathExpr},
+           b.name,
+           CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+           CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+           b.size,
+           a.size,
+           b.mtime,
+           a.mtime
+         FROM before_db.files b
+         JOIN b_to_a m ON m.b_id = b.parent_id
+         LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name
+         WHERE ${p1Conds.join(' AND ')}`
+      ).run(...p1Args)
+
+      const p2Conds: string[] = ['b.name IS NULL']
+      const p2Args: Array<string> = []
+      if (pathPrefix) {
+        p2Conds.push('((m.path = ? AND a.name = ?) OR m.path = ? OR (m.path >= ? AND m.path < ?))')
+        p2Args.push(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+      }
+      if (queryLike) {
+        p2Conds.push(`lower(${aPathExpr}) LIKE ? ESCAPE '\\'`)
+        p2Args.push(queryLike)
+      }
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           ${aPathExpr},
+           a.name,
+           ${aKindExpr},
+           'added',
+           NULL,
+           a.size,
+           NULL,
+           a.mtime
+         FROM after_db.files a
+         JOIN a_to_b m ON m.a_id = a.parent_id
+         LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name
+         WHERE ${p2Conds.join(' AND ')}`
+      ).run(...p2Args)
+    } else if (beforeSchema === 'normalized' && afterSchema === 'normalized') {
+      const bKindExpr = sqlNormKind('b.kind')
+      const aKindExpr = sqlNormKind('a.kind')
+
+      const p1Conds: string[] = [
+        `(a.name IS NULL OR ${bKindExpr} != ${aKindExpr} OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size) OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))`
+      ]
+      const p1Args: Array<string> = []
+      if (pathPrefix) {
+        p1Conds.push('((b.parent = ? AND b.name = ?) OR b.parent = ? OR (b.parent >= ? AND b.parent < ?))')
+        p1Args.push(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+      }
+      if (queryLike) {
+        p1Conds.push("lower(b.path) LIKE ? ESCAPE '\\'")
+        p1Args.push(queryLike)
+      }
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           b.path,
+           b.name,
+           CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+           CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+           b.size,
+           a.size,
+           b.mtime,
+           a.mtime
+         FROM before_db.files b
+         LEFT JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
+         WHERE ${p1Conds.join(' AND ')}`
+      ).run(...p1Args)
+
+      const p2Conds: string[] = ['b.name IS NULL']
+      const p2Args: Array<string> = []
+      if (pathPrefix) {
+        p2Conds.push('((a.parent = ? AND a.name = ?) OR a.parent = ? OR (a.parent >= ? AND a.parent < ?))')
+        p2Args.push(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+      }
+      if (queryLike) {
+        p2Conds.push("lower(a.path) LIKE ? ESCAPE '\\'")
+        p2Args.push(queryLike)
+      }
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           a.path,
+           a.name,
+           ${aKindExpr},
+           'added',
+           NULL,
+           a.size,
+           NULL,
+           a.mtime
+         FROM after_db.files a
+         LEFT JOIN before_db.files b ON b.parent = a.parent AND b.name = a.name
+         WHERE ${p2Conds.join(' AND ')}`
+      ).run(...p2Args)
+    } else {
+      // Mixed schema (dict <-> normalized or legacy-blob): materialize minimal views in SQLite and diff in SQL
+      const populateTempSide = (tableName: string, alias: 'before_db' | 'after_db', schema: CatalogSchemaKind) => {
+        db.exec(`
+          CREATE TABLE ${tableName}(
+            parent TEXT NOT NULL,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            size INTEGER,
+            mtime INTEGER,
+            PRIMARY KEY(parent, name)
+          ) WITHOUT ROWID
+        `)
+        if (schema === 'dict') {
+          const fullExpr = "CASE WHEN p.path = '' THEN f.name ELSE p.path || '/' || f.name END"
+          if (pathPrefix) {
+            db.prepare(
+              `INSERT OR IGNORE INTO ${tableName}(parent, name, path, kind, size, mtime)
+               SELECT p.path, f.name, ${fullExpr}, ${sqlNormKind('f.kind')}, f.size, f.mtime
+               FROM ${alias}.files f
+               JOIN ${alias}.parents p ON p.id = f.parent_id
+               WHERE (p.path = ? AND f.name = ?) OR p.path = ? OR (p.path >= ? AND p.path < ?)`
+            ).run(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+          } else {
+            db.exec(
+              `INSERT OR IGNORE INTO ${tableName}(parent, name, path, kind, size, mtime)
+               SELECT p.path, f.name, ${fullExpr}, ${sqlNormKind('f.kind')}, f.size, f.mtime
+               FROM ${alias}.files f
+               JOIN ${alias}.parents p ON p.id = f.parent_id`
+            )
+          }
+        } else if (schema === 'normalized') {
+          if (pathPrefix) {
+            db.prepare(
+              `INSERT OR IGNORE INTO ${tableName}(parent, name, path, kind, size, mtime)
+               SELECT parent, name, path, ${sqlNormKind('kind')}, size, mtime
+               FROM ${alias}.files
+               WHERE (parent = ? AND name = ?) OR parent = ? OR (parent >= ? AND parent < ?)`
+            ).run(prefixParent, prefixName, pathPrefix, prefixLo, prefixHi)
+          } else {
+            db.exec(
+              `INSERT OR IGNORE INTO ${tableName}(parent, name, path, kind, size, mtime)
+               SELECT parent, name, path, ${sqlNormKind('kind')}, size, mtime
+               FROM ${alias}.files`
+            )
+          }
+        } else {
+          // legacy-blob
+          const rows = db
+            .prepare(`SELECT parent, name, kind FROM ${alias}.files`)
+            .all() as Array<{ parent: unknown; name: unknown; kind: unknown }>
+          const ins = db.prepare(
+            `INSERT OR IGNORE INTO ${tableName}(parent, name, path, kind, size, mtime) VALUES(?, ?, ?, ?, NULL, NULL)`
+          )
+          for (const r of rows) {
+            const p = decodeText(r.parent)
+            const n = decodeText(r.name)
+            const full = joinRelPath(p, n)
+            if (pathPrefix && full !== pathPrefix && !full.startsWith(`${pathPrefix}/`)) continue
+            ins.run(p, n, full, normalizeEntryKind(decodeText(r.kind)))
+          }
+        }
+      }
+
+      populateTempSide('norm_before', 'before_db', beforeSchema)
+      populateTempSide('norm_after', 'after_db', afterSchema)
+
+      const qCondB = queryLike ? " AND lower(b.path) LIKE ? ESCAPE '\\'" : ''
+      const qCondA = queryLike ? " AND lower(a.path) LIKE ? ESCAPE '\\'" : ''
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           b.path,
+           b.name,
+           COALESCE(a.kind, b.kind),
+           CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+           b.size,
+           a.size,
+           b.mtime,
+           a.mtime
+         FROM norm_before b
+         LEFT JOIN norm_after a ON a.parent = b.parent AND a.name = b.name
+         WHERE (a.name IS NULL
+            OR b.kind != a.kind
+            OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size)
+            OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))${qCondB}`
+      ).run(...(queryLike ? [queryLike] : []))
+
+      db.prepare(
+        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+         SELECT
+           a.path,
+           a.name,
+           a.kind,
+           'added',
+           NULL,
+           a.size,
+           NULL,
+           a.mtime
+         FROM norm_after a
+         LEFT JOIN norm_before b ON b.parent = a.parent AND b.name = a.name
+         WHERE b.name IS NULL${qCondA}`
+      ).run(...(queryLike ? [queryLike] : []))
+    }
+
+    // Aggregate summary counts across all changes
+    const summary = { added: 0, modified: 0, deleted: 0 }
+    const countRows = db
+      .prepare('SELECT change, COUNT(*) AS cnt FROM diff_results GROUP BY change')
+      .all() as Array<{ change: string; cnt: number }>
+    for (const r of countRows) {
+      if (r.change === 'added') summary.added = r.cnt
+      else if (r.change === 'modified') summary.modified = r.cnt
+      else if (r.change === 'deleted') summary.deleted = r.cnt
+    }
+
+    const kindFilter = kinds && kinds.length > 0 ? kinds : null
+    const whereClause = kindFilter
+      ? `WHERE change IN (${kindFilter.map(() => '?').join(', ')})`
+      : ''
+    const filterArgs: Array<string | number> = kindFilter ? [...kindFilter] : []
+
+    const filteredTotal = (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM diff_results ${whereClause}`)
+        .get(...filterArgs) as { cnt: number }
+    ).cnt
+
+    const pageRows = db
+      .prepare(
+        `SELECT path, name, kind, change, before_size, after_size, before_mtime, after_mtime
+         FROM diff_results
+         ${whereClause}
+         ORDER BY path ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...filterArgs, limit, offset) as Array<{
+      path: string
+      name: string
+      kind: string
+      change: ChangeKind
+      before_size: number | null
+      after_size: number | null
+      before_mtime: number | null
+      after_mtime: number | null
+    }>
+
+    const entries: DiffEntry[] = pageRows.map((r) => ({
+      path: r.path,
+      name: r.name,
+      kind: normalizeEntryKind(r.kind),
+      change: r.change,
+      beforePoint: fromSnap.point,
+      afterPoint: toSnap.point,
+      beforeTs: fromSnap.ts,
+      afterTs: toSnap.ts,
+      ...(typeof r.before_size === 'number' ? { beforeSize: r.before_size } : {}),
+      ...(typeof r.after_size === 'number' ? { afterSize: r.after_size } : {}),
+      ...(typeof r.before_mtime === 'number' ? { beforeMtime: r.before_mtime } : {}),
+      ...(typeof r.after_mtime === 'number' ? { afterMtime: r.after_mtime } : {})
+    }))
+
+    const nextCursor = offset + entries.length < filteredTotal ? String(offset + entries.length) : null
+
+    return {
+      fromPoint: fromSnap.point,
+      toPoint: toSnap.point,
+      fromTs: fromSnap.ts,
+      toTs: toSnap.ts,
+      entries,
+      summary,
+      nextCursor,
+      metadataComplete: Boolean(fromSnap.metadataComplete && toSnap.metadataComplete),
+      indexed: true,
+      state: 'indexed'
+    }
+  } finally {
+    db.close()
   }
 }
 
@@ -595,8 +1235,6 @@ export function diffCatalogSnapshots(options: {
     if (req.fromTs >= req.toTs) {
       throw new Error('diff fromTs must be earlier than toTs')
     }
-    // Find latest snapshot <= fromTs (or earliest snapshot < toTs) as `before`,
-    // and earliest snapshot >= toTs (or latest snapshot > fromTs) as `after`.
     const beforeCandidates = ordered.filter((s) => s.ts <= req.fromTs!)
     fromSnap = beforeCandidates.at(-1) ?? ordered.find((s) => s.ts < req.toTs!)
     const afterCandidates = ordered.filter((s) => s.ts >= req.toTs!)
@@ -615,7 +1253,6 @@ export function diffCatalogSnapshots(options: {
       }
     }
   } else {
-    // Default to latest adjacent pair
     if (ordered.length < 2) {
       const only = ordered[0]
       return {
@@ -633,100 +1270,62 @@ export function diffCatalogSnapshots(options: {
     toSnap = ordered[ordered.length - 1]
   }
 
+  const fromDbPath = findSnapshotDbPath(catalogDir, fromSnap)
+  const toDbPath = findSnapshotDbPath(catalogDir, toSnap)
+
+  // INV-unindexed: Refuse comparison cleanly if either side is unmaterialized (never fabricate changes!)
+  if (!fromDbPath || !toDbPath) {
+    const missing: string[] = []
+    if (!fromDbPath) missing.push(fromSnap.point)
+    if (!toDbPath && toSnap.point !== fromSnap.point) missing.push(toSnap.point)
+    return {
+      fromPoint: fromSnap.point,
+      toPoint: toSnap.point,
+      fromTs: fromSnap.ts,
+      toTs: toSnap.ts,
+      entries: [],
+      summary: { added: 0, modified: 0, deleted: 0 },
+      nextCursor: null,
+      metadataComplete: false,
+      indexed: false,
+      state: 'unindexed',
+      errorCode: 'SNAPSHOT_UNINDEXED',
+      reason: `Snapshot(s) not indexed on disk: ${missing.join(', ')}. Materialize snapshot catalog before diffing.`
+    }
+  }
+
+  if (fromSnap.point === toSnap.point) {
+    return {
+      fromPoint: fromSnap.point,
+      toPoint: toSnap.point,
+      fromTs: fromSnap.ts,
+      toTs: toSnap.ts,
+      entries: [],
+      summary: { added: 0, modified: 0, deleted: 0 },
+      nextCursor: null,
+      metadataComplete: Boolean(fromSnap.metadataComplete),
+      indexed: true,
+      state: 'indexed'
+    }
+  }
+
   const pathPrefix = req.pathPrefix ? validateRelativePath(req.pathPrefix, { allowRoot: true }) : ''
-  const query = typeof req.query === 'string' ? req.query.trim().toLowerCase() : ''
-  const kindFilter = req.kinds && req.kinds.length > 0 ? new Set<ChangeKind>(req.kinds) : null
+  const query = typeof req.query === 'string' ? req.query.trim() : ''
+  const kinds = req.kinds && req.kinds.length > 0 ? req.kinds : null
   const limit = Math.min(MAX_BROWSE_LIMIT, Math.max(1, req.limit ?? DEFAULT_BROWSE_LIMIT))
   const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
 
-  const fromDbPath = findSnapshotDbPath(catalogDir, fromSnap)
-  const toDbPath = findSnapshotDbPath(catalogDir, toSnap)
-  const fromMap = fromDbPath ? loadAllRowsMap(fromDbPath, pathPrefix) : new Map<string, CatalogRow>()
-  const toMap = toDbPath ? loadAllRowsMap(toDbPath, pathPrefix) : new Map<string, CatalogRow>()
-
-  const allEntries: DiffEntry[] = []
-  let added = 0
-  let modified = 0
-  let deleted = 0
-
-  for (const [p, before] of fromMap) {
-    if (query && !p.toLowerCase().includes(query)) continue
-    const after = toMap.get(p)
-    if (!after) {
-      deleted++
-      if (!kindFilter || kindFilter.has('deleted')) {
-        allEntries.push({
-          path: p,
-          name: before.name,
-          kind: before.kind,
-          change: 'deleted',
-          beforePoint: fromSnap.point,
-          afterPoint: toSnap.point,
-          beforeTs: fromSnap.ts,
-          afterTs: toSnap.ts,
-          ...(before.size !== null ? { beforeSize: before.size } : {}),
-          ...(before.mtime !== null ? { beforeMtime: before.mtime } : {})
-        })
-      }
-    } else if (
-      before.kind !== after.kind ||
-      (before.size !== null && after.size !== null && before.size !== after.size) ||
-      (before.mtime !== null && after.mtime !== null && before.mtime !== after.mtime)
-    ) {
-      modified++
-      if (!kindFilter || kindFilter.has('modified')) {
-        allEntries.push({
-          path: p,
-          name: after.name,
-          kind: after.kind,
-          change: 'modified',
-          beforePoint: fromSnap.point,
-          afterPoint: toSnap.point,
-          beforeTs: fromSnap.ts,
-          afterTs: toSnap.ts,
-          ...(before.size !== null ? { beforeSize: before.size } : {}),
-          ...(after.size !== null ? { afterSize: after.size } : {}),
-          ...(before.mtime !== null ? { beforeMtime: before.mtime } : {}),
-          ...(after.mtime !== null ? { afterMtime: after.mtime } : {})
-        })
-      }
-    }
-  }
-
-  for (const [p, after] of toMap) {
-    if (fromMap.has(p)) continue
-    if (query && !p.toLowerCase().includes(query)) continue
-    added++
-    if (!kindFilter || kindFilter.has('added')) {
-      allEntries.push({
-        path: p,
-        name: after.name,
-        kind: after.kind,
-        change: 'added',
-        beforePoint: fromSnap.point,
-        afterPoint: toSnap.point,
-        beforeTs: fromSnap.ts,
-        afterTs: toSnap.ts,
-        ...(after.size !== null ? { afterSize: after.size } : {}),
-        ...(after.mtime !== null ? { afterMtime: after.mtime } : {})
-      })
-    }
-  }
-
-  allEntries.sort((a, b) => a.path.localeCompare(b.path))
-  const page = allEntries.slice(offset, offset + limit)
-  const nextCursor = offset + page.length < allEntries.length ? String(offset + page.length) : null
-
-  return {
-    fromPoint: fromSnap.point,
-    toPoint: toSnap.point,
-    fromTs: fromSnap.ts,
-    toTs: toSnap.ts,
-    entries: page,
-    summary: { added, modified, deleted },
-    nextCursor,
-    metadataComplete: Boolean(fromSnap.metadataComplete && toSnap.metadataComplete && fromDbPath && toDbPath)
-  }
+  return executeSqlAttachedDiff({
+    fromDbPath,
+    toDbPath,
+    fromSnap,
+    toSnap,
+    pathPrefix,
+    query,
+    kinds,
+    limit,
+    offset
+  })
 }
 
 export function verifyPathsInSnapshotDb(options: {
@@ -738,12 +1337,65 @@ export function verifyPathsInSnapshotDb(options: {
   if (!dbPath) {
     throw new Error(`Catalog index for snapshot "${options.snapshot.point}" is not exported yet`)
   }
-  const { db, hasNormalizedColumns } = openReadOnlyCatalog(dbPath)
+  const { db, schema } = openReadOnlyCatalog(dbPath)
   let totalBytes = 0
   let hasAnySize = false
 
   try {
-    if (hasNormalizedColumns) {
+    if (schema === 'dict') {
+      const parentIdStmt = db.prepare('SELECT id FROM parents WHERE path = ? LIMIT 1')
+      const lookupFileStmt = db.prepare(
+        'SELECT kind, size FROM files WHERE parent_id = ? AND name = ? LIMIT 1'
+      )
+      const descChildrenStmt = db.prepare(
+        `SELECT p.path AS parent, f.name, f.kind, f.size
+         FROM files f
+         JOIN parents p ON p.id = f.parent_id
+         WHERE p.path = ? OR (p.path >= ? AND p.path < ?)`
+      )
+
+      for (const relPath of options.paths) {
+        const { parent: parentPart, name: namePart } = splitParentName(relPath)
+        const pRow = parentIdStmt.get(parentPart) as { id: number } | undefined
+        const row = pRow
+          ? (lookupFileStmt.get(pRow.id, namePart) as { kind: unknown; size: unknown } | undefined)
+          : undefined
+        if (!row) {
+          throw new Error(`Path "${relPath}" not found in snapshot "${options.snapshot.point}"`)
+        }
+        const kind = normalizeEntryKind(decodeText(row.kind))
+        if (kind !== 'file' && kind !== 'dir') {
+          throw new Error(`Path "${relPath}" is a ${kind}; only regular files and directories can be restored`)
+        }
+        if (kind === 'file') {
+          if (typeof row.size === 'number') {
+            totalBytes += row.size
+            hasAnySize = true
+          }
+        } else {
+          const [lo, hi] = slashPrefixRange(relPath)
+          const children = descChildrenStmt.all(relPath, lo, hi) as Array<{
+            parent: unknown
+            name: unknown
+            kind: unknown
+            size: unknown
+          }>
+          for (const child of children) {
+            const cKind = normalizeEntryKind(decodeText(child.kind))
+            const cPath = joinRelPath(decodeText(child.parent), decodeText(child.name))
+            if (cKind !== 'file' && cKind !== 'dir') {
+              throw new Error(
+                `Directory "${relPath}" contains symlink or special file "${cPath}"; select regular files instead`
+              )
+            }
+            if (typeof child.size === 'number') {
+              totalBytes += child.size
+              hasAnySize = true
+            }
+          }
+        }
+      }
+    } else if (schema === 'normalized') {
       const lookupByParentStmt = db.prepare(
         'SELECT kind, size FROM files WHERE parent = ? AND name = ? LIMIT 1'
       )
@@ -751,9 +1403,7 @@ export function verifyPathsInSnapshotDb(options: {
       const childrenStmt = db.prepare("SELECT path, kind, size FROM files WHERE path LIKE ? ESCAPE '\\'")
 
       for (const relPath of options.paths) {
-        const slashIdx = relPath.lastIndexOf('/')
-        const parentPart = slashIdx === -1 ? '' : relPath.slice(0, slashIdx)
-        const namePart = slashIdx === -1 ? relPath : relPath.slice(slashIdx + 1)
+        const { parent: parentPart, name: namePart } = splitParentName(relPath)
         const row = (lookupByParentStmt.get(parentPart, namePart) ?? lookupByPathStmt.get(relPath)) as
           | { kind: unknown; size: unknown }
           | undefined
@@ -791,7 +1441,25 @@ export function verifyPathsInSnapshotDb(options: {
         }
       }
     } else {
-      const all = loadAllRowsMap(dbPath)
+      const rows = db.prepare('SELECT parent, name, kind FROM files').all() as Array<{
+        parent: unknown
+        name: unknown
+        kind: unknown
+      }>
+      const all = new Map<string, CatalogRow>()
+      for (const r of rows) {
+        const parent = decodeText(r.parent)
+        const name = decodeText(r.name)
+        const fullPath = joinRelPath(parent, name)
+        all.set(fullPath, {
+          parent,
+          name,
+          path: fullPath,
+          kind: normalizeEntryKind(decodeText(r.kind)),
+          size: null,
+          mtime: null
+        })
+      }
       for (const relPath of options.paths) {
         const entry = all.get(relPath)
         if (!entry) {
@@ -800,23 +1468,16 @@ export function verifyPathsInSnapshotDb(options: {
         if (entry.kind !== 'file' && entry.kind !== 'dir') {
           throw new Error(`Path "${relPath}" is a ${entry.kind}; only regular files and directories can be restored`)
         }
-        if (entry.kind === 'file') {
-          if (entry.size !== null) {
-            totalBytes += entry.size
-            hasAnySize = true
-          }
-        } else {
-          const prefix = `${relPath}/`
-          for (const [childPath, child] of all) {
-            if (!childPath.startsWith(prefix)) continue
-            if (child.kind !== 'file' && child.kind !== 'dir') {
+        if (entry.kind === 'dir') {
+          for (const [candidatePath, candidate] of all) {
+            if (
+              candidatePath.startsWith(`${relPath}/`) &&
+              candidate.kind !== 'file' &&
+              candidate.kind !== 'dir'
+            ) {
               throw new Error(
-                `Directory "${relPath}" contains symlink or special file "${childPath}"; select regular files instead`
+                `Directory "${relPath}" contains symlink or special file "${candidatePath}"; select regular files instead`
               )
-            }
-            if (child.size !== null) {
-              totalBytes += child.size
-              hasAnySize = true
             }
           }
         }
@@ -827,4 +1488,83 @@ export function verifyPathsInSnapshotDb(options: {
   }
 
   return { estimatedBytes: hasAnySize ? totalBytes : null }
+}
+
+/**
+ * Helper to derive remote cloud copy summaries (B/G/R) from exported status or snapshots.
+ */
+export function deriveRemoteCopiesSummary(
+  status: ExportedVaultStatus | null,
+  snapshots: SnapshotSummary[]
+): BackupCopySummary[] {
+  if (Array.isArray(status?.remoteCopies) && status.remoteCopies.length > 0) {
+    return status.remoteCopies.map((rc) => ({
+      vaultId: rc.vaultId,
+      code: rc.code,
+      label: rc.label ?? defaultLabelForProvider(rc.provider, rc.vaultId),
+      provider: rc.provider,
+      status: rc.status,
+      lastSuccessAt: rc.lastSuccessAt ?? null
+    }))
+  }
+
+  const byId = new Map<
+    string,
+    {
+      vaultId: string
+      code: 'L' | 'B' | 'G' | 'R'
+      provider: VaultProvider
+      lastSuccessAt: number | null
+      latestState: string | null
+      verifiedCount: number
+    }
+  >()
+  for (const snap of snapshots) {
+    for (const copy of snap.copies ?? []) {
+      if (copy.code === 'L' || copy.provider === 'local') continue
+      let cur = byId.get(copy.vaultId)
+      if (!cur) {
+        cur = {
+          vaultId: copy.vaultId,
+          code: copy.code,
+          provider: copy.provider,
+          lastSuccessAt: null,
+          latestState: copy.state,
+          verifiedCount: 0
+        }
+        byId.set(copy.vaultId, cur)
+      }
+      if (copy.state === 'ok') {
+        cur.verifiedCount++
+        const ts = typeof copy.verifiedAt === 'number' ? copy.verifiedAt : snap.ts
+        if (cur.lastSuccessAt === null || ts > cur.lastSuccessAt) {
+          cur.lastSuccessAt = ts
+        }
+      }
+    }
+  }
+
+  return [...byId.values()].map((c) => ({
+    vaultId: c.vaultId,
+    code: c.code,
+    label: defaultLabelForProvider(c.provider, c.vaultId),
+    provider: c.provider,
+    status: c.verifiedCount === 0 ? (c.latestState === 'missing' ? 'unknown' : 'warn') : c.latestState === 'ok' ? 'ok' : 'warn',
+    lastSuccessAt: c.lastSuccessAt
+  }))
+}
+
+function defaultLabelForProvider(provider: VaultProvider, fallback: string): string {
+  switch (provider) {
+    case 'baidu':
+      return '百度网盘'
+    case 'google-drive':
+      return 'Google Drive'
+    case 's3':
+      return '对象存储'
+    case 'rclone':
+      return '远端存储'
+    default:
+      return fallback
+  }
 }

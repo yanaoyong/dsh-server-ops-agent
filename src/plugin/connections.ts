@@ -39,6 +39,7 @@ export interface StoredServerRecord {
 }
 
 export interface CachedOverviewEntry {
+  schemaVersion?: 1
   overview: OverviewResponse
   cachedAt: number
 }
@@ -49,6 +50,7 @@ export interface ModelSelection {
 }
 
 export interface ConnectionStoreState {
+  schemaVersion?: 1
   active: string | null
   servers: Record<string, StoredServerRecord>
   model: ModelSelection | null
@@ -127,6 +129,7 @@ export function workspaceTarget(cwd: string | undefined): WorkspaceTarget | null
 
 function normalizeState(raw: Partial<ConnectionStoreState> | undefined): ConnectionStoreState {
   return {
+    schemaVersion: 1,
     active: typeof raw?.active === 'string' ? raw.active : null,
     servers: raw?.servers && typeof raw.servers === 'object' ? { ...raw.servers } : {},
     model:
@@ -322,7 +325,7 @@ export async function registerDeployedServer(params: {
     const nextCached = params.overview
       ? {
           ...state.cachedOverview,
-          [remote.serverId]: { overview: params.overview, cachedAt: nowSec }
+          [remote.serverId]: { schemaVersion: 1 as const, overview: params.overview, cachedAt: nowSec }
         }
       : state.cachedOverview
     return {
@@ -605,6 +608,7 @@ async function saveActivity(
       ? {
           ...state.cachedOverview,
           [serverId]: {
+            schemaVersion: 1 as const,
             overview: overviewToCache,
             cachedAt: syncedAt ?? Math.floor(Date.now() / 1000)
           }

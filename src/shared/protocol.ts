@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 1 as const
 export const PACKAGE_NAME = 'dsh-server-ops-agent' as const
-export const PACKAGE_VERSION = '0.4.0-beta.2' as const
+export const PACKAGE_VERSION = '0.4.0-beta.3' as const
 
 export const MAX_REQUEST_BYTES = 1024 * 1024
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -147,6 +147,7 @@ export interface MemoryMetricSummary {
 export interface MountMetricSummary {
   mount: string
   device?: string
+  stDev?: number | null
   totalBytes: number
   usedBytes: number
   availBytes: number
@@ -155,6 +156,7 @@ export interface MountMetricSummary {
   thresholdPct: number
   delta24hBytes: number | null
   estimatedDaysLeft: number | null
+  lowConfidence?: boolean
   status: HealthState
   sparkline?: number[]
 }
@@ -301,6 +303,8 @@ export interface DirectoryUsageItem {
   path: string
   bytes: number
   delta24hBytes?: number | null
+  stDev?: number | null
+  observedAt?: number | null
 }
 
 export interface ResourceHistoryResponse {
@@ -442,6 +446,7 @@ export interface VaultDescriptor {
   lastError?: string
   snapshotCount: number
   repoSizeBytes?: number | null
+  remoteCopies?: BackupCopySummary[]
   canRetry: boolean
   canCaptureNow: boolean
   readOnly?: boolean
@@ -463,6 +468,7 @@ export interface VaultStatusResponse {
   enabled: boolean
   primaryEngine: BackupEngine | 'none'
   vaults: VaultDescriptor[]
+  cloudCopies?: BackupCopySummary[]
   emergencyRecovery: EmergencyRecoveryGuide
 }
 
@@ -489,6 +495,8 @@ export interface SnapshotSummary {
   copies: SnapshotCopyPresence[]
   changeSummary?: SnapshotChangeSummary
   metadataComplete: boolean
+  indexed?: boolean
+  state?: 'indexed' | 'unindexed' | 'unavailable'
 }
 
 export interface SnapshotListRequest {
@@ -530,6 +538,10 @@ export interface BrowseResponse {
   nextCursor: string | null
   metadataComplete: boolean
   approximate?: boolean
+  indexed?: boolean
+  state?: 'indexed' | 'unindexed' | 'unavailable'
+  reason?: string
+  errorCode?: string
   jobId?: string
 }
 
@@ -575,6 +587,10 @@ export interface DiffResponse {
   }
   nextCursor: string | null
   metadataComplete: boolean
+  indexed?: boolean
+  state?: 'indexed' | 'unindexed' | 'unavailable'
+  reason?: string
+  errorCode?: string
 }
 
 export interface RestorePreviewRequest {

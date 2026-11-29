@@ -5,7 +5,33 @@ import type {
   ReportCoverageEntry,
   ReportDetailResponse
 } from '../shared/protocol.js'
-import { COLLECTOR_SIGNAL, computeGaps, nowSec, type SampleRow, type ServerLedger } from './ledger.js'
+import {
+  COLLECTOR_SIGNAL,
+  computeGaps,
+  evaluateMountDelta24hPoints,
+  nowSec,
+  type SampleRow,
+  type ServerLedger
+} from './ledger.js'
+
+const RETIRED_LEGACY_SIGNAL_PATTERNS: readonly RegExp[] = [
+  /^主机容量$/,
+  /^内核 OOM$/,
+  /^可疑 IP$/,
+  /^失败单元$/,
+  /^挂载容量 \//,
+  /^业务探针 /,
+  /^容器 /,
+  /^TLS 证书 /,
+  /^代理入口 /,
+  /^鉴权入口 /,
+  /^证书域名清单$/,
+  /^fail2ban 既有策略$/
+]
+
+export function isRetiredLegacySignal(signal: string): boolean {
+  return RETIRED_LEGACY_SIGNAL_PATTERNS.some((re) => re.test(signal))
+}
 
 export interface DailyReportWindow {
   date: string
@@ -171,8 +197,25 @@ export function renderDailyReport(input: PureReportInput): ReportDetailResponse 
     bySignal.set(COLLECTOR_SIGNAL, [])
   }
 
+  const hasLocalSamples = samples.some((s) => s.source === 'local')
+  const midpointTs = windowStart + Math.floor((windowEnd - windowStart) / 2)
+
   const coverage: ReportCoverageEntry[] = []
   for (const [signal, rows] of [...bySignal.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    // Exclude retired v0.2/v0.3 legacy Chinese signals from active coverage denominator
+    if (signal !== COLLECTOR_SIGNAL && isRetiredLegacySignal(signal)) {
+      continue
+    }
+    // During cutover windows, also exclude non-local legacy imported signals that ceased before midpoint
+    if (
+      signal !== COLLECTOR_SIGNAL &&
+      hasLocalSamples &&
+      rows.length > 0 &&
+      rows.every((r) => r.source !== 'local') &&
+      rows[rows.length - 1].ts < midpointTs
+    ) {
+      continue
+    }
     const validTs = rows.filter((r) => r.state !== 'unknown').map((r) => r.ts)
     const last = rows.at(-1)
     coverage.push({
@@ -191,7 +234,7 @@ export function renderDailyReport(input: PureReportInput): ReportDetailResponse 
   let latestMemAvailPct: number | null = null
   const mountStats = new Map<
     string,
-    { latestPct: number; firstAvail: number | null; lastAvail: number | null; firstTs: number; lastTs: number }
+    { latestPct: number; availPoints: Array<{ ts: number; availBytes: number }> }
   >()
 
   for (const row of samples) {
@@ -249,20 +292,12 @@ export function renderDailyReport(input: PureReportInput): ReportDetailResponse 
         if (!cur) {
           mountStats.set(mount, {
             latestPct: pct,
-            firstAvail: avail,
-            lastAvail: avail,
-            firstTs: row.ts,
-            lastTs: row.ts
+            availPoints: avail !== null ? [{ ts: row.ts, availBytes: avail }] : []
           })
         } else {
           cur.latestPct = pct
           if (avail !== null) {
-            if (cur.firstAvail === null) {
-              cur.firstAvail = avail
-              cur.firstTs = row.ts
-            }
-            cur.lastAvail = avail
-            cur.lastTs = row.ts
+            cur.availPoints.push({ ts: row.ts, availBytes: avail })
           }
         }
       }
@@ -302,9 +337,9 @@ export function renderDailyReport(input: PureReportInput): ReportDetailResponse 
   const mountParts: string[] = []
   for (const [mount, st] of [...mountStats.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(0, 3)) {
     let deltaStr = ''
-    if (st.firstAvail !== null && st.lastAvail !== null && st.lastTs - st.firstTs >= 3600) {
-      const scaledDelta = Math.round(((st.firstAvail - st.lastAvail) * 86400) / (st.lastTs - st.firstTs))
-      deltaStr = `（${formatGiB(scaledDelta)}/24h）`
+    const deltaEval = evaluateMountDelta24hPoints(st.availPoints, windowStart, windowEnd, sampleIntervalSec)
+    if (deltaEval.delta24hBytes !== null && !deltaEval.lowConfidence) {
+      deltaStr = `（${formatGiB(deltaEval.delta24hBytes)}/24h）`
     }
     mountParts.push(`${mount} ${st.latestPct.toFixed(1)}%${deltaStr}`)
   }
@@ -368,8 +403,55 @@ export function toDailyReportSummary(report: ReportDetailResponse): DailyReportS
   }
 }
 
+function reportNeedsRecompute(report: ReportDetailResponse, windowSampleCount: number): boolean {
+  const reportedSamples = report.coverage.reduce((sum, c) => sum + c.sampleCount, 0)
+  if (reportedSamples === 0 && windowSampleCount > 0) {
+    return true
+  }
+  if (report.coverage.some((c) => isRetiredLegacySignal(c.signal))) {
+    return true
+  }
+  return false
+}
+
 /**
- * Generates and persists the latest due daily report (deduplicated by host + date).
+ * Repairs recent persisted daily reports that were either locked as 0-sample empty reports
+ * prior to historical backfill, or polluted with retired legacy Chinese signal names.
+ */
+export function repairStaleDailyReports(
+  ledger: ServerLedger,
+  host: string,
+  profile: OpsProfile,
+  nowTs = nowSec()
+): number {
+  let repaired = 0
+  const recent = ledger.listRecentDailyReports(host, 7)
+  for (const existing of recent) {
+    const samples = ledger.getWindowSamples(host, existing.windowStart, existing.windowEnd)
+    if (!reportNeedsRecompute(existing, samples.length)) {
+      continue
+    }
+    const incidents = ledger.getWindowIncidents(host, existing.windowStart, existing.windowEnd)
+    const updated = renderDailyReport({
+      date: existing.date,
+      timezone: existing.timezone || profile.timezone,
+      windowStart: existing.windowStart,
+      windowEnd: existing.windowEnd,
+      generatedAt: nowTs,
+      sampleIntervalSec: profile.sampleIntervalSec,
+      samples,
+      incidents,
+      backupReceipt: existing.backupReceipt
+    })
+    ledger.saveDailyReport(host, updated, { overwrite: true })
+    repaired++
+  }
+  return repaired
+}
+
+/**
+ * Generates and persists the latest due daily report (deduplicated by host + date,
+ * but automatically recomputes stale 0-sample reports once samples are backfilled).
  */
 export function generateDueDailyReport(
   ledger: ServerLedger,
@@ -384,7 +466,24 @@ export function generateDueDailyReport(
   }
   const existing = ledger.queryReportDetail(host, { date: win.date })
   if (existing) {
-    return existing
+    const samples = ledger.getWindowSamples(host, win.windowStart, win.windowEnd)
+    if (!reportNeedsRecompute(existing, samples.length)) {
+      return existing
+    }
+    const incidents = ledger.getWindowIncidents(host, win.windowStart, win.windowEnd)
+    const refreshed = renderDailyReport({
+      date: win.date,
+      timezone: win.timezone,
+      windowStart: win.windowStart,
+      windowEnd: win.windowEnd,
+      generatedAt: nowTs,
+      sampleIntervalSec: profile.sampleIntervalSec,
+      samples,
+      incidents,
+      backupReceipt: backupReceipt ?? existing.backupReceipt
+    })
+    ledger.saveDailyReport(host, refreshed, { overwrite: true })
+    return refreshed
   }
   const samples = ledger.getWindowSamples(host, win.windowStart, win.windowEnd)
   const incidents = ledger.getWindowIncidents(host, win.windowStart, win.windowEnd)

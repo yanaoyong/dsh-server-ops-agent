@@ -26,7 +26,7 @@ import type { WorkspaceToolContext } from './tools/shared.js'
 export type { WorkspaceToolContext } from './tools/shared.js'
 
 export const name = 'server-ops-readonly'
-export const inject = ['tools', 'systemPrompt'] as const
+export const inject = ['tools', 'systemPrompt', 'userQuestions'] as const
 
 export const ALL_OPS_TOOL_NAMES = [
   ...OBSERVE_TOOL_NAMES,

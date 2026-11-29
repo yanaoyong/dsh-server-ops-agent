@@ -547,10 +547,35 @@ describe('Gate A1 · Real Cordis 4.1.0 Host Contract', () => {
       })
 
       it('path 4/4: unavailable userQuestions fails closed cleanly without Cordis inject crash (0 writes)', async () => {
-        const { tools, writeCalls } = await mountDistWorkspaceTool({
+        // 4a. In real Cordis 4.1.0, `inject` entries are strictly required: omitting `userQuestions`
+        // keeps the workspace-tool fiber inactive so write tools cannot be invoked (0 writes).
+        const unmounted = await mountDistWorkspaceTool({
           includeUserQuestions: false
         })
+        expect(unmounted.tools.registered.get(toolName)).toBeUndefined()
+        expect(unmounted.writeCalls).toHaveLength(0)
+
+        // 4b. When `userQuestions` is provided in a non-interactive host (missing `ask`),
+        // invoking the write tool must fail closed with a user-facing error and 0 writes.
+        const distPath = path.resolve(rootDir, 'dist/workspace-tool.js')
+        const mod = (await import(pathToFileURL(distPath).href)) as {
+          apply: (ctx: unknown, cfg?: unknown) => void
+        }
+        const ctx = new Context()
+        ctx.plugin(HostToolsService)
+        ctx.plugin(HostSystemPromptService)
+        new HostSimpleService(ctx, 'userQuestions', {})
+        const { bridge, writeCalls } = createGateBridge()
+        ctx.plugin(mod as any, {
+          bridge,
+          backup: { pollIntervalMs: 1 },
+          recovery: { pollAttempts: 1, pollDelayMs: 1 }
+        })
+        await new Promise((r) => setTimeout(r, 15))
+
+        const tools = ctx.get('tools' as any) as HostToolsService
         const def = tools.registered.get(toolName)!
+        expect(def).toBeDefined()
         let caught: unknown
         try {
           await def.execute(spec.sampleArgs(), makeExec())

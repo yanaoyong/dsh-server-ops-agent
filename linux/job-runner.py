@@ -40,10 +40,14 @@ ACTION_TO_KIND = {
     'snapshot.now': 'snapshot',
     'vault.retry': 'vault-retry',
     'restic.init': 'verify',
+    'catalog.materialize': 'browse',
 }
 ALLOWED_ACTIONS = frozenset(ACTION_TO_KIND.keys())
 MAX_JOB_BYTES = 65536
+SCHEMA_VERSION = 1
 DEFAULT_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
+DEFAULT_RESTORE_TTL_HOURS = 24
+DEFAULT_RESTORE_MAX_TOTAL_MB = 4096
 
 
 def env_path(key, default):
@@ -338,7 +342,8 @@ def read_untrusted_job(jobs_dir_fd: int, job_name: str, expected_uid: int):
 def write_receipt(results_dir_fd: int, job_id: str, receipt: dict, read_gid: int):
     if not JOB_ID_RE.fullmatch(job_id):
         raise ValueError(f'Invalid jobId for receipt: {job_id}')
-    body = (json.dumps(receipt, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    enriched = {'schemaVersion': SCHEMA_VERSION, **receipt}
+    body = (json.dumps(enriched, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     tmp_name = f'.tmp-receipt-{os.getpid()}-{secrets.token_hex(6)}'
     final_name = f'{job_id}.json'
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
@@ -605,14 +610,159 @@ def execute_restic_init(payload, vaults_dir, expected_root_uid, dry_run):
     return {'vaultId': vault_id, 'initialized': True}
 
 
+def safe_dir_size_dirfd(parent_fd: int, name: str, expected_uid: int) -> int:
+    """Compute total regular-file bytes inside a verified child directory without following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dfd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError:
+        return 0
+    total = 0
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_uid:
+            return 0
+        for entry in os.listdir(dfd):
+            try:
+                est = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                total += safe_dir_size_dirfd(dfd, entry, expected_uid)
+            elif stat.S_ISREG(est.st_mode):
+                total += est.st_size
+    finally:
+        os.close(dfd)
+    return total
+
+
+def safe_rmtree_dirfd(parent_fd: int, name: str, expected_uid: int) -> bool:
+    """Recursively remove a child directory strictly via O_NOFOLLOW dir_fd (never follows symlinks)."""
+    if not name or '/' in name or name in ('.', '..'):
+        return False
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dfd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_uid:
+            return False
+        for entry in os.listdir(dfd):
+            try:
+                est = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                safe_rmtree_dirfd(dfd, entry, expected_uid)
+            else:
+                try:
+                    os.unlink(entry, dir_fd=dfd)
+                except OSError:
+                    pass
+    finally:
+        os.close(dfd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    except OSError:
+        return False
+
+
+def purge_expired_restores(
+    restore_root_fd: int,
+    expected_root_uid: int,
+    ttl_hours: int = DEFAULT_RESTORE_TTL_HOURS,
+    max_total_mb: int = DEFAULT_RESTORE_MAX_TOTAL_MB,
+    now_ts: int = None,
+) -> int:
+    """Purge isolated restore directories older than TTL or exceeding total size budget via dir_fd."""
+    if now_ts is None:
+        now_ts = int(time.time())
+    ttl_sec = max(3600, int(ttl_hours) * 3600)
+    max_bytes = max(64, int(max_total_mb)) * 1024 * 1024
+    cutoff = now_ts - ttl_sec
+
+    removed = 0
+    retained = []
+    for entry in sorted(os.listdir(restore_root_fd)):
+        if not entry or entry.startswith('.') or not JOB_ID_RE.fullmatch(entry):
+            continue
+        try:
+            st = os.stat(entry, dir_fd=restore_root_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        if st.st_uid != expected_root_uid:
+            continue
+        mtime = int(st.st_mtime)
+        if mtime < cutoff:
+            if safe_rmtree_dirfd(restore_root_fd, entry, expected_root_uid):
+                removed += 1
+        else:
+            sz = safe_dir_size_dirfd(restore_root_fd, entry, expected_root_uid)
+            retained.append((mtime, sz, entry))
+
+    total_bytes = sum(item[1] for item in retained)
+    if total_bytes > max_bytes:
+        retained.sort(key=lambda item: item[0])
+        for _mtime, sz, entry in retained:
+            if total_bytes <= max_bytes:
+                break
+            if safe_rmtree_dirfd(restore_root_fd, entry, expected_root_uid):
+                removed += 1
+                total_bytes -= sz
+
+    return removed
+
+
+def execute_catalog_materialize(payload, vaults_dir, catalog_root, expected_root_uid, dry_run):
+    vault_id = payload.get('vaultId')
+    point = payload.get('point')
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        raise ValueError('Invalid vaultId')
+    if not isinstance(point, str) or not POINT_ID_RE.fullmatch(point) or '..' in point:
+        raise ValueError('Invalid snapshot point')
+    if dry_run:
+        return {'vaultId': vault_id, 'point': point, 'materialized': True, 'dryRun': True}
+
+    exporter = Path(__file__).resolve().parent / 'catalog-export.py'
+    if not exporter.is_file():
+        raise ValueError('catalog-export.py not found next to job-runner.py')
+    env = {
+        'PATH': '/usr/local/bin:/usr/bin:/bin',
+        'LC_ALL': 'C',
+        'TZ': 'UTC',
+        'SERVER_OPS_ROOT_UID': str(expected_root_uid),
+    }
+    cmd = [
+        '/usr/bin/python3', '-I', str(exporter),
+        '--vaults-dir', str(vaults_dir),
+        '--catalog-root', str(catalog_root),
+        '--vault-id', vault_id,
+        '--point', point,
+    ]
+    rc, _, stderr = run_monitored_command(cmd, env, timeout_sec=600)
+    if rc != 0:
+        raise ValueError(f'catalog.materialize failed (rc={rc}): {stderr.strip()[:200]}')
+    return {'vaultId': vault_id, 'point': point, 'materialized': True}
+
+
 def process_all_jobs():
     os.umask(0o027)
     jobs_dir = env_path('SERVER_OPS_JOBS_DIR', '/var/lib/server-ops-agent/jobs')
     results_dir = env_path('SERVER_OPS_RESULTS_DIR', '/var/lib/server-ops-agent-root/results')
     restore_root = env_path('SERVER_OPS_RESTORE_ROOT', '/var/lib/server-ops-agent-root/restores')
+    catalog_root = env_path('SERVER_OPS_CATALOG_ROOT', '/var/lib/server-ops-agent-root/catalog')
     vaults_dir = env_path('SERVER_OPS_VAULTS_DIR', '/etc/server-ops-agent/vaults.d')
     lock_file = env_path('SERVER_OPS_LOCK_FILE', '/run/server-ops-agent-jobs/job-runner.lock')
     min_free_bytes = int(os.environ.get('SERVER_OPS_MIN_FREE_BYTES', str(DEFAULT_MIN_FREE_BYTES)))
+    restore_ttl_hours = int(os.environ.get('SERVER_OPS_RESTORE_TTL_HOURS', str(DEFAULT_RESTORE_TTL_HOURS)))
+    restore_max_total_mb = int(os.environ.get('SERVER_OPS_RESTORE_MAX_TOTAL_MB', str(DEFAULT_RESTORE_MAX_TOTAL_MB)))
     dry_run = os.environ.get('SERVER_OPS_DRY_RUN', '0') == '1'
     expected_uid = resolve_expected_uid()
     expected_root_uid = resolve_root_dir_uid()
@@ -631,6 +781,9 @@ def process_all_jobs():
         jobs_dir_fd = open_jobs_dir(jobs_dir, expected_uid, expected_root_uid)
 
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # Always purge expired/oversized isolated restore directories (> 24h TTL by default)
+        purge_expired_restores(restore_root_fd, expected_root_uid, restore_ttl_hours, restore_max_total_mb)
+
         for job_name in sorted(os.listdir(jobs_dir_fd)):
             if not job_name.endswith('.json') or job_name.startswith('.'):
                 continue
@@ -678,6 +831,10 @@ def process_all_jobs():
                     result = execute_vault_retry(payload, vaults_dir, expected_root_uid, dry_run)
                 elif action == 'restic.init':
                     result = execute_restic_init(payload, vaults_dir, expected_root_uid, dry_run)
+                elif action == 'catalog.materialize':
+                    result = execute_catalog_materialize(
+                        payload, vaults_dir, catalog_root, expected_root_uid, dry_run
+                    )
                 else:
                     raise ValueError(f'Disallowed action: {action}')
 

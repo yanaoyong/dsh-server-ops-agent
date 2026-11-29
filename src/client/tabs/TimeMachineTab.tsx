@@ -136,10 +136,17 @@ export function TimeMachineTab({
       : filteredSnapshots[0]?.point ?? ''
 
   const currentSnapIndex = filteredSnapshots.findIndex((s) => s.point === effectivePoint)
-  const previousPoint =
+  const currentSnap = currentSnapIndex >= 0 ? filteredSnapshots[currentSnapIndex] : undefined
+  const previousSnap =
     currentSnapIndex >= 0 && currentSnapIndex + 1 < filteredSnapshots.length
-      ? filteredSnapshots[currentSnapIndex + 1].point
+      ? filteredSnapshots[currentSnapIndex + 1]
       : undefined
+  const previousPoint = previousSnap?.point
+  const isSnapUnindexed = (snap?: SnapshotSummary): boolean =>
+    Boolean(snap && (snap.indexed === false || snap.state === 'unindexed' || snap.state === 'unavailable'))
+  const isCurrentSnapUnindexed = isSnapUnindexed(currentSnap)
+  const isPreviousSnapUnindexed = isSnapUnindexed(previousSnap)
+  const canDiffPrevious = Boolean(previousPoint) && !isCurrentSnapUnindexed && !isPreviousSnapUnindexed
 
   const browseKey =
     hasBackupCap && effectivePoint
@@ -178,7 +185,7 @@ export function TimeMachineTab({
   )
 
   const diffQuery = useBridgeQuery<DiffResponse>(
-    hasBackupCap && onlyChanged && effectivePoint && previousPoint
+    hasBackupCap && onlyChanged && canDiffPrevious && effectivePoint && previousPoint
       ? `diff:${serverId}:${previousPoint}:${effectivePoint}:${currentPath}:${debouncedQuery}`
       : null,
     () =>
@@ -193,7 +200,7 @@ export function TimeMachineTab({
         serverId
       ),
     {
-      enabled: Boolean(hasBackupCap && onlyChanged && effectivePoint && previousPoint),
+      enabled: Boolean(hasBackupCap && onlyChanged && canDiffPrevious && effectivePoint && previousPoint),
       initialData: initialData?.diff,
       staleTimeMs: 20_000
     }
@@ -281,6 +288,21 @@ export function TimeMachineTab({
     }
     return browseQuery.data?.entries ?? []
   }, [onlyChanged, diffQuery.data, browseQuery.data?.entries])
+
+  const isBrowseUnindexed =
+    isCurrentSnapUnindexed ||
+    browseQuery.data?.indexed === false ||
+    browseQuery.data?.state === 'unindexed' ||
+    browseQuery.data?.state === 'unavailable'
+  const isDiffUnindexed =
+    onlyChanged &&
+    (!canDiffPrevious ||
+      diffQuery.data?.indexed === false ||
+      diffQuery.data?.state === 'unindexed' ||
+      diffQuery.data?.state === 'unavailable')
+  const unindexedReason =
+    (isDiffUnindexed ? diffQuery.data?.reason : browseQuery.data?.reason) ??
+    '该历史快照尚未在本地物化目录索引，无法直接浏览或对比差异。'
 
   const metadataComplete = onlyChanged
     ? diffQuery.data?.metadataComplete ?? true
@@ -545,21 +567,28 @@ export function TimeMachineTab({
                   <div className="ops-timeline-items">
                     {group.items.map((snap) => {
                       const active = snap.point === effectivePoint
+                      const snapUnindexed = isSnapUnindexed(snap)
                       return (
                         <button
                           key={snap.point}
                           type="button"
-                          className={`ops-snap-item ${active ? 'is-active' : ''}`}
+                          className={`ops-snap-item ${active ? 'is-active' : ''} ${snapUnindexed ? 'is-unindexed' : ''}`}
                           onClick={() => {
                             // Preserve currentPath when switching snapshot points
                             setSelectedPoint(snap.point)
                             setCursor(undefined)
                             setSelectedPaths([])
+                            if (snapUnindexed) setOnlyChanged(false)
                           }}
                         >
                           <div className="ops-snap-top">
                             <strong className="ops-tabular">{formatBeijingTime(snap.ts)}</strong>
                             <div className="ops-snap-copies">
+                              {snapUnindexed && (
+                                <span className="ops-pill is-idle" title="该快照尚未物化目录索引">
+                                  未索引
+                                </span>
+                              )}
                               {snap.copies.map((c) => (
                                 <span
                                   key={c.vaultId}
@@ -636,10 +665,14 @@ export function TimeMachineTab({
                 placeholder="按文件名筛选（300ms 防抖）…"
                 aria-label="按文件名筛选"
               />
-              <label className="ops-toggle-label">
+              <label
+                className="ops-toggle-label"
+                title={canDiffPrevious ? undefined : '当前或上一快照未物化目录索引，无法直接对比'}
+              >
                 <input
                   type="checkbox"
-                  checked={onlyChanged}
+                  checked={onlyChanged && canDiffPrevious}
+                  disabled={!canDiffPrevious}
                   onChange={(e) => {
                     setOnlyChanged(e.target.checked)
                     setCursor(undefined)
@@ -678,6 +711,10 @@ export function TimeMachineTab({
 
             {browseQuery.loading ? (
               <div className="ops-empty-inline">正在读取快照目录…</div>
+            ) : isBrowseUnindexed || isDiffUnindexed ? (
+              <div className="ops-empty-inline" role="status">
+                <strong>未索引快照</strong>：{unindexedReason}
+              </div>
             ) : displayEntries.length === 0 ? (
               <div className="ops-empty-inline">
                 {onlyChanged ? '较上一快照无新增、变更或删除文件' : '该目录下暂无匹配文件'}
@@ -805,7 +842,7 @@ export function TimeMachineTab({
                 <button
                   type="button"
                   className="ops-btn ops-btn-primary ops-btn-sm"
-                  disabled={actionBusy}
+                  disabled={actionBusy || isBrowseUnindexed}
                   onClick={() => void handlePreviewRestore()}
                 >
                   确认恢复到新目录

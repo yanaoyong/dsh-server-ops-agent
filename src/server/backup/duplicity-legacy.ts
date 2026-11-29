@@ -14,9 +14,11 @@ import type {
 import {
   type BackupReadAdapter,
   browseCatalogSqlite,
+  deriveRemoteCopiesSummary,
   diffCatalogSnapshots,
   type ExportedSnapshotsFile,
   type ExportedVaultStatus,
+  findSnapshotDbPath,
   readJsonIfExists,
   resolveVaultCatalogDir,
   type RestoreTargetVerification,
@@ -82,6 +84,8 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
       health = 'warn'
     }
 
+    const remoteCopies = deriveRemoteCopiesSummary(status, snaps)
+
     return {
       id: this.vault.id,
       label: this.vault.label,
@@ -95,17 +99,59 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
       ...(status?.lastError ? { lastError: status.lastError } : {}),
       snapshotCount: status?.snapshotCount ?? snaps.length,
       repoSizeBytes: status?.repoSizeBytes ?? null,
+      ...(remoteCopies.length > 0 ? { remoteCopies } : {}),
       canRetry: this.vault.role === 'remote' && !this.vault.readOnly,
       canCaptureNow: this.vault.role === 'local' && !this.vault.readOnly,
       readOnly: this.vault.readOnly
     }
   }
 
+  getDerivedRemoteVaults(nowTs: number): VaultDescriptor[] {
+    const status = this.readStatus()
+    const snaps = this.readSnapshotsFile().snapshots
+    const remoteCopies = deriveRemoteCopiesSummary(status, snaps)
+    const statusById = new Map((status?.remoteCopies ?? []).map((rc) => [rc.vaultId, rc]))
+
+    return remoteCopies.map((rc) => {
+      const raw = statusById.get(rc.vaultId)
+      const verifiedCount =
+        raw?.snapshotCount ??
+        snaps.filter((s) => s.copies.some((c) => c.vaultId === rc.vaultId && c.state === 'ok')).length
+      let health: HealthState = rc.status
+      if (health === 'ok' && rc.lastSuccessAt !== null && nowTs - rc.lastSuccessAt > this.vault.staleAfterSec) {
+        health = 'warn'
+      }
+      return {
+        id: rc.vaultId,
+        label: rc.label,
+        code: rc.code,
+        engine: 'duplicity-legacy',
+        role: 'remote',
+        provider: rc.provider,
+        status: health,
+        lastSuccessAt: rc.lastSuccessAt,
+        lastAttemptAt: raw?.lastAttemptAt ?? rc.lastSuccessAt,
+        snapshotCount: verifiedCount,
+        repoSizeBytes: null,
+        canRetry: false,
+        canCaptureNow: false,
+        readOnly: true
+      }
+    })
+  }
+
   listSnapshots(req: SnapshotListRequest = {}): SnapshotListResponse {
     const limit = Math.min(200, Math.max(1, req.limit ?? 50))
     const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
     const sorted = [...this.readSnapshotsFile().snapshots].sort((a, b) => b.ts - a.ts)
-    const page = sorted.slice(offset, offset + limit)
+    const page = sorted.slice(offset, offset + limit).map((snap) => {
+      const hasDb = Boolean(findSnapshotDbPath(this.catalogDir, snap))
+      return {
+        ...snap,
+        indexed: hasDb,
+        state: hasDb ? ('indexed' as const) : ('unindexed' as const)
+      }
+    })
     const nextCursor = offset + page.length < sorted.length ? String(offset + page.length) : null
     return {
       snapshots: page,

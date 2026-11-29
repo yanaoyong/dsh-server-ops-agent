@@ -199,6 +199,58 @@ install -d -o root -g server-ops-read -m 0750 "$root_state_dir/restores"
 install -d -o root -g server-ops-read -m 0750 "$root_state_dir/catalog"
 install -d -o root -g server-ops-read -m 0750 "$root_state_dir/probes"
 
+# Resolve off-root dataDir for large catalog/restores artifacts (keeps / footprint <= 300 MB)
+resolve_data_dir() {
+  if [ -n "${SERVER_OPS_DATA_DIR:-}" ]; then
+    printf '%s\n' "$SERVER_OPS_DATA_DIR"
+    return 0
+  fi
+  python3 - "$profile_path" "$root_state_dir" <<'PY'
+import os, re, sys
+
+profile_path, default_root = sys.argv[1], sys.argv[2]
+if os.path.isfile(profile_path):
+    try:
+        in_storage = False
+        with open(profile_path, 'r', encoding='utf-8') as fh:
+            for raw in fh:
+                line = raw.split('#', 1)[0].rstrip()
+                if not line.strip():
+                    continue
+                if re.match(r'^storage\s*:\s*$', line):
+                    in_storage = True
+                    continue
+                if in_storage:
+                    if not raw[0].isspace():
+                        in_storage = False
+                        continue
+                    m = re.match(r'^\s+dataDir\s*:\s*[\'"]?(/[^\'",\s]+)[\'"]?\s*$', line)
+                    if m:
+                        print(m.group(1))
+                        sys.exit(0)
+    except OSError:
+        pass
+
+try:
+    root_dev = os.stat('/').st_dev
+    if os.path.isdir('/data') and not os.path.islink('/data'):
+        if os.stat('/data').st_dev != root_dev:
+            print('/data/server-ops-agent-root')
+            sys.exit(0)
+except OSError:
+    pass
+
+print(default_root)
+PY
+}
+
+data_dir=$(resolve_data_dir)
+if [ "$data_dir" != "$root_state_dir" ]; then
+  install -d -o root -g root -m 0755 "$data_dir"
+  install -d -o root -g server-ops-read -m 0750 "$data_dir/catalog"
+  install -d -o root -g server-ops-read -m 0750 "$data_dir/restores"
+fi
+
 # B2 upgrade cleanup: safely migrate/remove legacy root-written subdirs & lock from server-ops-owned dirs
 if [ -e /run/server-ops-agent/job-runner.lock ] || [ -L /run/server-ops-agent/job-runner.lock ]; then
   rm -f /run/server-ops-agent/job-runner.lock
@@ -268,6 +320,8 @@ select_node() {
       return 1
     }
     tar -xJf "$archive" --no-same-owner -C "$transaction" || return 1
+    # Strip C/C++ headers, docs, and manpages from bundled Node runtime to keep /opt footprint <= 150 MB
+    rm -rf -- "$transaction/$name/include" "$transaction/$name/share/doc" "$transaction/$name/share/man"
     compatible_node "$transaction/$name/bin/node" || {
       echo 'Downloaded Node 22 binary failed node:sqlite compatibility check (check glibc version)' >&2
       return 1
@@ -275,6 +329,8 @@ select_node() {
     install -d -m 0755 "$base/runtime" || return 1
     rm -rf -- "$runtime"
     mv -T "$transaction/$name" "$runtime" || return 1
+  else
+    rm -rf -- "$runtime/include" "$runtime/share/doc" "$runtime/share/man"
   fi
 
   switch_symlink "$runtime" "$base/node"
@@ -285,10 +341,10 @@ generate_default_profile() {
   if [ -f "$profile_path" ]; then
     return 0
   fi
-  python3 - "$profile_path" <<'PY'
+  python3 - "$profile_path" "$data_dir" "$root_state_dir" <<'PY'
 import os, re, sys
 
-dest = sys.argv[1]
+dest, data_dir, root_state_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ignored = {
     'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'securityfs',
     'cgroup', 'cgroup2', 'pstore', 'efivarfs', 'bpf', 'autofs',
@@ -321,10 +377,18 @@ lines = [
     'dailyReportHour: 7',
     'sampleIntervalSec: 60',
     '',
+]
+if data_dir and data_dir != root_state_dir:
+    lines.extend([
+        'storage:',
+        f'  dataDir: {data_dir}',
+        '',
+    ])
+lines.extend([
     'thresholds:',
     '  defaultMountPct: 85',
     '  mounts:',
-]
+])
 for m in sorted(mounts):
     lines.append(f'    {m}:')
     lines.append('      warnPct: 80')
@@ -425,14 +489,45 @@ for u in $all_units; do
   install -m 0644 "$source_dir/units/$u" "$release/units/$u"
 done
 
-# Pin resolved absolute Node 22 path inside server-ops-agent.service (never inject docker group)
-python3 - "$release/units/$unit" "$node_bin" <<'PY'
+# Pin resolved absolute Node 22 path and off-root dataDir inside installed systemd units (never inject docker group)
+python3 - "$release/units/$unit" "$release/units/$export_svc_unit" "$release/units/$jobs_svc_unit" "$node_bin" "$data_dir" "$root_state_dir" <<'PY'
 import sys
-unit_file, node_bin = sys.argv[1], sys.argv[2]
-text = open(unit_file, 'r', encoding='utf-8').read()
+agent_unit, export_unit, jobs_unit, node_bin, data_dir, root_state_dir = sys.argv[1:7]
+
+text = open(agent_unit, 'r', encoding='utf-8').read()
 text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
-with open(unit_file, 'w', encoding='utf-8') as fh:
+if data_dir and data_dir != root_state_dir:
+    text = text.replace(
+        f'Environment=SERVER_OPS_CATALOG={root_state_dir}/catalog',
+        f'Environment=SERVER_OPS_CATALOG={data_dir}/catalog',
+    )
+    text = text.replace(
+        f'Environment=SERVER_OPS_RESTORES={root_state_dir}/restores',
+        f'Environment=SERVER_OPS_RESTORES={data_dir}/restores',
+    )
+    text = text.replace(
+        f'ReadOnlyPaths=-{root_state_dir}',
+        f'ReadOnlyPaths=-{root_state_dir} -{data_dir}',
+    )
+with open(agent_unit, 'w', encoding='utf-8') as fh:
     fh.write(text)
+
+if data_dir and data_dir != root_state_dir:
+    exp_text = open(export_unit, 'r', encoding='utf-8').read()
+    exp_text = exp_text.replace(
+        f'Environment=SERVER_OPS_CATALOG_ROOT={root_state_dir}/catalog',
+        f'Environment=SERVER_OPS_CATALOG_ROOT={data_dir}/catalog',
+    )
+    with open(export_unit, 'w', encoding='utf-8') as fh:
+        fh.write(exp_text)
+
+    jobs_text = open(jobs_unit, 'r', encoding='utf-8').read()
+    jobs_text = jobs_text.replace(
+        f'Environment=SERVER_OPS_RESTORE_ROOT={root_state_dir}/restores',
+        f'Environment=SERVER_OPS_RESTORE_ROOT={data_dir}/restores\nEnvironment=SERVER_OPS_CATALOG_ROOT={data_dir}/catalog',
+    )
+    with open(jobs_unit, 'w', encoding='utf-8') as fh:
+        fh.write(jobs_text)
 PY
 
 chmod 0755 "$release"
@@ -460,6 +555,30 @@ fi
 switch_symlink "$release" "$base/current"
 
 systemctl daemon-reload
+# When catalog lives off / (e.g. /data/server-ops-agent-root), remove stale vault dirs from /var/lib/server-ops-agent-root/catalog
+if [ "$data_dir" != "$root_state_dir" ] && [ -d "$root_state_dir/catalog" ] && [ ! -L "$root_state_dir/catalog" ]; then
+  python3 - "$root_state_dir/catalog" <<'PY'
+import os, shutil, stat, sys
+cat_dir = sys.argv[1]
+try:
+    st = os.lstat(cat_dir)
+    if stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not stat.S_ISLNK(st.st_mode):
+        for name in os.listdir(cat_dir):
+            fp = os.path.join(cat_dir, name)
+            try:
+                est = os.lstat(fp)
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    shutil.rmtree(fp, ignore_errors=True)
+                elif stat.S_ISREG(est.st_mode):
+                    os.unlink(fp)
+            except OSError:
+                pass
+except OSError:
+    pass
+PY
+fi
 # Seed sanitized container/supervisor snapshot and backup catalogs before restarting daemon
 systemctl start "$probe_svc_unit" 2>/dev/null || true
 systemctl start "$export_svc_unit" 2>/dev/null || true

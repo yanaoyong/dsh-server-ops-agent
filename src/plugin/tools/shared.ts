@@ -114,8 +114,21 @@ export function sanitizeDisplayPath(value: string): string {
 }
 
 export function resolveUserQuestions(ctx: WorkspaceToolContext): UserQuestionsService {
-  const svc =
-    ctx.userQuestions ?? (ctx.get?.('userQuestions') as UserQuestionsService | undefined)
+  let svc: UserQuestionsService | undefined
+  if (typeof ctx.get === 'function') {
+    try {
+      svc = ctx.get('userQuestions') as UserQuestionsService | undefined
+    } catch {
+      svc = undefined
+    }
+  }
+  if (!svc) {
+    try {
+      svc = ctx.userQuestions
+    } catch {
+      svc = undefined
+    }
+  }
   if (!svc || typeof svc.ask !== 'function') {
     throw new Error('当前会话不支持真人确认交互，已取消写入操作')
   }
@@ -139,6 +152,9 @@ export async function askUserConfirmation(
   prompt: ConfirmationPromptInput
 ): Promise<{ approved: boolean; feedback: string }> {
   const userQuestions = resolveUserQuestions(ctx)
+  if (exec?.signal?.aborted) {
+    return { approved: false, feedback: '' }
+  }
   const reply = await userQuestions.ask({
     agent: exec?.agent,
     signal: exec?.signal,

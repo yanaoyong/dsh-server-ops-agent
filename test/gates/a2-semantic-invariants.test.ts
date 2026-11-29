@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -520,9 +520,40 @@ describe('Gate A2 · Semantic Invariants (Oracle) on Adversarial Dirty Data', ()
     assertSchemaVersionAndCompat(statusJson, { artifactName: 'exported status.json' })
     assertSchemaVersionAndCompat(snapshotsJson, { artifactName: 'exported snapshots.json' })
 
-    const n1Receipt = JSON.parse(
-      readFileSync(path.join(n1FixtureDir, 'job-receipt.v0.4.0-beta.2.json'), 'utf8')
+    // Execute job-runner.py in dry-run mode to verify newly emitted job receipt JSON carries schemaVersion
+    const jobsDir = path.join(tmp, 'jobs')
+    const resultsDir = path.join(tmp, 'results')
+    const restoresDir = path.join(tmp, 'restores')
+    const lockDir = path.join(tmp, 'lock')
+    mkdirSync(jobsDir, { recursive: true, mode: 0o700 })
+    mkdirSync(resultsDir, { recursive: true, mode: 0o750 })
+    mkdirSync(restoresDir, { recursive: true, mode: 0o750 })
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+    const jobFile = path.join(jobsDir, 'job-snap-compat01.json')
+    writeFileSync(
+      jobFile,
+      JSON.stringify({ schemaVersion: 1, jobId: 'job-snap-compat01', action: 'snapshot.now' })
     )
-    assertSchemaVersionAndCompat(n1Receipt, { artifactName: 'job receipt JSON' })
+    chmodSync(jobFile, 0o600)
+    const uid = String(process.getuid?.() ?? 0)
+    const runner = path.join(rootDir, 'linux/job-runner.py')
+    execFileSync('/usr/bin/python3', ['-I', runner], {
+      env: {
+        ...process.env,
+        SERVER_OPS_JOBS_DIR: jobsDir,
+        SERVER_OPS_RESULTS_DIR: resultsDir,
+        SERVER_OPS_RESTORE_ROOT: restoresDir,
+        SERVER_OPS_VAULTS_DIR: vaultsDir,
+        SERVER_OPS_LOCK_FILE: path.join(lockDir, 'job-runner.lock'),
+        SERVER_OPS_EXPECTED_UID: uid,
+        SERVER_OPS_ROOT_UID: uid,
+        SERVER_OPS_DRY_RUN: '1'
+      },
+      encoding: 'utf8'
+    })
+    const emittedReceipt = JSON.parse(
+      readFileSync(path.join(resultsDir, 'job-snap-compat01.json'), 'utf8')
+    )
+    assertSchemaVersionAndCompat(emittedReceipt, { artifactName: 'emitted job receipt JSON' })
   })
 })

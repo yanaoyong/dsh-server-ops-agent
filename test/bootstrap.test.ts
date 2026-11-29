@@ -45,7 +45,7 @@ describe('v0.4 build artifacts & DSH loader compatibility', () => {
 
     const toolMod = await import(toolPath)
     expect(toolMod.name).toBe('server-ops-readonly')
-    expect(toolMod.inject).toEqual(['tools', 'systemPrompt'])
+    expect(toolMod.inject).toEqual(['tools', 'systemPrompt', 'userQuestions'])
     expect(typeof toolMod.apply).toBe('function')
   })
 

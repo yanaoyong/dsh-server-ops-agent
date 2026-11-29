@@ -27,11 +27,17 @@ import {
   nowSec,
   type ServerLedger
 } from './ledger.js'
-import { computeLatestReportWindow, generateDueDailyReport, toDailyReportSummary } from './report.js'
+import {
+  computeLatestReportWindow,
+  generateDueDailyReport,
+  repairStaleDailyReports,
+  toDailyReportSummary
+} from './report.js'
 
 export interface ProbeMountRaw {
   mount: string
   device?: string
+  stDev?: number
   totalBytes: number
   usedBytes: number
   availBytes: number
@@ -119,6 +125,7 @@ export interface ProbeResultRaw {
   directorySizes?: Array<{
     path: string
     bytes: number
+    stDev?: number
   }>
 }
 
@@ -139,6 +146,7 @@ export interface SamplerOptions {
 const DEFAULT_HYSTERESIS_PCT = 2
 const DEFAULT_RETENTION_DAYS = 30
 const PRUNE_INTERVAL_SEC = 86400
+const DIR_SIZES_INTERVAL_SEC = 900
 
 export function createDefaultProbeRunner(probeScriptPath?: string, probesDir?: string): ProbeRunner {
   const candidates = [
@@ -272,6 +280,8 @@ export class OpsSampler {
   private latestOverview: OverviewResponse
   private lastSampleTs = 0
   private lastPruneTs = 0
+  private lastDirSizesTs = 0
+  private repairedReports = false
   private readonly mountAlarmState = new Map<string, boolean>()
   private memoryAlarmActive = false
 
@@ -341,7 +351,11 @@ export class OpsSampler {
     this.running = true
     const ts = this.nowFn()
     try {
-      const raw = await this.probeRunner(this.profile, this.abortController.signal)
+      const skipDirSizes = this.lastDirSizesTs > 0 && ts - this.lastDirSizesTs < DIR_SIZES_INTERVAL_SEC
+      const probeProfile = skipDirSizes
+        ? ({ ...this.profile, _skipDirectorySizes: true } as OpsProfile)
+        : this.profile
+      const raw = await this.probeRunner(probeProfile, this.abortController.signal)
       const overview = await this.ingestProbeResult(raw, raw.collectedAt ?? ts)
       this.latestOverview = overview
       this.lastSampleTs = overview.collectedAt
@@ -417,6 +431,7 @@ export class OpsSampler {
       mounts.push({
         mount: m.mount,
         ...(m.device ? { device: m.device } : {}),
+        ...(typeof m.stDev === 'number' ? { stDev: m.stDev } : {}),
         totalBytes: m.totalBytes,
         usedBytes: m.usedBytes,
         availBytes: m.availBytes,
@@ -575,6 +590,7 @@ export class OpsSampler {
           m.status,
           {
             mount: m.mount,
+            ...(typeof m.stDev === 'number' ? { stDev: m.stDev } : {}),
             totalBytes: m.totalBytes,
             usedBytes: m.usedBytes,
             availBytes: m.availBytes,
@@ -673,7 +689,10 @@ export class OpsSampler {
       }
 
       for (const d of raw.directorySizes ?? []) {
-        this.ledger.recordDirectorySize(host, d.path, d.bytes, ts)
+        this.ledger.recordDirectorySize(host, d.path, d.bytes, ts, 'probe', d.stDev ?? null)
+      }
+      if ((raw.directorySizes?.length ?? 0) > 0) {
+        this.lastDirSizesTs = ts
       }
 
       if (this.lastPruneTs === 0 || ts - this.lastPruneTs >= PRUNE_INTERVAL_SEC) {
@@ -684,9 +703,12 @@ export class OpsSampler {
 
     // Compute 24h deltas & sparklines after persisting
     for (const m of mounts) {
-      const delta = this.ledger.computeMountDelta24h(host, m.mount, ts)
+      const delta = this.ledger.computeMountDelta24h(host, m.mount, ts, this.profile.sampleIntervalSec)
       m.delta24hBytes = delta.delta24hBytes
       m.estimatedDaysLeft = delta.estimatedDaysLeft
+      if (delta.lowConfidence) {
+        m.lowConfidence = true
+      }
       m.sparkline = this.ledger.getSparkline(host, mountSignalName(m.mount), 'usedPct', 16)
     }
 
@@ -720,7 +742,13 @@ export class OpsSampler {
       status: securityStatus
     }
 
-    // Generate daily 07:00 report if due (deduplicated by date)
+    // Self-heal stale all-zero / legacy-polluted daily reports once per daemon startup
+    if (!this.repairedReports) {
+      repairStaleDailyReports(this.ledger, host, this.profile, ts)
+      this.repairedReports = true
+    }
+
+    // Generate daily 07:00 report if due (deduplicated by date, recomputes if stale all-zero)
     const win = computeLatestReportWindow(ts, this.profile.timezone, this.profile.dailyReportHour)
     const backupReceipt = this.backupManager.buildReportBackupReceipt(win.windowStart, win.windowEnd, ts)
     const latestReport = generateDueDailyReport(this.ledger, host, this.profile, ts, backupReceipt)

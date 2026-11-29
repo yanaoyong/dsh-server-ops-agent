@@ -154,6 +154,7 @@ def collect_mounts(profile):
     for mnt in sorted(discovered.keys()):
         try:
             st = os.statvfs(mnt)
+            lst = os.stat(mnt)
         except OSError:
             continue
         frsize = st.f_frsize or st.f_bsize or 4096
@@ -165,6 +166,7 @@ def collect_mounts(profile):
         inode_pct = round(100.0 * max(0, st.f_files - st.f_ffree) / max(1, st.f_files), 1) if st.f_files > 0 else 0.0
         entry = {
             'mount': mnt,
+            'stDev': lst.st_dev,
             'totalBytes': total_bytes,
             'usedBytes': used_bytes,
             'availBytes': avail_bytes,
@@ -175,6 +177,109 @@ def collect_mounts(profile):
             entry['device'] = discovered[mnt]
         mounts.append(entry)
     return mounts
+
+
+VIRTUAL_TOP_DIRS = frozenset((
+    '/proc', '/sys', '/dev', '/run', '/snap', '/lost+found',
+    '/Volumes', '/System', '/cores', '/net', '/home',
+))
+
+
+def collect_directory_sizes(profile, mounts):
+    """Low-frequency, bounded-time, read-only directory size probe respecting mount st_dev boundaries."""
+    if profile.get('_skipDirectorySizes') is True:
+        return []
+
+    mount_devs = {}
+    for m in mounts:
+        mp = m.get('mount')
+        dev = m.get('stDev')
+        if isinstance(mp, str) and isinstance(dev, int):
+            mount_devs[mp] = dev
+
+    candidates = []
+    seen = set()
+
+    def add_candidate(dir_path, expected_dev=None):
+        norm = dir_path.rstrip('/') or '/'
+        if norm == '/' or norm in seen or norm in VIRTUAL_TOP_DIRS:
+            return
+        try:
+            st = os.lstat(norm)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
+        if not os.access(norm, os.R_OK | os.X_OK):
+            return
+        if expected_dev is not None and st.st_dev != expected_dev:
+            return
+        seen.add(norm)
+        candidates.append((norm, st.st_dev))
+
+    # 1. Explicit profile watchDirs (if configured)
+    for wd in profile.get('watchDirs') or []:
+        if isinstance(wd, str) and wd.startswith('/'):
+            add_candidate(wd)
+
+    # 2. Well-known root-partition directories (strictly same st_dev as '/')
+    root_dev = mount_devs.get('/')
+    if root_dev is not None:
+        for base in ('/var/log', '/var/lib', '/var/cache', '/opt', '/tmp', '/etc', '/usr/local'):
+            add_candidate(base, root_dev)
+            if base == '/var/lib':
+                try:
+                    for name in sorted(os.listdir(base))[:12]:
+                        if name.startswith('.'):
+                            continue
+                        add_candidate(os.path.join(base, name), root_dev)
+                except OSError:
+                    pass
+
+    # 3. Direct readable subdirectories of non-root mounts (strictly same st_dev as that mount)
+    for mp, mdev in sorted(mount_devs.items()):
+        if mp == '/':
+            continue
+        try:
+            for name in sorted(os.listdir(mp))[:12]:
+                if name.startswith('.') or name == 'lost+found':
+                    continue
+                add_candidate(os.path.join(mp, name), mdev)
+        except OSError:
+            continue
+
+    results = []
+    deadline = time.monotonic() + 2.5
+    for dir_path, dev_id in candidates[:24]:
+        if time.monotonic() >= deadline:
+            break
+        remaining = max(0.2, min(0.8, deadline - time.monotonic()))
+        try:
+            proc = subprocess.run(
+                ['du', '-skx', dir_path],
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                stdin=subprocess.DEVNULL,
+            )
+            # du may return exit code 1 when some nested subdirs are unreadable by server-ops,
+            # while still printing the readable byte total on stdout.
+            line = (proc.stdout or '').strip().splitlines()
+            if not line:
+                continue
+            kb_token = line[-1].split()[0]
+            kb_val = int(kb_token)
+            if kb_val < 0:
+                continue
+            results.append({
+                'path': dir_path,
+                'bytes': kb_val * 1024,
+                'stDev': dev_id,
+            })
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            continue
+
+    return results
 
 
 def has_journal_visibility():
@@ -636,6 +741,7 @@ def main():
     now_ts = int(time.time())
     visible = has_journal_visibility()
     probe_snap, snap_stale = read_container_probe_snapshot(profile, now_ts)
+    mounts = collect_mounts(profile)
 
     payload = {
         'identity': read_machine_identity(),
@@ -645,7 +751,7 @@ def main():
         'cpu': collect_cpu(),
         'memory': collect_memory(),
         'oom': collect_oom(visible),
-        'mounts': collect_mounts(profile),
+        'mounts': mounts,
         'failedUnits': collect_failed_units(),
         'ssh': collect_ssh(now_ts, visible),
         'certs': collect_tls_certs(profile, now_ts),
@@ -653,6 +759,7 @@ def main():
         'httpProbes': collect_http_probes(profile, now_ts),
         'supervisors': collect_supervisor_checks(profile, now_ts, probe_snap, snap_stale),
         'externalProbes': collect_external_sample_dbs(profile, now_ts),
+        'directorySizes': collect_directory_sizes(profile, mounts),
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')
 

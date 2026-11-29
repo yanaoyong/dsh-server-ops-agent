@@ -1,9 +1,11 @@
 #!/usr/bin/python3 -I
 """Root-side keyless backup catalog exporter.
 
-Exports backup status, snapshot metadata, and normalized SQLite file indexes:
-  files(parent TEXT, name TEXT, path TEXT, kind TEXT, size INTEGER, mtime INTEGER)
-into /var/lib/server-ops-agent-root/catalog/<vaultId>/ (0750 root:server-ops-read, files 0640).
+Exports backup status, snapshot metadata, and compact path-dictionary SQLite file indexes:
+  parents(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)
+  files(parent_id INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+        size INTEGER, mtime INTEGER, PRIMARY KEY(parent_id, name)) WITHOUT ROWID
+into <catalog-root>/<vaultId>/ (0750 root:server-ops-read, files 0640).
 
 Security properties (B2 / F5):
 - NEVER copies any credentials, passphrases, GPG keys, or rclone tokens!
@@ -36,6 +38,14 @@ from pathlib import Path
 STAMP_RE = re.compile(r'duplicity-(?:full\.|inc\.[0-9]{8}T[0-9]{6}Z\.to\.)([0-9]{8}T[0-9]{6}Z)\.manifest\.gpg')
 VAULT_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$')
 SNAP_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$')
+SCHEMA_VERSION = 1
+
+PROVIDER_DEFAULT_LABELS = {
+    'baidu': '百度网盘',
+    'google-drive': 'Google Drive',
+    's3': '对象存储',
+    'rclone': '远端存储',
+}
 
 
 def resolve_root_dir_uid():
@@ -152,40 +162,88 @@ def atomic_write_json_dirfd(dir_fd: int, filename: str, data, read_gid: int):
         raise
 
 
+def inspect_exported_sqlite(db_path: Path):
+    """Return (row_count, is_dict_schema) for an existing exported SQLite file."""
+    try:
+        with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5.0) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if 'files' not in tables:
+                return 0, False
+            cols = {r[1] for r in conn.execute("PRAGMA table_info('files')").fetchall()}
+            is_dict = 'parents' in tables and 'parent_id' in cols and 'path' not in cols
+            row = conn.execute('SELECT COUNT(*) FROM files').fetchone()
+            return (int(row[0]) if row else 0), is_dict
+    except (OSError, sqlite3.Error):
+        return 0, False
+
+
 def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_gid: int) -> int:
+    """Create compact path-dictionary SQLite catalog (`parents` + `files` WITHOUT ROWID).
+
+    Each item yielded by `rows_iter` must be a tuple:
+      (parent_str, name_str, kind_str, size_or_none, mtime_or_none)
+    """
     if '/' in filename or filename in ('', '.', '..'):
         raise ValueError(f'Invalid SQLite filename: {filename}')
     count = 0
     with tempfile.TemporaryDirectory(prefix='server-ops-cat-') as work_dir:
         stage_path = Path(work_dir) / 'stage.sqlite'
         with sqlite3.connect(str(stage_path)) as conn:
+            conn.execute('PRAGMA page_size=4096')
             conn.execute('PRAGMA journal_mode=OFF')
             conn.execute('PRAGMA synchronous=OFF')
             conn.execute(
+                'CREATE TABLE parents('
+                'id INTEGER PRIMARY KEY, '
+                'path TEXT NOT NULL UNIQUE)'
+            )
+            conn.execute(
                 'CREATE TABLE files('
-                'parent TEXT NOT NULL, '
+                'parent_id INTEGER NOT NULL, '
                 'name TEXT NOT NULL, '
-                'path TEXT NOT NULL, '
                 'kind TEXT NOT NULL, '
                 'size INTEGER, '
                 'mtime INTEGER, '
-                'PRIMARY KEY(parent, name)) WITHOUT ROWID'
+                'PRIMARY KEY(parent_id, name)) WITHOUT ROWID'
             )
-            batch = []
-            for row in rows_iter:
-                batch.append(row)
+
+            parent_map = {}
+            next_pid = 1
+            parent_batch = []
+            file_batch = []
+
+            for parent_str, name_str, kind_str, size_val, mtime_val in rows_iter:
+                pid = parent_map.get(parent_str)
+                if pid is None:
+                    pid = next_pid
+                    next_pid += 1
+                    parent_map[parent_str] = pid
+                    parent_batch.append((pid, parent_str))
+                    if len(parent_batch) >= 10000:
+                        conn.executemany('INSERT INTO parents(id, path) VALUES(?,?)', parent_batch)
+                        parent_batch.clear()
+
+                file_batch.append((pid, name_str, kind_str, size_val, mtime_val))
                 count += 1
-                if len(batch) >= 10000:
+                if len(file_batch) >= 20000:
+                    if parent_batch:
+                        conn.executemany('INSERT INTO parents(id, path) VALUES(?,?)', parent_batch)
+                        parent_batch.clear()
                     conn.executemany(
-                        'INSERT OR REPLACE INTO files(parent, name, path, kind, size, mtime) VALUES(?,?,?,?,?,?)',
-                        batch,
+                        'INSERT OR REPLACE INTO files(parent_id, name, kind, size, mtime) VALUES(?,?,?,?,?)',
+                        file_batch,
                     )
-                    batch.clear()
-            if batch:
+                    file_batch.clear()
+
+            if parent_batch:
+                conn.executemany('INSERT INTO parents(id, path) VALUES(?,?)', parent_batch)
+                parent_batch.clear()
+            if file_batch:
                 conn.executemany(
-                    'INSERT OR REPLACE INTO files(parent, name, path, kind, size, mtime) VALUES(?,?,?,?,?,?)',
-                    batch,
+                    'INSERT OR REPLACE INTO files(parent_id, name, kind, size, mtime) VALUES(?,?,?,?,?)',
+                    file_batch,
                 )
+                file_batch.clear()
             conn.commit()
 
         tmp_name = f'.tmp-cat-{os.getpid()}-{secrets.token_hex(6)}'
@@ -239,8 +297,101 @@ def stat_regular_in_dirfd(dir_fd: int, filename: str):
     return None
 
 
-def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, expected_uid: int, read_gid: int):
-    """Export keyless snapshots + normalized SQLite catalogs from a legacy duplicity backup dir."""
+def compute_dir_size_bytes(target_dir: Path):
+    """Safely sum regular file sizes under target_dir without following symlinks."""
+    if not target_dir or not target_dir.is_dir() or target_dir.is_symlink():
+        return None
+    total = 0
+    seen_files = 0
+    try:
+        for root, _dirs, files in os.walk(str(target_dir), followlinks=False):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                try:
+                    st = os.lstat(fp)
+                    if stat.S_ISREG(st.st_mode):
+                        total += st.st_size
+                        seen_files += 1
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return total if seen_files > 0 else None
+
+
+def summarize_remote_copies(snapshots: list) -> list:
+    """Aggregate remote cloud copy status (B/G/R) from snapshot copy presence receipts."""
+    buckets = {}
+    order = []
+    for snap in snapshots:
+        for copy in snap.get('copies') or []:
+            code = copy.get('code')
+            provider = copy.get('provider')
+            if code == 'L' or provider == 'local':
+                continue
+            vid = str(copy.get('vaultId') or f'remote-{code}')
+            if vid not in buckets:
+                order.append(vid)
+                buckets[vid] = {
+                    'vaultId': vid,
+                    'code': code or 'R',
+                    'label': PROVIDER_DEFAULT_LABELS.get(provider, str(provider or vid)),
+                    'provider': provider or 'rclone',
+                    'lastSuccessAt': None,
+                    'lastAttemptAt': None,
+                    'snapshotCount': 0,
+                    'verifiedCount': 0,
+                    'latestState': None,
+                }
+            b = buckets[vid]
+            b['snapshotCount'] += 1
+            if b['latestState'] is None:
+                b['latestState'] = copy.get('state')
+            verified_at = copy.get('verifiedAt')
+            snap_ts = snap.get('ts')
+            if isinstance(snap_ts, (int, float)):
+                ts_int = int(snap_ts)
+                if b['lastAttemptAt'] is None or ts_int > b['lastAttemptAt']:
+                    b['lastAttemptAt'] = ts_int
+            if copy.get('state') == 'ok':
+                b['verifiedCount'] += 1
+                ok_ts = int(verified_at) if isinstance(verified_at, (int, float)) else (
+                    int(snap_ts) if isinstance(snap_ts, (int, float)) else None
+                )
+                if ok_ts is not None and (b['lastSuccessAt'] is None or ok_ts > b['lastSuccessAt']):
+                    b['lastSuccessAt'] = ok_ts
+
+    result = []
+    for vid in order:
+        b = buckets[vid]
+        if b['verifiedCount'] == 0:
+            status = 'unknown' if b['latestState'] == 'missing' else 'warn'
+        elif b['latestState'] == 'ok':
+            status = 'ok'
+        else:
+            status = 'warn'
+        result.append({
+            'vaultId': b['vaultId'],
+            'code': b['code'],
+            'label': b['label'],
+            'provider': b['provider'],
+            'status': status,
+            'lastSuccessAt': b['lastSuccessAt'],
+            'lastAttemptAt': b['lastAttemptAt'],
+            'snapshotCount': b['verifiedCount'],
+        })
+    return result
+
+
+def export_duplicity_legacy(
+    vault_cfg: dict,
+    out_dir: Path,
+    out_dir_fd: int,
+    expected_uid: int,
+    read_gid: int,
+    target_point: str = None,
+):
+    """Export keyless snapshots + compact path-dictionary SQLite catalogs from legacy duplicity."""
     vault_id = vault_cfg['id']
     base_dir = Path(vault_cfg['baseDir'])
     file_history_dir = Path(vault_cfg.get('fileHistoryDir') or (base_dir / 'file-history'))
@@ -286,6 +437,10 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
         except (OSError, ValueError, TypeError):
             pass
 
+    repo_size_bytes = compute_dir_size_bytes(repo_dir)
+    if repo_size_bytes is None and isinstance(vault_cfg.get('repoSizeBytes'), int):
+        repo_size_bytes = vault_cfg['repoSizeBytes']
+
     snaps_out = out_dir / 'snapshots'
     snaps_fd = open_or_create_verified_subdir(out_dir_fd, 'snapshots', expected_uid)
     try:
@@ -293,6 +448,7 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
         baidu_vault_id = vault_cfg.get('baiduVaultId', 'baidu-cloud')
         google_vault_id = vault_cfg.get('googleVaultId', 'google-drive')
         google_receipts = Path(vault_cfg['googleReceiptsDir']) if vault_cfg.get('googleReceiptsDir') else None
+        max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
 
         matched_versions = set()
         for started, row in sorted(records.items(), reverse=True):
@@ -312,12 +468,21 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
                     google_ok = False
 
             src_db = file_history_dir / f'{version}.sqlite'
-            has_db = src_db.is_file()
+            dest_name = f'{version}.sqlite'
+            has_src_db = src_db.is_file()
+            has_cached_db = stat_regular_in_dirfd(snaps_fd, dest_name) is not None
             total_files = 0
-            if has_db:
+            indexed = False
+
+            if has_src_db:
                 total_files = convert_legacy_sqlite(
-                    src_db, snaps_out, snaps_fd, f'{version}.sqlite', approx_meta, read_gid
+                    src_db, snaps_out, snaps_fd, dest_name, approx_meta, read_gid
                 )
+                indexed = True
+            elif has_cached_db:
+                cached_cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
+                total_files = cached_cnt
+                indexed = True
 
             copies = [
                 {'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': packed_at},
@@ -331,7 +496,9 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
                 'labels': ['duplicity-legacy'],
                 'copies': copies,
                 'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
-                'metadataComplete': bool(has_db and approx_meta),
+                'metadataComplete': bool(indexed and approx_meta),
+                'indexed': indexed,
+                'state': 'indexed' if indexed else 'unindexed',
             })
 
         if not snapshots and file_history_dir.is_dir():
@@ -351,28 +518,51 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
                     'copies': [{'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': ts}],
                     'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
                     'metadataComplete': bool(approx_meta),
+                    'indexed': True,
+                    'state': 'indexed',
                 })
 
         # Prune stale exported snapshot SQLites beyond maxIndexedSnapshots to cap disk usage
-        max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
         exported_names = sorted(
             [n for n in os.listdir(snaps_fd) if n.endswith('.sqlite') and not n.startswith('.')],
             reverse=True,
         )
-        for stale_name in exported_names[max_indexed:]:
-            try:
-                os.unlink(stale_name, dir_fd=snaps_fd)
-            except OSError:
-                pass
+        pinned = f'{target_point}.sqlite' if target_point else None
+        kept = set(exported_names[:max_indexed])
+        if pinned and pinned in exported_names:
+            kept.add(pinned)
+        for stale_name in exported_names:
+            if stale_name not in kept:
+                try:
+                    os.unlink(stale_name, dir_fd=snaps_fd)
+                except OSError:
+                    pass
+
+        # Re-sync indexed/state/totalFiles truth against actual exported SQLites remaining on disk
+        for snap in snapshots:
+            dest_name = f"{snap['point']}.sqlite"
+            if stat_regular_in_dirfd(snaps_fd, dest_name) is not None:
+                snap['indexed'] = True
+                snap['state'] = 'indexed'
+                if snap['changeSummary']['totalFiles'] <= 0:
+                    cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
+                    snap['changeSummary']['totalFiles'] = cnt
+            else:
+                snap['indexed'] = False
+                snap['state'] = 'unindexed'
+                snap['metadataComplete'] = False
     finally:
         os.close(snaps_fd)
 
     now_ts = int(time.time())
     last_success = snapshots[0]['ts'] if snapshots else None
+    remote_copies = summarize_remote_copies(snapshots)
+
     atomic_write_json_dirfd(
         out_dir_fd,
         'snapshots.json',
         {
+            'schemaVersion': SCHEMA_VERSION,
             'vaultId': vault_id,
             'engine': 'duplicity-legacy',
             'exportedAt': now_ts,
@@ -385,12 +575,15 @@ def export_duplicity_legacy(vault_cfg: dict, out_dir: Path, out_dir_fd: int, exp
         out_dir_fd,
         'status.json',
         {
+            'schemaVersion': SCHEMA_VERSION,
             'vaultId': vault_id,
             'engine': 'duplicity-legacy',
             'status': 'ok' if last_success else 'unknown',
             'lastSuccessAt': last_success,
             'lastAttemptAt': last_success,
             'snapshotCount': len(snapshots),
+            'repoSizeBytes': repo_size_bytes,
+            'remoteCopies': remote_copies,
             'locatorHint': vault_cfg.get('locatorHint', '/data/workspace-backup/volumes'),
             'encrypted': True,
             'exportedAt': now_ts,
@@ -405,25 +598,35 @@ def convert_legacy_sqlite(src_db: Path, snaps_out: Path, snaps_fd: int, dest_nam
     if existing_st is not None and not approx_meta:
         try:
             if existing_st.st_mtime >= src_db.stat().st_mtime:
-                dest_db = snaps_out / dest_name
-                with sqlite3.connect(f'file:{dest_db}?mode=ro', uri=True) as existing:
-                    cnt = existing.execute('SELECT COUNT(*) FROM files').fetchone()[0]
-                    if cnt > 0:
-                        return int(cnt)
-        except (OSError, sqlite3.Error):
+                cnt, is_dict = inspect_exported_sqlite(snaps_out / dest_name)
+                if is_dict and cnt > 0:
+                    return cnt
+        except OSError:
             pass
 
     def row_stream():
         with sqlite3.connect(f'file:{src_db}?mode=ro', uri=True) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             cols = {r[1] for r in conn.execute("PRAGMA table_info('files')").fetchall()}
-            if {'parent', 'name', 'path', 'kind', 'size', 'mtime'}.issubset(cols):
-                for parent, name, rel_path, kind, size, mtime in conn.execute(
-                    'SELECT parent, name, path, kind, size, mtime FROM files'
+            if 'parents' in tables and 'parent_id' in cols:
+                for parent, name, kind, size, mtime in conn.execute(
+                    'SELECT p.path, f.name, f.kind, f.size, f.mtime '
+                    'FROM files f JOIN parents p ON p.id = f.parent_id'
                 ):
                     yield (
                         decode_blob(parent),
                         decode_blob(name),
-                        decode_blob(rel_path),
+                        normalize_kind(decode_blob(kind)),
+                        size,
+                        mtime,
+                    )
+            elif {'parent', 'name', 'kind', 'size', 'mtime'}.issubset(cols):
+                for parent, name, kind, size, mtime in conn.execute(
+                    'SELECT parent, name, kind, size, mtime FROM files'
+                ):
+                    yield (
+                        decode_blob(parent),
+                        decode_blob(name),
                         normalize_kind(decode_blob(kind)),
                         size,
                         mtime,
@@ -436,7 +639,7 @@ def convert_legacy_sqlite(src_db: Path, snaps_out: Path, snaps_fd: int, dest_nam
                     meta = approx_meta.get(rel_path) if isinstance(approx_meta, dict) else None
                     size = meta.get('size') if isinstance(meta, dict) else None
                     mtime = meta.get('mtime') if isinstance(meta, dict) else None
-                    yield (parent, name, rel_path, normalize_kind(decode_blob(kind_raw)), size, mtime)
+                    yield (parent, name, normalize_kind(decode_blob(kind_raw)), size, mtime)
 
     return create_normalized_sqlite_dirfd(snaps_fd, dest_name, row_stream(), read_gid)
 
@@ -454,7 +657,7 @@ def parse_restic_iso_ts(text: str) -> int:
 
 
 def parse_restic_ls_json_lines(lines):
-    """Parse restic 0.12.1+ `restic ls --json <snapshot>` NDJSON output into normalized rows."""
+    """Parse restic 0.12.1+ `restic ls --json <snapshot>` NDJSON output into dict-schema rows."""
     rows = []
     for raw_line in lines:
         line = raw_line.strip()
@@ -476,12 +679,19 @@ def parse_restic_ls_json_lines(lines):
         size = obj.get('size')
         size_val = int(size) if isinstance(size, (int, float)) else None
         mtime_val = parse_restic_iso_ts(str(obj.get('mtime') or '')) or None
-        rows.append((parent, name, raw_path, kind, size_val, mtime_val))
+        rows.append((parent, name, kind, size_val, mtime_val))
     return rows
 
 
-def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid: int):
-    """Export keyless snapshots + normalized SQLite catalogs from restic (0.12.1 compatible).
+def export_restic(
+    vault_cfg: dict,
+    out_dir: Path,
+    out_dir_fd: int,
+    expected_uid: int,
+    read_gid: int,
+    target_point: str = None,
+):
+    """Export keyless snapshots + compact path-dictionary SQLite catalogs from restic (0.12.1 compatible).
 
     Never executes `restic migrate upgrade_repo_v2`.
     """
@@ -510,9 +720,16 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
             raise RuntimeError(f'restic snapshots failed: {proc.stderr.strip()[:200]}')
         snaps_raw = json.loads(proc.stdout or '[]')
 
+    repo_size_bytes = None
+    if isinstance(repo, str) and repo.startswith('/') and os.path.isdir(repo):
+        repo_size_bytes = compute_dir_size_bytes(Path(repo))
+    elif isinstance(vault_cfg.get('repoSizeBytes'), int):
+        repo_size_bytes = vault_cfg['repoSizeBytes']
+
+    snaps_out = out_dir / 'snapshots'
     snaps_fd = open_or_create_verified_subdir(out_dir_fd, 'snapshots', expected_uid)
     try:
-        max_index_snapshots = int(vault_cfg.get('maxIndexedSnapshots', 12))
+        max_index_snapshots = max(1, int(vault_cfg.get('maxIndexedSnapshots', 12)))
         provider = vault_cfg.get('provider', 'local')
         role = vault_cfg.get('role', 'local')
         code = 'L' if role == 'local' or provider == 'local' else 'R'
@@ -530,9 +747,25 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
             dest_name = f'{short_id}.sqlite'
             total_files = 0
             has_existing = stat_regular_in_dirfd(snaps_fd, dest_name) is not None
+            needs_export = False
+
+            if has_existing:
+                cached_cnt, is_dict = inspect_exported_sqlite(snaps_out / dest_name)
+                if is_dict and cached_cnt > 0:
+                    total_files = cached_cnt
+                else:
+                    total_files = cached_cnt
+                    needs_export = True
+            else:
+                needs_export = True
+
+            should_materialize = idx < max_index_snapshots or (
+                target_point is not None and target_point in (short_id, full_id)
+            )
+            indexed = has_existing
             metadata_complete = has_existing
 
-            if idx < max_index_snapshots and not has_existing:
+            if should_materialize and needs_export:
                 ls_lines = None
                 if vault_cfg.get('lsJsonDir'):
                     ls_file = Path(vault_cfg['lsJsonDir']) / f'{short_id}.jsonl'
@@ -552,8 +785,8 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
 
                 if ls_lines is not None:
                     rows = parse_restic_ls_json_lines(ls_lines)
-                    create_normalized_sqlite_dirfd(snaps_fd, dest_name, rows, read_gid)
-                    total_files = len(rows)
+                    total_files = create_normalized_sqlite_dirfd(snaps_fd, dest_name, rows, read_gid)
+                    indexed = True
                     metadata_complete = True
 
             snapshots.append({
@@ -564,15 +797,34 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
                 'copies': [{'vaultId': vault_id, 'code': code, 'provider': provider, 'state': 'ok', 'verifiedAt': ts}],
                 'changeSummary': {'added': 0, 'modified': 0, 'deleted': 0, 'totalFiles': total_files},
                 'metadataComplete': metadata_complete,
+                'indexed': indexed,
+                'state': 'indexed' if indexed else 'unindexed',
             })
 
         keep_names = {f"{s['point']}.sqlite" for s in snapshots[:max_index_snapshots]}
+        if target_point:
+            for s in snapshots:
+                if target_point in (s['point'], s['version']):
+                    keep_names.add(f"{s['point']}.sqlite")
         for stale_name in os.listdir(snaps_fd):
             if stale_name.endswith('.sqlite') and not stale_name.startswith('.') and stale_name not in keep_names:
                 try:
                     os.unlink(stale_name, dir_fd=snaps_fd)
                 except OSError:
                     pass
+
+        for snap in snapshots:
+            dest_name = f"{snap['point']}.sqlite"
+            if stat_regular_in_dirfd(snaps_fd, dest_name) is not None:
+                snap['indexed'] = True
+                snap['state'] = 'indexed'
+                if snap['changeSummary']['totalFiles'] <= 0:
+                    cnt, _ = inspect_exported_sqlite(snaps_out / dest_name)
+                    snap['changeSummary']['totalFiles'] = cnt
+            else:
+                snap['indexed'] = False
+                snap['state'] = 'unindexed'
+                snap['metadataComplete'] = False
     finally:
         os.close(snaps_fd)
 
@@ -582,6 +834,7 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
         out_dir_fd,
         'snapshots.json',
         {
+            'schemaVersion': SCHEMA_VERSION,
             'vaultId': vault_id,
             'engine': 'restic',
             'exportedAt': now_ts,
@@ -594,12 +847,14 @@ def export_restic(vault_cfg: dict, out_dir_fd: int, expected_uid: int, read_gid:
         out_dir_fd,
         'status.json',
         {
+            'schemaVersion': SCHEMA_VERSION,
             'vaultId': vault_id,
             'engine': 'restic',
             'status': 'ok' if last_success else 'unknown',
             'lastSuccessAt': last_success,
             'lastAttemptAt': last_success,
             'snapshotCount': len(snapshots),
+            'repoSizeBytes': repo_size_bytes,
             'locatorHint': vault_cfg.get('locatorHint', '/var/backups/restic-local'),
             'encrypted': True,
             'resticVersion': vault_cfg.get('resticVersion', '0.12.1'),
@@ -615,12 +870,17 @@ def main():
     parser = argparse.ArgumentParser(description='Export keyless backup catalogs for server-ops-agent')
     parser.add_argument('--vaults-dir', default=os.environ.get('SERVER_OPS_VAULTS_DIR', '/etc/server-ops-agent/vaults.d'))
     parser.add_argument('--catalog-root', default=os.environ.get('SERVER_OPS_CATALOG_ROOT', '/var/lib/server-ops-agent-root/catalog'))
+    parser.add_argument('--vault-id', default=None, help='Optional single vaultId to export')
+    parser.add_argument('--point', default=None, help='Optional snapshot point to materialize on demand')
     args = parser.parse_args()
 
     vaults_dir = Path(args.vaults_dir)
     catalog_root = Path(args.catalog_root)
     expected_uid = resolve_root_dir_uid()
     read_gid = resolve_read_gid()
+
+    if args.point and not SNAP_ID_RE.fullmatch(args.point):
+        raise ValueError(f'Invalid --point value: {args.point}')
 
     # Strictly verify catalog_root and its parent before touching anything (rejects symlinks)
     catalog_root_fd = open_verified_dir(catalog_root, expected_uid)
@@ -637,15 +897,21 @@ def main():
                     vault_id = cfg.get('id') or cfg_file.stem
                     if not VAULT_ID_RE.fullmatch(vault_id):
                         continue
+                    if args.vault_id and vault_id != args.vault_id:
+                        continue
                     cfg['id'] = vault_id
                     out_dir = catalog_root / vault_id
                     out_dir_fd = open_or_create_verified_subdir(catalog_root_fd, vault_id, expected_uid)
                     try:
                         engine = cfg.get('engine')
                         if engine == 'duplicity-legacy':
-                            results.append(export_duplicity_legacy(cfg, out_dir, out_dir_fd, expected_uid, read_gid))
+                            results.append(
+                                export_duplicity_legacy(cfg, out_dir, out_dir_fd, expected_uid, read_gid, args.point)
+                            )
                         elif engine == 'restic':
-                            results.append(export_restic(cfg, out_dir_fd, expected_uid, read_gid))
+                            results.append(
+                                export_restic(cfg, out_dir, out_dir_fd, expected_uid, read_gid, args.point)
+                            )
                     finally:
                         os.close(out_dir_fd)
                 except Exception as err:

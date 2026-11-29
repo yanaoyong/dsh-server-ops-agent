@@ -78,6 +78,7 @@ export interface CaseRow {
 export interface MountDeltaResult {
   delta24hBytes: number | null
   estimatedDaysLeft: number | null
+  lowConfidence?: boolean
 }
 
 const RANGE_SECONDS: Record<HistoryRange, number> = {
@@ -253,6 +254,7 @@ export class ServerLedger {
     this.ensureColumn('cases', 'title', 'TEXT')
     this.ensureColumn('cases', 'summary', 'TEXT')
     this.ensureColumn('cases', 'read_at', 'INT')
+    this.ensureColumn('directory_sizes', 'dev_id', 'INT')
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS samples_host_source_ts ON samples(host, source, ts);
@@ -431,12 +433,23 @@ export class ServerLedger {
     return this.db.isTransaction ? run() : this.atomic(run)
   }
 
-  recordDirectorySize(host: string, dirPath: string, bytes: number, ts = nowSec(), reason = 'probe'): void {
+  recordDirectorySize(
+    host: string,
+    dirPath: string,
+    bytes: number,
+    ts = nowSec(),
+    reason = 'probe',
+    devId: number | null = null
+  ): void {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+      return
+    }
+    const safeDev = typeof devId === 'number' && Number.isInteger(devId) ? devId : null
     this.db
       .prepare(
-        'INSERT OR REPLACE INTO directory_sizes(host, source, ts, bytes, reason) VALUES(?, ?, ?, ?, ?)'
+        'INSERT OR REPLACE INTO directory_sizes(host, source, ts, bytes, reason, dev_id) VALUES(?, ?, ?, ?, ?, ?)'
       )
-      .run(host, dirPath, ts, Math.max(0, Math.round(bytes)), reason)
+      .run(host, dirPath, ts, Math.max(0, Math.round(bytes)), reason, safeDev)
   }
 
   recordSshMinute(host: string, minuteTs: number, failures: number, checked = nowSec()): void {
@@ -497,7 +510,12 @@ export class ServerLedger {
     return values
   }
 
-  computeMountDelta24h(host: string, mount: string, nowTs = nowSec()): MountDeltaResult {
+  computeMountDelta24h(
+    host: string,
+    mount: string,
+    nowTs = nowSec(),
+    sampleIntervalSec = 60
+  ): MountDeltaResult {
     const signal = mountSignalName(mount)
     const fallbackLegacy = mount === '/' ? '主机容量' : `挂载容量 ${mount}`
     const since = nowTs - 24 * 3600
@@ -538,24 +556,7 @@ export class ServerLedger {
       }
     }
 
-    if (points.length < 2) {
-      return { delta24hBytes: null, estimatedDaysLeft: null }
-    }
-
-    const first = points[0]
-    const last = points[points.length - 1]
-    const spanSec = last.ts - first.ts
-    if (spanSec < 3600) {
-      return { delta24hBytes: null, estimatedDaysLeft: null }
-    }
-
-    // Positive delta means used bytes increased (available bytes decreased)
-    const rawDelta = first.availBytes - last.availBytes
-    const delta24hBytes = Math.round((rawDelta * 86400) / spanSec)
-    const estimatedDaysLeft =
-      delta24hBytes > 0 ? Number((last.availBytes / delta24hBytes).toFixed(1)) : null
-
-    return { delta24hBytes, estimatedDaysLeft }
+    return evaluateMountDelta24hPoints(points, since, nowTs, sampleIntervalSec)
   }
 
   getContainerRestartDelta24h(host: string, containerName: string, currentRestarts: number, nowTs = nowSec()): number {
@@ -659,35 +660,134 @@ export class ServerLedger {
     }
   }
 
-  queryTopDirs(host: string, mountPrefix: string, nowTs = nowSec(), limit = 8): DirectoryUsageItem[] {
+  private discoverKnownMounts(host: string): Array<{ mount: string; stDev: number | null }> {
+    const mountMap = new Map<string, number | null>()
+    const sigRows = this.db
+      .prepare(
+        `SELECT DISTINCT signal FROM samples
+         WHERE host=? AND (signal LIKE 'disk:/%' OR signal LIKE '挂载容量 /%')`
+      )
+      .all(host) as Array<{ signal: string }>
+
+    for (const r of sigRows) {
+      const m = r.signal.startsWith('disk:')
+        ? normalizeMount(r.signal.slice(5))
+        : normalizeMount(r.signal.slice('挂载容量 '.length))
+      if (!mountMap.has(m)) {
+        mountMap.set(m, null)
+      }
+    }
+
+    for (const m of mountMap.keys()) {
+      const latest = this.getLatestSample(host, mountSignalName(m))
+      if (!latest) continue
+      try {
+        const parsed = JSON.parse(latest.value) as Record<string, unknown>
+        if (typeof parsed.stDev === 'number' && Number.isInteger(parsed.stDev)) {
+          mountMap.set(m, parsed.stDev)
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return [...mountMap.entries()].map(([mount, stDev]) => ({ mount, stDev }))
+  }
+
+  queryTopDirs(
+    host: string,
+    mountPrefix: string,
+    nowTs = nowSec(),
+    limit = 8,
+    knownMounts?: Array<string | { mount: string; stDev?: number | null }>
+  ): DirectoryUsageItem[] {
+    const targetMount = normalizeMount(mountPrefix)
+
+    // Strictly exclude NULL bytes rows so `null - null === 0` or `bytes: null` can never leak
     const latestRows = this.db
       .prepare(
-        `SELECT d.source, d.bytes, d.ts
+        `SELECT d.source, d.bytes, d.ts, d.dev_id
          FROM directory_sizes d
          INNER JOIN (
-           SELECT source, MAX(ts) AS max_ts FROM directory_sizes WHERE host=? GROUP BY source
+           SELECT source, MAX(ts) AS max_ts
+           FROM directory_sizes
+           WHERE host=? AND bytes IS NOT NULL
+           GROUP BY source
          ) latest ON latest.source = d.source AND latest.max_ts = d.ts
-         WHERE d.host=?
+         WHERE d.host=? AND d.bytes IS NOT NULL
          ORDER BY d.bytes DESC`
       )
-      .all(host, host) as Array<{ source: string; bytes: number; ts: number }>
+      .all(host, host) as Array<{ source: string; bytes: number; ts: number; dev_id: number | null }>
 
-    const prefix = mountPrefix === '/' ? '/' : `${mountPrefix.replace(/\/+$/, '')}/`
-    const filtered = latestRows.filter(
-      (r) => mountPrefix === '/' || r.source === mountPrefix || r.source.startsWith(prefix)
+    const discovered = this.discoverKnownMounts(host)
+    const mountSpecs = new Map<string, number | null>()
+    for (const item of discovered) {
+      mountSpecs.set(item.mount, item.stDev)
+    }
+    if (knownMounts) {
+      for (const km of knownMounts) {
+        if (typeof km === 'string') {
+          const norm = normalizeMount(km)
+          if (!mountSpecs.has(norm)) mountSpecs.set(norm, null)
+        } else {
+          const norm = normalizeMount(km.mount)
+          mountSpecs.set(norm, km.stDev ?? mountSpecs.get(norm) ?? null)
+        }
+      }
+    }
+
+    const targetStDev = mountSpecs.get(targetMount) ?? null
+    const childMounts = [...mountSpecs.keys()].filter(
+      (other) => other !== targetMount && isPathWithinMount(other, targetMount)
     )
+
+    // Fallback non-root volume exclusion ONLY when querying '/' with no mount inventory in ledger
+    // and rows lack st_dev (e.g. legacy imported rows before mount samples exist).
+    const useFallbackNonRootExclusion =
+      targetMount === '/' && mountSpecs.size === 0
+
+    const filtered = latestRows.filter((r) => {
+      if (typeof r.bytes !== 'number' || !Number.isFinite(r.bytes)) return false
+      if (!isPathWithinMount(r.source, targetMount)) return false
+      for (const child of childMounts) {
+        if (isPathWithinMount(r.source, child)) return false
+      }
+      if (
+        targetStDev !== null &&
+        r.dev_id !== null &&
+        r.dev_id !== undefined &&
+        r.dev_id !== targetStDev
+      ) {
+        return false
+      }
+      if (useFallbackNonRootExclusion && (r.dev_id === null || r.dev_id === undefined)) {
+        for (const sep of FALLBACK_SEPARATE_MOUNT_ROOTS) {
+          if (isPathWithinMount(r.source, sep)) return false
+        }
+      }
+      return true
+    })
 
     const since = nowTs - 24 * 3600
     return filtered.slice(0, limit).map((row) => {
+      // Strictly require non-NULL historical baseline so `bytes - null === bytes` can never occur
       const older = this.db
         .prepare(
-          'SELECT bytes FROM directory_sizes WHERE host=? AND source=? AND ts>=? AND ts<? ORDER BY ts ASC LIMIT 1'
+          `SELECT bytes FROM directory_sizes
+           WHERE host=? AND source=? AND ts>=? AND ts<? AND bytes IS NOT NULL
+           ORDER BY ts ASC LIMIT 1`
         )
         .get(host, row.source, since, row.ts) as { bytes: number } | undefined
+      const delta24hBytes =
+        older && typeof older.bytes === 'number' && Number.isFinite(older.bytes)
+          ? row.bytes - older.bytes
+          : null
       return {
         path: row.source,
         bytes: row.bytes,
-        delta24hBytes: older ? row.bytes - older.bytes : null
+        delta24hBytes,
+        ...(typeof row.dev_id === 'number' ? { stDev: row.dev_id } : {}),
+        observedAt: row.ts
       }
     })
   }
@@ -821,14 +921,41 @@ export class ServerLedger {
     }
   }
 
-  saveDailyReport(host: string, report: ReportDetailResponse): boolean {
+  saveDailyReport(
+    host: string,
+    report: ReportDetailResponse,
+    options: { overwrite?: boolean } = {}
+  ): boolean {
     return this.atomic(() => {
       const existing = this.db
         .prepare('SELECT 1 FROM daily_reports WHERE host=? AND date=?')
         .get(host, report.date)
-      if (existing) return false
+      if (existing && !options.overwrite) return false
 
       const body = JSON.stringify(report)
+      if (existing && options.overwrite) {
+        this.db
+          .prepare(
+            `UPDATE daily_reports
+             SET id=?, window_start=?, window_end=?, generated_at=?, status=?, body=?
+             WHERE host=? AND date=?`
+          )
+          .run(
+            report.id,
+            report.windowStart,
+            report.windowEnd,
+            report.generatedAt,
+            report.status,
+            body,
+            host,
+            report.date
+          )
+        this.db
+          .prepare('INSERT OR REPLACE INTO reports(host, end, created, body) VALUES(?, ?, ?, ?)')
+          .run(host, report.windowEnd, report.generatedAt, body)
+        return true
+      }
+
       this.db
         .prepare(
           `INSERT INTO daily_reports(id, host, date, window_start, window_end, generated_at, status, body)
@@ -850,6 +977,21 @@ export class ServerLedger {
         .run(host, report.windowEnd, report.generatedAt, body)
       return true
     })
+  }
+
+  listRecentDailyReports(host: string, limit = 7): ReportDetailResponse[] {
+    const rows = this.db
+      .prepare('SELECT body FROM daily_reports WHERE host=? ORDER BY generated_at DESC LIMIT ?')
+      .all(host, limit) as Array<{ body: string }>
+    const out: ReportDetailResponse[] = []
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.body) as ReportDetailResponse)
+      } catch {
+        // skip corrupted row
+      }
+    }
+    return out
   }
 
   queryReportDetail(host: string, req: ReportDetailRequest = {}): ReportDetailResponse | null {
@@ -1000,6 +1142,132 @@ export class ServerLedger {
     }
     return this.db.isTransaction ? run() : this.atomic(run)
   }
+}
+
+const FALLBACK_SEPARATE_MOUNT_ROOTS = [
+  '/data',
+  '/srv',
+  '/mnt',
+  '/media',
+  '/boot',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/run'
+] as const
+
+function normalizeMount(m: string): string {
+  if (m === '/') return '/'
+  return m.replace(/\/+$/, '') || '/'
+}
+
+function isPathWithinMount(targetPath: string, mountPath: string): boolean {
+  const normMount = normalizeMount(mountPath)
+  const normTarget = normalizeMount(targetPath)
+  if (normMount === '/') return normTarget.startsWith('/')
+  return normTarget === normMount || normTarget.startsWith(`${normMount}/`)
+}
+
+const STEP_JUMP_MIN_BYTES = 512 * 1024 * 1024 // 512 MiB single-step drop threshold
+const MIN_EXTRAPOLATION_COVERAGE_RATIO = 0.8
+
+/**
+ * Evaluates 24h mount space delta while guarding against blind linear extrapolation
+ * over low-coverage sampling blind spots (< 80%) or sharp one-time step jumps.
+ */
+export function evaluateMountDelta24hPoints(
+  points: Array<{ ts: number; availBytes: number }>,
+  windowStart: number,
+  windowEnd: number,
+  sampleIntervalSec = 60
+): MountDeltaResult {
+  if (points.length < 2) {
+    return { delta24hBytes: null, estimatedDaysLeft: null, lowConfidence: true }
+  }
+
+  const first = points[0]
+  const last = points[points.length - 1]
+  const spanSec = last.ts - first.ts
+  const windowSec = Math.max(1, windowEnd - windowStart)
+
+  if (spanSec < 3600) {
+    return { delta24hBytes: null, estimatedDaysLeft: null, lowConfidence: true }
+  }
+
+  // Estimate effective sampling interval from median positive delta between consecutive samples
+  const stepDeltas: number[] = []
+  for (let i = 1; i < points.length; i++) {
+    const dt = points[i].ts - points[i - 1].ts
+    if (dt > 0) stepDeltas.push(dt)
+  }
+  stepDeltas.sort((a, b) => a - b)
+  const medianStep =
+    stepDeltas.length > 0 ? stepDeltas[Math.floor(stepDeltas.length / 2)] : sampleIntervalSec
+  const gapThreshold = Math.max(
+    sampleIntervalSec * 3,
+    Math.min(7200, Math.round(medianStep * 2.5)),
+    900
+  )
+
+  const gaps = computeGaps(
+    points.map((p) => p.ts),
+    windowStart,
+    windowEnd,
+    gapThreshold
+  )
+  const gapSec = gaps.reduce((acc, g) => acc + Math.max(0, g[1] - g[0]), 0)
+  const coverageRatio = Math.max(0, Math.min(1, (windowSec - gapSec) / windowSec))
+
+  // Positive rawDelta means used bytes increased (available bytes decreased)
+  const rawDelta = first.availBytes - last.availBytes
+
+  // Detect sharp one-time step jumps (e.g. one-time install/download drop followed by flat usage)
+  let hasStepJump = false
+  if (points.length >= 3) {
+    let maxStepDrop = 0
+    for (let i = 1; i < points.length; i++) {
+      const drop = points[i - 1].availBytes - points[i].availBytes
+      if (drop > maxStepDrop) maxStepDrop = drop
+    }
+    if (maxStepDrop >= STEP_JUMP_MIN_BYTES) {
+      hasStepJump = true
+    } else if (
+      points.length >= 6 &&
+      rawDelta >= 128 * 1024 * 1024 &&
+      maxStepDrop >= rawDelta * 0.6
+    ) {
+      hasStepJump = true
+    }
+
+    // Also detect multi-sample burst drop within any 5-minute window (>= 512 MiB and >= 60% of net change)
+    if (!hasStepJump && rawDelta >= STEP_JUMP_MIN_BYTES) {
+      let left = 0
+      for (let right = 1; right < points.length; right++) {
+        while (left < right && points[right].ts - points[left].ts > 300) {
+          left++
+        }
+        const burstDrop = points[left].availBytes - points[right].availBytes
+        if (burstDrop >= STEP_JUMP_MIN_BYTES && burstDrop >= rawDelta * 0.6) {
+          hasStepJump = true
+          break
+        }
+      }
+    }
+  }
+
+  if (coverageRatio < MIN_EXTRAPOLATION_COVERAGE_RATIO || hasStepJump) {
+    return {
+      delta24hBytes: null,
+      estimatedDaysLeft: null,
+      lowConfidence: true
+    }
+  }
+
+  const delta24hBytes = Math.round((rawDelta * 86400) / spanSec)
+  const estimatedDaysLeft =
+    delta24hBytes > 0 ? Number((last.availBytes / delta24hBytes).toFixed(1)) : null
+
+  return { delta24hBytes, estimatedDaysLeft, lowConfidence: false }
 }
 
 export function mountSignalName(mount: string): string {

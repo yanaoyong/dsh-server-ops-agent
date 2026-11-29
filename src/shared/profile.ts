@@ -72,12 +72,21 @@ export interface VaultProfileConfig {
   readOnly: boolean
 }
 
+export interface StorageConfig {
+  dataDir?: string
+  catalogMaxSnapshots?: number
+  restoreTtlHours?: number
+  restoreMaxTotalMb?: number
+}
+
 export interface OpsProfile {
   schemaVersion: 1
   hostId?: string
   timezone: string
   dailyReportHour: number
   sampleIntervalSec: number
+  storage?: StorageConfig
+  watchDirs?: string[]
   thresholds: ThresholdsConfig
   containers: ContainerWatchConfig[]
   httpProbes: HttpProbeConfig[]
@@ -137,6 +146,8 @@ const ALLOWED_TOP_KEYS = new Set([
   'timezone',
   'dailyReportHour',
   'sampleIntervalSec',
+  'storage',
+  'watchDirs',
   'thresholds',
   'containers',
   'httpProbes',
@@ -144,6 +155,13 @@ const ALLOWED_TOP_KEYS = new Set([
   'externalSampleDbs',
   'supervisorChecks',
   'vaults'
+])
+
+const ALLOWED_STORAGE_KEYS = new Set([
+  'dataDir',
+  'catalogMaxSnapshots',
+  'restoreTtlHours',
+  'restoreMaxTotalMb'
 ])
 
 const ALLOWED_THRESHOLD_KEYS = new Set([
@@ -598,6 +616,8 @@ export function validateProfile(raw: unknown): OpsProfile {
       ? 60
       : assertIntegerRange(obj.sampleIntervalSec, 'profile.sampleIntervalSec', 15, 3600)
 
+  const storage = validateStorage(obj.storage)
+  const watchDirs = validateWatchDirs(obj.watchDirs)
   const thresholds = validateThresholds(obj.thresholds)
   const containers = validateContainers(obj.containers)
   const httpProbes = validateHttpProbes(obj.httpProbes)
@@ -615,6 +635,8 @@ export function validateProfile(raw: unknown): OpsProfile {
     timezone,
     dailyReportHour,
     sampleIntervalSec,
+    ...(storage !== undefined ? { storage } : {}),
+    ...(watchDirs !== undefined ? { watchDirs } : {}),
     thresholds,
     containers,
     httpProbes,
@@ -623,6 +645,39 @@ export function validateProfile(raw: unknown): OpsProfile {
     supervisorChecks,
     vaults
   }
+}
+
+function validateStorage(raw: unknown): StorageConfig | undefined {
+  if (raw === undefined) return undefined
+  const obj = assertPlainObject(raw, 'profile.storage')
+  assertAllowedKeys(obj, ALLOWED_STORAGE_KEYS, 'profile.storage')
+  const dataDir =
+    obj.dataDir === undefined ? undefined : assertAbsPath(obj.dataDir, 'profile.storage.dataDir')
+  const catalogMaxSnapshots =
+    obj.catalogMaxSnapshots === undefined
+      ? undefined
+      : assertIntegerRange(obj.catalogMaxSnapshots, 'profile.storage.catalogMaxSnapshots', 1, 100)
+  const restoreTtlHours =
+    obj.restoreTtlHours === undefined
+      ? undefined
+      : assertIntegerRange(obj.restoreTtlHours, 'profile.storage.restoreTtlHours', 1, 720)
+  const restoreMaxTotalMb =
+    obj.restoreMaxTotalMb === undefined
+      ? undefined
+      : assertIntegerRange(obj.restoreMaxTotalMb, 'profile.storage.restoreMaxTotalMb', 64, 1024 * 1024)
+  return {
+    ...(dataDir !== undefined ? { dataDir } : {}),
+    ...(catalogMaxSnapshots !== undefined ? { catalogMaxSnapshots } : {}),
+    ...(restoreTtlHours !== undefined ? { restoreTtlHours } : {}),
+    ...(restoreMaxTotalMb !== undefined ? { restoreMaxTotalMb } : {})
+  }
+}
+
+function validateWatchDirs(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) throw new Error('profile.watchDirs must be an array')
+  if (raw.length > 64) throw new Error('profile.watchDirs must contain at most 64 paths')
+  return raw.map((item, idx) => assertAbsPath(item, `profile.watchDirs[${idx}]`))
 }
 
 export function parseAndValidateProfile(yamlText: string): OpsProfile {

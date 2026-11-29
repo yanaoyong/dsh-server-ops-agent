@@ -17,6 +17,7 @@ import {
   diffCatalogSnapshots,
   type ExportedSnapshotsFile,
   type ExportedVaultStatus,
+  findSnapshotDbPath,
   readJsonIfExists,
   resolveVaultCatalogDir,
   type RestoreTargetVerification,
@@ -107,7 +108,14 @@ export class ResticAdapter implements BackupReadAdapter {
     const limit = Math.min(200, Math.max(1, req.limit ?? 50))
     const offset = req.cursor ? Math.max(0, Number.parseInt(req.cursor, 10) || 0) : 0
     const sorted = [...this.readSnapshotsFile().snapshots].sort((a, b) => b.ts - a.ts)
-    const page = sorted.slice(offset, offset + limit)
+    const page = sorted.slice(offset, offset + limit).map((snap) => {
+      const hasDb = Boolean(findSnapshotDbPath(this.catalogDir, snap))
+      return {
+        ...snap,
+        indexed: hasDb,
+        state: hasDb ? ('indexed' as const) : ('unindexed' as const)
+      }
+    })
     const nextCursor = offset + page.length < sorted.length ? String(offset + page.length) : null
     return {
       snapshots: page,

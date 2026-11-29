@@ -115,13 +115,15 @@ export class ServerOpsDaemon {
 
     const rootStateDir =
       options.rootStateDir ?? process.env.SERVER_OPS_ROOT_STATE ?? '/var/lib/server-ops-agent-root'
+    const profileDataDir = this.loadedProfile.profile.storage?.dataDir
+    const dataRoot = profileDataDir ?? rootStateDir
     const catalogRoot =
-      options.catalogRoot ?? process.env.SERVER_OPS_CATALOG ?? path.join(rootStateDir, 'catalog')
+      options.catalogRoot ?? process.env.SERVER_OPS_CATALOG ?? path.join(dataRoot, 'catalog')
     const jobsDir = options.jobsDir ?? process.env.SERVER_OPS_JOBS ?? path.join(this.stateDir, 'jobs')
     const resultsDir =
       options.resultsDir ?? process.env.SERVER_OPS_RESULTS ?? path.join(rootStateDir, 'results')
     const restoreRoot =
-      options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(rootStateDir, 'restores')
+      options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(dataRoot, 'restores')
     const probesDir =
       options.probesDir ?? process.env.SERVER_OPS_PROBES_DIR ?? path.join(rootStateDir, 'probes')
 

@@ -20,7 +20,9 @@ import { pathToFileURL } from 'node:url'
 
 export const SIGNAL_MAP = new Map([
   ['SSH 连接', '本机采集'],
-  ['失败单元', 'systemd-failed']
+  ['失败单元', 'systemd-failed'],
+  ['内核 OOM', 'oom'],
+  ['可疑 IP', 'security:ssh']
 ])
 
 export function mapSignalName(signal) {
@@ -128,7 +130,8 @@ export function importLedger(options) {
     journalMinutesImported: 0,
     directorySizesImported: 0,
     vmSamplesImported: 0,
-    vmSamplesSkipped: 0
+    vmSamplesSkipped: 0,
+    staleEmptyReportsCleared: 0
   }
 
   try {
@@ -295,6 +298,40 @@ export function importLedger(options) {
             'vm-import'
           )
           stats.vmSamplesImported++
+        }
+      }
+    }
+
+    // Purge stale all-zero daily reports whose windows now contain imported samples
+    const hasDailyReports = Boolean(
+      targetDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_reports'").get()
+    )
+    if (hasDailyReports && (stats.samplesImported > 0 || stats.vmSamplesImported > 0)) {
+      const existingReports = targetDb
+        .prepare('SELECT id, window_start, window_end, body FROM daily_reports WHERE host=?')
+        .all(targetHost)
+      const countWindowStmt = targetDb.prepare(
+        'SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND ts>=? AND ts<?'
+      )
+      const deleteReportStmt = targetDb.prepare('DELETE FROM daily_reports WHERE host=? AND id=?')
+      for (const rep of existingReports) {
+        let reportedSamples = 0
+        try {
+          const parsed = JSON.parse(rep.body)
+          if (Array.isArray(parsed.coverage)) {
+            for (const c of parsed.coverage) {
+              if (typeof c?.sampleCount === 'number') reportedSamples += c.sampleCount
+            }
+          }
+        } catch {
+          reportedSamples = 0
+        }
+        if (reportedSamples === 0) {
+          const cnt = countWindowStmt.get(targetHost, rep.window_start, rep.window_end)?.cnt ?? 0
+          if (cnt > 0) {
+            deleteReportStmt.run(targetHost, rep.id)
+            stats.staleEmptyReportsCleared++
+          }
         }
       }
     }
