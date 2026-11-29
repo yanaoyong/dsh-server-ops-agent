@@ -16,6 +16,9 @@ export type InvariantId =
   | 'INV-honesty'
   | 'INV-change-summary'
   | 'INV-compat'
+  | 'INV-redact'
+  | 'INV-apply-rollback'
+  | 'INV-oncall-rules'
 
 export class InvariantViolationError extends Error {
   readonly invariantId: InvariantId
@@ -1135,4 +1138,183 @@ export function assertSchemaVersionAndCompat(
       )
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// INV-redact: Redaction Zero-Leak & Honest Truncation Metadata
+// ---------------------------------------------------------------------------
+
+export interface RedactedTextPayloadLike {
+  content?: string | null
+  lines?: string[]
+  unifiedDiff?: string | null
+  truncated: boolean
+  omittedLines: number
+  totalBytes: number | null
+  returnedBytes: number
+  redactedCount: number
+}
+
+export interface RedactionCheckOptions {
+  forbiddenLiterals: string[]
+  maxReturnedBytes: number
+  maxLines?: number
+  expectTruncated?: boolean
+  expectRedacted?: boolean
+}
+
+/**
+ * INV-redact:
+ * - Zero raw credential / secret literals may survive in returned text/lines/diff.
+ * - Hard byte & line limits must never be exceeded.
+ * - Whenever truncation occurs (or is expected), `truncated: true`, `omittedLines`,
+ *   `totalBytes`, and `returnedBytes` must be reported honestly (never silent truncation).
+ */
+export function assertRedactionAndTruncationHonesty(
+  payload: RedactedTextPayloadLike,
+  options: RedactionCheckOptions
+): void {
+  const joined =
+    typeof payload.content === 'string'
+      ? payload.content
+      : Array.isArray(payload.lines)
+        ? payload.lines.join('\n')
+        : typeof payload.unifiedDiff === 'string'
+          ? payload.unifiedDiff
+          : ''
+
+  for (const secret of options.forbiddenLiterals) {
+    if (secret && joined.includes(secret)) {
+      throw new InvariantViolationError(
+        'INV-redact',
+        `Redaction leaked forbidden credential literal (len=${secret.length})`,
+        { leakedLength: secret.length, redactedCount: payload.redactedCount }
+      )
+    }
+  }
+
+  if (options.expectRedacted && (!Number.isInteger(payload.redactedCount) || payload.redactedCount <= 0)) {
+    throw new InvariantViolationError(
+      'INV-redact',
+      `Expected redactedCount > 0 when secrets were present, got ${String(payload.redactedCount)}`,
+      { redactedCount: payload.redactedCount }
+    )
+  }
+
+  const actualBytes = new TextEncoder().encode(joined).length
+  if (actualBytes > options.maxReturnedBytes) {
+    throw new InvariantViolationError(
+      'INV-redact',
+      `Returned payload (${actualBytes} bytes) exceeded cap (${options.maxReturnedBytes} bytes)`,
+      { actualBytes, maxReturnedBytes: options.maxReturnedBytes }
+    )
+  }
+
+  if (options.maxLines !== undefined && Array.isArray(payload.lines) && payload.lines.length > options.maxLines) {
+    throw new InvariantViolationError(
+      'INV-redact',
+      `Returned lines (${payload.lines.length}) exceeded cap (${options.maxLines})`,
+      { lineCount: payload.lines.length, maxLines: options.maxLines }
+    )
+  }
+
+  if (options.expectTruncated) {
+    if (payload.truncated !== true) {
+      throw new InvariantViolationError(
+        'INV-redact',
+        'Silent truncation detected: payload exceeded input budget but truncated !== true',
+        { payloadSummary: { truncated: payload.truncated, omittedLines: payload.omittedLines, totalBytes: payload.totalBytes, returnedBytes: payload.returnedBytes } }
+      )
+    }
+    if (typeof payload.totalBytes !== 'number' || payload.totalBytes <= payload.returnedBytes) {
+      throw new InvariantViolationError(
+        'INV-redact',
+        `Truncated payload must report totalBytes (${String(payload.totalBytes)}) > returnedBytes (${String(payload.returnedBytes)})`,
+        { totalBytes: payload.totalBytes, returnedBytes: payload.returnedBytes }
+      )
+    }
+    if (typeof payload.omittedLines !== 'number' || payload.omittedLines < 0) {
+      throw new InvariantViolationError(
+        'INV-redact',
+        `Truncated payload must report non-negative omittedLines, got ${String(payload.omittedLines)}`,
+        { omittedLines: payload.omittedLines }
+      )
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// INV-apply-rollback: Four-Lock Atomic Apply & Automatic Rollback Integrity
+// ---------------------------------------------------------------------------
+
+export interface ApplyRollbackVerificationInput {
+  receiptState: string
+  applied: boolean
+  rolledBack: boolean
+  targetContentAfter: string
+  originalContent: string
+  restoredContent: string
+  targetModeAfter: number
+  originalMode: number
+  rollbackBackupExists: boolean
+  rollbackBackupContent?: string | null
+  expectSuccess: boolean
+}
+
+/**
+ * INV-apply-rollback:
+ * - On success: target matches restored content, original mode is preserved, rollback-orig backup exists with exact original content.
+ * - On probe/reload failure: target is atomically rolled back to exact original content & mode, `rolledBack === true`, `applied === false`.
+ */
+export function assertFourLockApplyIntegrity(input: ApplyRollbackVerificationInput): void {
+  if (input.expectSuccess) {
+    if (input.receiptState !== 'done' || !input.applied || input.rolledBack) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        `Expected successful apply, got state=${input.receiptState}, applied=${String(input.applied)}, rolledBack=${String(input.rolledBack)}`,
+        { input: { receiptState: input.receiptState, applied: input.applied, rolledBack: input.rolledBack } }
+      )
+    }
+    if (input.targetContentAfter !== input.restoredContent) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        'Target file content after apply does not match restored file content'
+      )
+    }
+    if ((input.targetModeAfter & 0o777) !== (input.originalMode & 0o777)) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        `Original file mode ${octalMode(input.originalMode)} was not preserved (got ${octalMode(input.targetModeAfter)})`
+      )
+    }
+    if (!input.rollbackBackupExists || input.rollbackBackupContent !== input.originalContent) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        'Lock 2 violated: rollback-orig backup missing or does not match exact pre-apply original content'
+      )
+    }
+  } else {
+    if (input.receiptState !== 'failed' || input.applied || !input.rolledBack) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        `Expected automatic rollback on probe failure, got state=${input.receiptState}, applied=${String(input.applied)}, rolledBack=${String(input.rolledBack)}`
+      )
+    }
+    if (input.targetContentAfter !== input.originalContent) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        'Lock 4 rollback violated: target file was NOT restored to exact original bytes after probe failure'
+      )
+    }
+    if ((input.targetModeAfter & 0o777) !== (input.originalMode & 0o777)) {
+      throw new InvariantViolationError(
+        'INV-apply-rollback',
+        `Lock 4 rollback violated: file mode ${octalMode(input.originalMode)} was lost after rollback (got ${octalMode(input.targetModeAfter)})`
+      )
+    }
+  }
+}
+
+function octalMode(mode: number): string {
+  return `0o${(mode & 0o777).toString(8).padStart(3, '0')}`
 }
