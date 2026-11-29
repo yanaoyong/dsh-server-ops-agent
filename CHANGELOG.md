@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to `dsh-server-ops-agent` are documented in this file.
+
+## [0.4.0-beta.3] - 2026-11-29
+
+### Fixed (7 Production Issues + Contract & Reliability Hardening)
+- **#1 Cordis 4.1.0 `userQuestions` Injection (`workspace-tool`)**: Declared `userQuestions` in `workspace-tool.ts` `inject` list and hardened `resolveUserQuestions` / `askUserConfirmation` so human confirmation cards for `recover_workspace_items` and `deploy_install` no longer fail with `without inject` and fail closed on missing/aborted confirmation channels.
+- **#2 Million-Row Time-Machine `diff` & Unindexed Snapshot Honesty**: Replaced full-table JS `Map` diffing with normalized path-dictionary SQLite tables (`parents(id, path, dir_hash)` + `files WITHOUT ROWID`) and SQLite `ATTACH DATABASE` engine-side diff/pagination; added Merkle `parents.dir_hash` fast path to skip identical subtrees (<1.5s across 1.14M-row snapshots on production VPS and low RSS delta); fixed cached SQLite `totalFiles` recount; explicitly flagged unmaterialized snapshots as `indexed: false, state: 'unindexed'` and rejected `diff` / `onlyChanged` without fabricating fake entries.
+- **#3 Root `/` Disk Footprint Budget (≤ 300 MB) & Non-`/` Data Volume Support**: Stripped `include/`, `share/doc/`, `share/man/` from bundled Node runtime; added strict `storage` (`dataDir`, `catalogMaxSnapshots`, `restoreTtlHours`, `restoreMaxTotalMb`) and `watchDirs` schema in `profile.yaml`; updated `install-linux.sh` to auto-place `catalog/` and `restores/` on non-`/` data volumes (e.g. `/data`) while preserving B2 root-owned directory invariants; added `job-runner.py` 24h TTL + total-size purge for expired restore directories and on-demand `catalog.materialize`.
+- **#4 `mount:/` `topDirs` Cross-Filesystem Isolation & `NULL` Delta Guard**: Added `dev_id` (`st_dev`) column and submount exclusion in `ledger.ts` so `mount:/` never mixes other filesystems; prevented `NULL` delta arithmetic; added throttled `du -skx` directory size collection in `linux-probe.py` + `sampler.ts`.
+- **#5 Short-Window & Step-Jump Blind Extrapolation Guard**: Added 24h window coverage (<80%) and one-off step-jump detection in `ledger.ts` / `report.ts` / `sampler.ts` to suppress misleading linear `delta24hBytes` / `estimatedDaysLeft` extrapolations (`lowConfidence: true`).
+- **#6 Daily Report Self-Healing & Legacy Signal Isolation**: Isolated retired legacy signals from active coverage denominators; automatically recomputed and repaired empty all-zero startup daily reports (`repairStaleDailyReports`) and aligned `ledger-import.mjs`.
+- **#7 & #10 Backup Cloud-Copy Honesty & `schemaVersion: 1` Compatibility**: Exported real `repoSizeBytes` and remote cloud-copy summaries in `catalog-export.py` / `duplicity-legacy.ts`; added `schemaVersion: 1` across `status.json`, `snapshots.json`, job receipts, and KV `cachedOverview` with full N-1 (`v0.4.0-beta.2`) replay compatibility.
+- **Gate B Reliability Fixes**: Persisted per-vault `status: "bad"` and actionable error hints (`restic unlock` on stale lock, missing password file, remote HTTP 401) in `catalog-export.py` with sibling vault isolation; cleaned up failed restore directories in `job-runner.py`; bounded per-connection SSH exec concurrency (`SSH_MAX_CONCURRENT_EXECS = 6`) in `ssh-client.ts` to prevent OpenSSH `MaxSessions` exhaustion.
+
+### Fixed (Desktop UI & Report Polish)
+- **UI-1 Settings Drawer**: Truncated long `serverId` with full tooltip, eliminated button overlap and horizontal overflow in both light and dark themes, and aligned drawer sync timestamp with the top bar.
+- **UI-2 Time Machine**: Displayed `repoSizeBytes` for indexed vaults (gracefully hiding `null` remote sizes) and rendered relative parent paths beneath nested search results.
+- **UI-3 Activity & Daily Reports**: Ordered daily reports newest-first, aligned backup copy summaries with Overview, and prevented stale detail flash when switching expanded reports.
+
+### Added
+- **Gate A / B / C Verification Infrastructure**: Added `test/gates/` (A1 Cordis contract, A2 semantic invariants, A3 time replay, A4 1.14M-row scale/budget), N-1 sanitized fixtures, repeatable Docker `systemd` SSH test target (`pnpm qa:target`), and `scripts/verify-live.mjs`.
+
+## [0.4.0-beta.2] - 2026-11-28
+
+### Security & Reliability
+- **B1 Privilege Hardening**: Removed `docker` group from unprivileged `server-ops` user; moved container/supervisor inspection to root-side `server-ops-container-probe.timer`/`.service` writing sanitized JSON (`0640 root:server-ops-read`).
+- **B2 Symlink Hijack Elimination**: Relocated root-written state (`results`, `restores`, `catalog`, `probes`) under `/var/lib/server-ops-agent-root/` (`0755 root:root`, subdirs `0750 root:server-ops-read`), isolated `job-runner.lock` in `RuntimeDirectory=server-ops-agent-jobs`, and enforced `O_NOFOLLOW` + `dirfd` + UID validation.
+- **B3 Honest Public Index**: Removed unpublished versions from `index.json` and introduced `scripts/publish-beta.mjs` for verified `@beta` publishing and post-publish index sync.
+- **N1–N4**: Stripped build region path comments, added release tarball absolute-path scan, preserved failed receipt `kind`, and enabled 30-day SQLite sample retention cleanup.
+
+## [0.4.0-beta.1] - 2026-11-28
+
+### Added
+- Initial `v0.4` architecture release: 3-tab DSH workbench UI, dual-socket privilege-separated Linux daemon, `restic` first-class time machine + isolated recovery, and 13 native workspace operations tools.
