@@ -22,6 +22,7 @@ Supports:
 import argparse
 import datetime
 import grp
+import hashlib
 import json
 import os
 import re
@@ -167,10 +168,11 @@ def inspect_exported_sqlite(db_path: Path):
     try:
         with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5.0) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if 'files' not in tables:
+            if 'files' not in tables or 'parents' not in tables:
                 return 0, False
             cols = {r[1] for r in conn.execute("PRAGMA table_info('files')").fetchall()}
-            is_dict = 'parents' in tables and 'parent_id' in cols and 'path' not in cols
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info('parents')").fetchall()}
+            is_dict = 'parent_id' in cols and 'path' not in cols and 'dir_hash' in pcols
             row = conn.execute('SELECT COUNT(*) FROM files').fetchone()
             return (int(row[0]) if row else 0), is_dict
     except (OSError, sqlite3.Error):
@@ -178,7 +180,7 @@ def inspect_exported_sqlite(db_path: Path):
 
 
 def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_gid: int) -> int:
-    """Create compact path-dictionary SQLite catalog (`parents` + `files` WITHOUT ROWID).
+    """Create compact path-dictionary SQLite catalog (`parents` with `dir_hash` + `files` WITHOUT ROWID).
 
     Each item yielded by `rows_iter` must be a tuple:
       (parent_str, name_str, kind_str, size_or_none, mtime_or_none)
@@ -195,7 +197,8 @@ def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_g
             conn.execute(
                 'CREATE TABLE parents('
                 'id INTEGER PRIMARY KEY, '
-                'path TEXT NOT NULL UNIQUE)'
+                'path TEXT NOT NULL UNIQUE, '
+                'dir_hash INTEGER NOT NULL DEFAULT 0)'
             )
             conn.execute(
                 'CREATE TABLE files('
@@ -244,6 +247,29 @@ def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_g
                     file_batch,
                 )
                 file_batch.clear()
+
+            # Compute deterministic 64-bit blake2b directory content hash per parent_id in sequential
+            # PRIMARY KEY(parent_id, name) order so unscoped million-row diffs skip unchanged directories.
+            cur_pid = None
+            hasher = None
+            hash_updates = []
+            for pid, name, kind, size, mtime in conn.execute(
+                'SELECT parent_id, name, kind, size, mtime FROM files'
+            ):
+                if pid != cur_pid:
+                    if cur_pid is not None:
+                        hash_updates.append((int.from_bytes(hasher.digest(), 'little', signed=True), cur_pid))
+                        if len(hash_updates) >= 20000:
+                            conn.executemany('UPDATE parents SET dir_hash = ? WHERE id = ?', hash_updates)
+                            hash_updates.clear()
+                    cur_pid = pid
+                    hasher = hashlib.blake2b(digest_size=8)
+                hasher.update(f'{name}\0{kind}\0{size}\0{mtime}\n'.encode('utf-8'))
+            if cur_pid is not None:
+                hash_updates.append((int.from_bytes(hasher.digest(), 'little', signed=True), cur_pid))
+            if hash_updates:
+                conn.executemany('UPDATE parents SET dir_hash = ? WHERE id = ?', hash_updates)
+                hash_updates.clear()
             conn.commit()
 
         tmp_name = f'.tmp-cat-{os.getpid()}-{secrets.token_hex(6)}'

@@ -186,6 +186,13 @@ export function detectCatalogSchema(db: DatabaseSync, alias = 'main'): CatalogSc
   return 'legacy-blob'
 }
 
+function hasParentDirHash(db: DatabaseSync, alias: 'before_db' | 'after_db'): boolean {
+  const cols = db
+    .prepare(`SELECT name FROM ${alias}.pragma_table_info('parents')`)
+    .all() as Array<{ name: string }>
+  return cols.some((c) => c.name === 'dir_hash')
+}
+
 function openReadOnlyCatalog(dbPath: string): { db: DatabaseSync; schema: CatalogSchemaKind } {
   const db = new DatabaseSync(dbPath, { readOnly: true })
   const schema = detectCatalogSchema(db, 'main')
@@ -816,6 +823,11 @@ function executeSqlAttachedDiff(params: {
     db.exec('PRAGMA temp_store = MEMORY')
     db.prepare('ATTACH DATABASE ? AS before_db').run(fromDbPath)
     db.prepare('ATTACH DATABASE ? AS after_db').run(toDbPath)
+    try {
+      db.exec('PRAGMA before_db.mmap_size = 268435456; PRAGMA after_db.mmap_size = 268435456;')
+    } catch {
+      // mmap_size is an optional read-only optimization
+    }
 
     const beforeSchema = detectCatalogSchema(db, 'before_db')
     const afterSchema = detectCatalogSchema(db, 'after_db')
@@ -840,41 +852,6 @@ function executeSqlAttachedDiff(params: {
     const [prefixLo, prefixHi] = pathPrefix ? slashPrefixRange(pathPrefix) : ['', '']
 
     if (beforeSchema === 'dict' && afterSchema === 'dict') {
-      // Build tiny in-memory parent-id crosswalk tables between before_db.parents and after_db.parents
-      db.exec(`
-        CREATE TABLE b_to_a(b_id INTEGER PRIMARY KEY, a_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE a_to_b(a_id INTEGER PRIMARY KEY, b_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
-      `)
-
-      if (pathPrefix) {
-        db.prepare(
-          `INSERT INTO b_to_a(b_id, a_id, path)
-           SELECT bp.id, ap.id, bp.path
-           FROM before_db.parents bp
-           LEFT JOIN after_db.parents ap ON ap.path = bp.path
-           WHERE bp.path = ? OR bp.path = ? OR (bp.path >= ? AND bp.path < ?)`
-        ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
-        db.prepare(
-          `INSERT INTO a_to_b(a_id, b_id, path)
-           SELECT ap.id, bp.id, ap.path
-           FROM after_db.parents ap
-           LEFT JOIN before_db.parents bp ON bp.path = ap.path
-           WHERE ap.path = ? OR ap.path = ? OR (ap.path >= ? AND ap.path < ?)`
-        ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
-      } else {
-        db.exec(`
-          INSERT INTO b_to_a(b_id, a_id, path)
-          SELECT bp.id, ap.id, bp.path
-          FROM before_db.parents bp
-          LEFT JOIN after_db.parents ap ON ap.path = bp.path;
-
-          INSERT INTO a_to_b(a_id, b_id, path)
-          SELECT ap.id, bp.id, ap.path
-          FROM after_db.parents ap
-          LEFT JOIN before_db.parents bp ON bp.path = ap.path;
-        `)
-      }
-
       const bPathExpr = "CASE WHEN m.path = '' THEN b.name ELSE m.path || '/' || b.name END"
       const aPathExpr = "CASE WHEN m.path = '' THEN a.name ELSE m.path || '/' || a.name END"
       const bKindExpr = sqlNormKind('b.kind')
@@ -893,23 +870,6 @@ function executeSqlAttachedDiff(params: {
         p1Args.push(queryLike)
       }
 
-      db.prepare(
-        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
-         SELECT
-           ${bPathExpr},
-           b.name,
-           CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
-           CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
-           b.size,
-           a.size,
-           b.mtime,
-           a.mtime
-         FROM before_db.files b
-         JOIN b_to_a m ON m.b_id = b.parent_id
-         LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name
-         WHERE ${p1Conds.join(' AND ')}`
-      ).run(...p1Args)
-
       const p2Conds: string[] = ['b.name IS NULL']
       const p2Args: Array<string> = []
       if (pathPrefix) {
@@ -921,22 +881,145 @@ function executeSqlAttachedDiff(params: {
         p2Args.push(queryLike)
       }
 
-      db.prepare(
-        `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
-         SELECT
-           ${aPathExpr},
-           a.name,
-           ${aKindExpr},
-           'added',
-           NULL,
-           a.size,
-           NULL,
-           a.mtime
-         FROM after_db.files a
-         JOIN a_to_b m ON m.a_id = a.parent_id
-         LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name
-         WHERE ${p2Conds.join(' AND ')}`
-      ).run(...p2Args)
+      if (hasParentDirHash(db, 'before_db') && hasParentDirHash(db, 'after_db')) {
+        // Merkle directory-hash fast path: skip all unchanged directories at O(parents)
+        db.exec('CREATE TABLE changed_parents(b_id INTEGER, a_id INTEGER, path TEXT NOT NULL)')
+        if (pathPrefix) {
+          db.prepare(
+            `INSERT INTO changed_parents(b_id, a_id, path)
+             SELECT bp.id, ap.id, bp.path
+             FROM before_db.parents bp
+             LEFT JOIN after_db.parents ap ON ap.path = bp.path
+             WHERE (bp.path = ? OR bp.path = ? OR (bp.path >= ? AND bp.path < ?))
+               AND (ap.id IS NULL OR bp.dir_hash != ap.dir_hash)`
+          ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+          db.prepare(
+            `INSERT INTO changed_parents(b_id, a_id, path)
+             SELECT NULL, ap.id, ap.path
+             FROM after_db.parents ap
+             LEFT JOIN before_db.parents bp ON bp.path = ap.path
+             WHERE (ap.path = ? OR ap.path = ? OR (ap.path >= ? AND ap.path < ?))
+               AND bp.id IS NULL`
+          ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+        } else {
+          db.exec(`
+            INSERT INTO changed_parents(b_id, a_id, path)
+            SELECT bp.id, ap.id, bp.path
+            FROM before_db.parents bp
+            LEFT JOIN after_db.parents ap ON ap.path = bp.path
+            WHERE ap.id IS NULL OR bp.dir_hash != ap.dir_hash;
+
+            INSERT INTO changed_parents(b_id, a_id, path)
+            SELECT NULL, ap.id, ap.path
+            FROM after_db.parents ap
+            LEFT JOIN before_db.parents bp ON bp.path = ap.path
+            WHERE bp.id IS NULL;
+          `)
+        }
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             ${bPathExpr},
+             b.name,
+             CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+             CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+             b.size,
+             a.size,
+             b.mtime,
+             a.mtime
+           FROM changed_parents m
+           JOIN before_db.files b ON b.parent_id = m.b_id
+           LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name
+           WHERE m.b_id IS NOT NULL AND ${p1Conds.join(' AND ')}`
+        ).run(...p1Args)
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             ${aPathExpr},
+             a.name,
+             ${aKindExpr},
+             'added',
+             NULL,
+             a.size,
+             NULL,
+             a.mtime
+           FROM changed_parents m
+           JOIN after_db.files a ON a.parent_id = m.a_id
+           LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name
+           WHERE m.a_id IS NOT NULL AND ${p2Conds.join(' AND ')}`
+        ).run(...p2Args)
+      } else {
+        // Fallback for dict catalogs exported before dir_hash existed
+        db.exec(`
+          CREATE TABLE b_to_a(b_id INTEGER PRIMARY KEY, a_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
+          CREATE TABLE a_to_b(a_id INTEGER PRIMARY KEY, b_id INTEGER, path TEXT NOT NULL) WITHOUT ROWID;
+        `)
+
+        if (pathPrefix) {
+          db.prepare(
+            `INSERT INTO b_to_a(b_id, a_id, path)
+             SELECT bp.id, ap.id, bp.path
+             FROM before_db.parents bp
+             LEFT JOIN after_db.parents ap ON ap.path = bp.path
+             WHERE bp.path = ? OR bp.path = ? OR (bp.path >= ? AND bp.path < ?)`
+          ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+          db.prepare(
+            `INSERT INTO a_to_b(a_id, b_id, path)
+             SELECT ap.id, bp.id, ap.path
+             FROM after_db.parents ap
+             LEFT JOIN before_db.parents bp ON bp.path = ap.path
+             WHERE ap.path = ? OR ap.path = ? OR (ap.path >= ? AND ap.path < ?)`
+          ).run(prefixParent, pathPrefix, prefixLo, prefixHi)
+        } else {
+          db.exec(`
+            INSERT INTO b_to_a(b_id, a_id, path)
+            SELECT bp.id, ap.id, bp.path
+            FROM before_db.parents bp
+            LEFT JOIN after_db.parents ap ON ap.path = bp.path;
+
+            INSERT INTO a_to_b(a_id, b_id, path)
+            SELECT ap.id, bp.id, ap.path
+            FROM after_db.parents ap
+            LEFT JOIN before_db.parents bp ON bp.path = ap.path;
+          `)
+        }
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             ${bPathExpr},
+             b.name,
+             CASE WHEN a.name IS NULL THEN ${bKindExpr} ELSE ${aKindExpr} END,
+             CASE WHEN a.name IS NULL THEN 'deleted' ELSE 'modified' END,
+             b.size,
+             a.size,
+             b.mtime,
+             a.mtime
+           FROM before_db.files b
+           JOIN b_to_a m ON m.b_id = b.parent_id
+           LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name
+           WHERE ${p1Conds.join(' AND ')}`
+        ).run(...p1Args)
+
+        db.prepare(
+          `INSERT INTO diff_results(path, name, kind, change, before_size, after_size, before_mtime, after_mtime)
+           SELECT
+             ${aPathExpr},
+             a.name,
+             ${aKindExpr},
+             'added',
+             NULL,
+             a.size,
+             NULL,
+             a.mtime
+           FROM after_db.files a
+           JOIN a_to_b m ON m.a_id = a.parent_id
+           LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name
+           WHERE ${p2Conds.join(' AND ')}`
+        ).run(...p2Args)
+      }
     } else if (beforeSchema === 'normalized' && afterSchema === 'normalized') {
       const bKindExpr = sqlNormKind('b.kind')
       const aKindExpr = sqlNormKind('a.kind')
