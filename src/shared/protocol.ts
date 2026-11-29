@@ -43,6 +43,7 @@ export const ADMIN_VERBS = [
   'restore.apply.preview',
   'restore.apply',
   'restore.purge_expired',
+  'cache.prune',
   'snapshot.now',
   'vault.retry',
   'vault.unlock',
@@ -92,6 +93,7 @@ export type JobKind =
   | 'vault-unlock'
   | 'service-control'
   | 'purge-restores'
+  | 'cache-prune'
   | 'browse'
   | 'verify'
 export type RestoreVerifyType = 'auto' | 'json' | 'yaml' | 'nginx' | 'caddy' | 'sha256' | 'text'
@@ -568,6 +570,12 @@ export interface BrowseRequest {
   vaultId?: string
 }
 
+export interface SubtreeChangeSummary {
+  added: number
+  modified: number | null
+  deleted: number
+}
+
 export interface BrowseEntry {
   name: string
   path: string
@@ -575,12 +583,22 @@ export interface BrowseEntry {
   size?: number
   mtime?: number
   change?: ChangeKind | 'unchanged'
+  subtreeChanges?: SubtreeChangeSummary
+}
+
+export interface BrowseChangedChildSummary {
+  name: string
+  path: string
+  kind: EntryKind
+  change?: ChangeKind | 'unchanged'
+  subtreeChanges?: SubtreeChangeSummary
 }
 
 export interface BrowseResponse {
   point: string
   path: string
   entries: BrowseEntry[]
+  changedChildren?: BrowseChangedChildSummary[]
   totalCount?: number
   nextCursor: string | null
   metadataComplete: boolean
@@ -669,7 +687,7 @@ export interface RestoreRequest {
   vaultId?: string
 }
 
-export interface SnapshotNowRequest {
+export interface SnapshotNowRequest extends OncallJobOrigin {
   vaultId?: string
   label?: string
 }
@@ -879,14 +897,40 @@ export interface RestoreApplyRequest {
   probeUrl?: string
 }
 
-export interface ServiceControlRequest {
+export interface OncallJobOrigin {
+  origin?: 'oncall-l1'
+}
+
+export type CachePrunePreset = 'docker_build_cache' | 'apt_cache'
+export type CachePruneMode = 'observe' | 'enforce'
+
+export interface CachePruneRequest extends OncallJobOrigin {
+  preset: CachePrunePreset
+  mode: CachePruneMode
+}
+
+export function validateCachePruneRequest(data: Record<string, unknown>): CachePruneRequest {
+  if (Object.keys(data).some(key => !['preset', 'mode', 'origin'].includes(key)) ||
+      (data.origin !== undefined && data.origin !== 'oncall-l1')) {
+    throw new Error('Invalid cache.prune parameters')
+  }
+  if (data.preset !== 'docker_build_cache' && data.preset !== 'apt_cache') {
+    throw new Error('Invalid cache.prune preset')
+  }
+  if (data.mode !== 'observe' && data.mode !== 'enforce') {
+    throw new Error('Invalid cache.prune mode')
+  }
+  return { preset: data.preset, mode: data.mode, ...(data.origin ? { origin: data.origin } : {}) }
+}
+
+export interface ServiceControlRequest extends OncallJobOrigin {
   targetType: ServiceControlTargetType
   target: string
   operation: ServiceControlOperation
   reason?: string
 }
 
-export interface VaultUnlockRequest {
+export interface VaultUnlockRequest extends OncallJobOrigin {
   vaultId: string
   retryAfterUnlock?: boolean
   minLockAgeSec?: number
@@ -993,6 +1037,7 @@ export interface AgentDecideResponse {
 export interface OncallConfigStatusResponse {
   schemaVersion: 1
   rulesPath: string
+  rulesError?: string
   rulesExists: boolean
   rules: Record<string, unknown>
   llmConfigured: boolean
@@ -1374,6 +1419,9 @@ function validateVerbPayload(action: RpcVerb, data: Record<string, unknown>): vo
       if (data.probeUrl !== undefined) validateProbeUrl(data.probeUrl)
       break
     }
+    case 'cache.prune':
+      validateCachePruneRequest(data)
+      break
     case 'service.control': {
       if (data.targetType !== 'systemd' && data.targetType !== 'container') {
         throw new Error('service.control targetType must be "systemd" or "container"')

@@ -148,8 +148,7 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
       (a, b) => b.ts - a.ts || b.point.localeCompare(a.point)
     )
     const hasDbFlags = sorted.map((snap) => Boolean(findSnapshotDbPath(this.catalogDir, snap)))
-    const page = sorted.slice(offset, offset + limit).map((snap, relIdx) => {
-      const idx = offset + relIdx
+    const enriched = sorted.map((snap, idx) => {
       const hasDb = hasDbFlags[idx]
       const isOldest = idx === sorted.length - 1
       const prevHasDb = !isOldest && hasDbFlags[idx + 1]
@@ -167,7 +166,14 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
         })
       }
     })
-    const nextCursor = offset + page.length < sorted.length ? String(offset + page.length) : null
+    const filterCopyVaultId = req.vaultId && req.vaultId !== this.vault.id ? req.vaultId : null
+    const filtered = filterCopyVaultId
+      ? enriched.filter((snap) =>
+          snap.copies.some((c) => c.vaultId === filterCopyVaultId && c.state === 'ok')
+        )
+      : enriched
+    const page = filtered.slice(offset, offset + limit)
+    const nextCursor = offset + page.length < filtered.length ? String(offset + page.length) : null
     return {
       snapshots: page,
       nextCursor

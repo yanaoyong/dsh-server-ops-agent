@@ -1,6 +1,6 @@
-import { useId } from 'react'
+import { useId, useMemo, useRef, useState, type MouseEvent } from 'react'
 import type { HealthState, ResourceSamplePoint } from '../../shared/protocol.js'
-import { formatBeijingTime, splitSeriesByGaps } from '../format.js'
+import { formatBeijingDateTime, formatBeijingTime, splitSeriesByGaps } from '../format.js'
 
 export interface TrendSvgChartProps {
   points: ResourceSamplePoint[]
@@ -10,6 +10,7 @@ export interface TrendSvgChartProps {
   intervalSec: number
   accessor: (p: ResourceSamplePoint) => number | undefined
   unit?: string
+  tooltipUnit?: string
   minY?: number
   maxY?: number
   thresholdY?: number
@@ -25,6 +26,11 @@ const TONE_VAR: Record<NonNullable<TrendSvgChartProps['tone']>, string> = {
   error: 'var(--dsw-alias-state-error-primary, #ec1313)'
 }
 
+type HoverState =
+  | { kind: 'point'; ts: number; value: number; x: number; y: number }
+  | { kind: 'gap'; startTs: number; endTs: number; x: number }
+  | null
+
 export function TrendSvgChart({
   points,
   gaps,
@@ -33,6 +39,7 @@ export function TrendSvgChart({
   intervalSec,
   accessor,
   unit = '%',
+  tooltipUnit,
   minY = 0,
   maxY,
   thresholdY,
@@ -41,6 +48,9 @@ export function TrendSvgChart({
   ariaLabel
 }: TrendSvgChartProps) {
   const uid = useId().replace(/:/g, '')
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const [hover, setHover] = useState<HoverState>(null)
+
   const width = 420
   const padL = 38
   const padR = 10
@@ -49,8 +59,15 @@ export function TrendSvgChart({
   const innerW = width - padL - padR
   const innerH = height - padT - padB
 
-  const segments = splitSeriesByGaps(points, accessor, gaps, intervalSec)
-  const allValues = segments.flatMap((s) => s.points.map((pt) => pt.value))
+  const segments = useMemo(
+    () => splitSeriesByGaps(points, accessor, gaps, intervalSec),
+    [points, accessor, gaps, intervalSec]
+  )
+  const flatPoints = useMemo(
+    () => segments.flatMap((s) => s.points),
+    [segments]
+  )
+  const allValues = flatPoints.map((pt) => pt.value)
   const computedMax =
     maxY ??
     Math.max(
@@ -67,15 +84,95 @@ export function TrendSvgChart({
   const strokeColor = TONE_VAR[tone]
   const yMid = (computedMin + computedMax) / 2
   const formatY = (v: number) => (unit === '%' ? `${Math.round(v)}%` : v < 10 ? v.toFixed(1) : `${Math.round(v)}`)
+  const formatTooltipValue = (v: number) => {
+    const suffix = tooltipUnit ?? unit
+    if (suffix === '%') return `${v.toFixed(1)}%`
+    const numStr = v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : `${Math.round(v)}`
+    return suffix ? `${numStr} ${suffix}` : numStr
+  }
+
+  function handleMouseMove(e: MouseEvent<SVGSVGElement>) {
+    const svg = svgRef.current
+    if (!svg) return
+    const rect = svg.getBoundingClientRect()
+    if (rect.width <= 0) return
+
+    const viewX = ((e.clientX - rect.left) / rect.width) * width
+    if (viewX < padL - 6 || viewX > width - padR + 6) {
+      setHover(null)
+      return
+    }
+    const clampedX = Math.max(padL, Math.min(width - padR, viewX))
+    const hoverTs = fromTs + ((clampedX - padL) / innerW) * spanT
+
+    // Check if pointer is inside an explicit missing-data gap band
+    for (const [gStart, gEnd] of gaps) {
+      if (hoverTs >= gStart && hoverTs <= gEnd) {
+        setHover({ kind: 'gap', startTs: gStart, endTs: gEnd, x: clampedX })
+        return
+      }
+    }
+
+    if (flatPoints.length === 0) {
+      setHover(null)
+      return
+    }
+
+    // Binary search nearest valid sample point by timestamp
+    let lo = 0
+    let hi = flatPoints.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (flatPoints[mid].ts < hoverTs) lo = mid + 1
+      else hi = mid
+    }
+    let best = flatPoints[lo]
+    if (lo > 0 && Math.abs(flatPoints[lo - 1].ts - hoverTs) < Math.abs(best.ts - hoverTs)) {
+      best = flatPoints[lo - 1]
+    }
+    const bestX = xOf(best.ts)
+    const bestY = yOf(best.value)
+    setHover({ kind: 'point', ts: best.ts, value: best.value, x: bestX, y: bestY })
+  }
+
+  const tooltipLeftPct = hover ? Math.min(92, Math.max(8, (hover.x / width) * 100)) : 50
+  const tooltipAlignClass =
+    tooltipLeftPct > 68 ? 'is-align-right' : tooltipLeftPct < 32 ? 'is-align-left' : 'is-align-center'
 
   return (
-    <div className="ops-chart-wrap">
+    <div className="ops-chart-wrap" onMouseLeave={() => setHover(null)}>
+      {hover && (
+        <div
+          className={`ops-chart-tooltip ${tooltipAlignClass}`}
+          style={{ left: `${tooltipLeftPct.toFixed(1)}%` }}
+          role="status"
+          aria-live="polite"
+        >
+          {hover.kind === 'point' ? (
+            <>
+              <span className="ops-chart-tooltip-time ops-tabular">{formatBeijingDateTime(hover.ts)}</span>
+              <strong className="ops-chart-tooltip-val ops-tabular">{formatTooltipValue(hover.value)}</strong>
+            </>
+          ) : (
+            <>
+              <span className="ops-chart-tooltip-time ops-tabular">
+                {formatBeijingTime(hover.startTs)} – {formatBeijingTime(hover.endTs)}
+              </span>
+              <strong className="ops-chart-tooltip-val">采样缺测区间</strong>
+            </>
+          )}
+        </div>
+      )}
+
       <svg
-        className="ops-svg-chart"
+        ref={svgRef}
+        className="ops-svg-chart is-interactive"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={ariaLabel}
         preserveAspectRatio="none"
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHover(null)}
       >
         <defs>
           <linearGradient id={`area-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -203,6 +300,31 @@ export function TrendSvgChart({
           )
         })}
 
+        {/* Interactive hover crosshair & active point marker */}
+        {hover && (
+          <g className="ops-chart-hover" pointerEvents="none">
+            <line
+              x1={hover.x}
+              y1={padT}
+              x2={hover.x}
+              y2={padT + innerH}
+              stroke="var(--dsw-alias-border-l3, rgba(100,116,139,0.55))"
+              strokeWidth="1"
+              strokeDasharray="3 2"
+            />
+            {hover.kind === 'point' && (
+              <circle
+                cx={hover.x}
+                cy={hover.y}
+                r="3.8"
+                fill={strokeColor}
+                stroke="var(--dsw-alias-bg-base, #ffffff)"
+                strokeWidth="1.6"
+              />
+            )}
+          </g>
+        )}
+
         {/* X axis timestamps */}
         <text x={padL} y={height - 5} textAnchor="start" className="ops-chart-tick">
           {formatBeijingTime(fromTs)}
@@ -264,44 +386,81 @@ export function MiniSparkline({
 
 export function SshMiniBarChart({ hourly }: { hourly: number[] }) {
   const buckets = hourly.length > 0 ? hourly.slice(-24) : new Array(24).fill(0)
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const max = Math.max(1, ...buckets)
   const w = 240
   const h = 42
   const gap = 2
   const barW = (w - gap * (buckets.length - 1)) / buckets.length
 
+  const hoverLeftPct =
+    hoverIdx !== null ? Math.min(92, Math.max(8, ((hoverIdx + 0.5) / buckets.length) * 100)) : 50
+  const hoverAlignClass =
+    hoverLeftPct > 68 ? 'is-align-right' : hoverLeftPct < 32 ? 'is-align-left' : 'is-align-center'
+  const hoursAgo = hoverIdx !== null ? buckets.length - 1 - hoverIdx : 0
+
   return (
-    <svg
-      className="ops-ssh-bars"
-      viewBox={`0 0 ${w} ${h}`}
-      role="img"
-      aria-label="近 24 小时异常 SSH 尝试分布"
-    >
-      {buckets.map((count, i) => {
-        const barH = count > 0 ? Math.max(4, (count / max) * (h - 6)) : 2
-        const y = h - barH
-        const high = count >= 20
-        const fill =
-          count === 0
-            ? 'var(--dsw-alias-border-l2, rgba(0,0,0,0.1))'
-            : high
-              ? 'var(--dsw-alias-state-error-primary, #ec1313)'
-              : 'var(--dsw-alias-state-warn-primary, #f59e0b)'
-        return (
-          <rect
-            key={i}
-            x={i * (barW + gap)}
-            y={y}
-            width={Math.max(2, barW)}
-            height={barH}
-            rx="1.5"
-            fill={fill}
-          >
-            <title>{`第 ${i + 1} 小时：${count} 次`}</title>
-          </rect>
-        )
-      })}
-    </svg>
+    <div className="ops-chart-wrap ops-ssh-chart-wrap" onMouseLeave={() => setHoverIdx(null)}>
+      {hoverIdx !== null && (
+        <div
+          className={`ops-chart-tooltip ${hoverAlignClass}`}
+          style={{ left: `${hoverLeftPct.toFixed(1)}%` }}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="ops-chart-tooltip-time">
+            {hoursAgo === 0 ? '最近 1 小时' : `${hoursAgo} 小时前`}
+          </span>
+          <strong className="ops-chart-tooltip-val ops-tabular">{buckets[hoverIdx]} 次</strong>
+        </div>
+      )}
+      <svg
+        className="ops-ssh-bars is-interactive"
+        viewBox={`0 0 ${w} ${h}`}
+        role="img"
+        aria-label="近 24 小时异常 SSH 尝试分布"
+      >
+        {buckets.map((count, i) => {
+          const barH = count > 0 ? Math.max(4, (count / max) * (h - 6)) : 2
+          const y = h - barH
+          const high = count >= 20
+          const isHovered = hoverIdx === i
+          const fill =
+            count === 0
+              ? 'var(--dsw-alias-border-l2, rgba(0,0,0,0.1))'
+              : high
+                ? 'var(--dsw-alias-state-error-primary, #ec1313)'
+                : 'var(--dsw-alias-state-warn-primary, #f59e0b)'
+          return (
+            <g
+              key={i}
+              onMouseEnter={() => setHoverIdx(i)}
+              onMouseLeave={() => setHoverIdx((prev) => (prev === i ? null : prev))}
+            >
+              {/* Full-height transparent hit target for easy hover even on 0-count bars */}
+              <rect
+                x={i * (barW + gap)}
+                y={0}
+                width={Math.max(2, barW) + gap}
+                height={h}
+                fill="transparent"
+              />
+              <rect
+                x={i * (barW + gap)}
+                y={y}
+                width={Math.max(2, barW)}
+                height={barH}
+                rx="1.5"
+                fill={fill}
+                opacity={hoverIdx === null || isHovered ? 1 : 0.45}
+              >
+                <title>{`第 ${i + 1} 小时：${count} 次`}</title>
+              </rect>
+            </g>
+          )
+        })}
+      </svg>
+    </div>
   )
 }
 

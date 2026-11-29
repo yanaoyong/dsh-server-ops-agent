@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, rmSync, openSync, readFileSync, readSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -838,11 +838,15 @@ describe('Gate A1 · Real Cordis 4.1.0 Host Contract', () => {
 
     const dshCli = path.join(appPath, 'Contents/Resources/runtime/cli/bin/dsh')
     if (existsSync(dshCli)) {
-      const yamlOut = execFileSync(dshCli, ['--profile', 'headless', '--dump-default-config'], {
-        encoding: 'utf8',
-        timeout: 15_000
-      })
-      expect(yamlOut).toContain('@deepseek-ai/dsh-user-questions')
+      const profileHome = mkdtempSync(path.join(rootDir, '.test-cordis-'))
+      try {
+        const yamlOut = execFileSync(dshCli, ['--profile', 'headless', '--dump-default-config'], {
+          encoding: 'utf8', timeout: 15_000, env: { ...process.env, DSH_HOME: profileHome }
+        })
+        expect(yamlOut).toContain('@deepseek-ai/dsh-user-questions')
+      } finally {
+        rmSync(profileHome, { recursive: true, force: true })
+      }
     }
   })
 })

@@ -417,8 +417,8 @@ export function SettingsDrawer({
                 </div>
                 <div className="ops-server-item">
                   <div className="ops-server-meta">
-                    <strong className="ops-truncate">L1 自动动作出厂开关（Safe-by-Default）</strong>
-                    <span className="ops-caption ops-truncate">
+                    <strong className="ops-truncate">L1 自动动作当前规则</strong>
+                    <span className="ops-caption">
                       {(() => {
                         const l1 = (oncallCfg.rules?.l1 ?? {}) as Record<string, any>
                         const enabledList = [
@@ -427,9 +427,14 @@ export function SettingsDrawer({
                           l1.serviceRestartAllowlisted?.enabled ? '白名单服务重启' : null,
                           l1.backupSnapshotNow?.enabled ? '前兆补打快照' : null
                         ].filter(Boolean)
-                        return enabledList.length > 0
-                          ? `已开启：${enabledList.join('、')}`
-                          : '全部关闭（仅 L0 取证，所有变更自动升 L2 人工审批）'
+                        const modeLabel = (mode: unknown) => mode === 'observe' ? '观察' : mode === 'enforce' ? '执行' : '关闭'
+                        return [
+                          oncallCfg.rulesError ? `规则解析失败：${oncallCfg.rulesError}` : null,
+                          oncallCfg.rules?.enabled === false ? '值守已停用' : null,
+                          ...enabledList,
+                          `Docker 构建缓存（${modeLabel(l1.cachePrune?.dockerBuildCache)}）`,
+                          `APT 缓存（${modeLabel(l1.cachePrune?.aptCache)}）`
+                        ].filter(Boolean).join(' · ')
                       })()}
                     </span>
                   </div>

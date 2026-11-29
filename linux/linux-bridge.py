@@ -42,6 +42,7 @@ ADMIN_VERBS = frozenset((
     'restore.apply.preview',
     'restore.apply',
     'restore.purge_expired',
+    'cache.prune',
     'snapshot.now',
     'vault.retry',
     'vault.unlock',

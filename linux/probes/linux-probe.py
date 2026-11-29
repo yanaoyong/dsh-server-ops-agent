@@ -6,6 +6,7 @@ Zero raw log bodies leave the host. Zero hardcoded personal hosts, paths, or cre
 """
 
 import collections
+import concurrent.futures
 import grp
 import hashlib
 import json
@@ -117,6 +118,8 @@ def collect_memory():
 def collect_mounts(profile):
     by_device = {}
     discovered = {}
+    configured_mounts = (profile.get('thresholds') or {}).get('mounts') or {}
+    configured_set = {m for m in configured_mounts.keys() if isinstance(m, str) and m.startswith('/')}
     try:
         with open('/proc/mounts', 'r', encoding='utf-8') as fh:
             for line in fh:
@@ -129,6 +132,13 @@ def collect_mounts(profile):
                 if not dev.startswith('/dev/') and mnt != '/':
                     continue
                 if mnt.startswith('/snap/') or mnt.startswith('/boot/efi'):
+                    continue
+                # Skip systemd namespace bind mounts (PrivateTmp / ReadWritePaths) unless explicitly configured
+                if mnt not in configured_set and (
+                    mnt in ('/tmp', '/var/tmp', '/var/lib/server-ops-agent', '/var/lib/server-ops-agent-root')
+                    or 'systemd-private-' in mnt
+                    or mnt.startswith('/run/systemd/')
+                ):
                     continue
                 if dev.startswith('/dev/'):
                     # Deduplicate systemd namespace bind mounts (PrivateTmp / ReadWritePaths)
@@ -144,10 +154,8 @@ def collect_mounts(profile):
     for dev, mnt in by_device.items():
         discovered.setdefault(mnt, dev)
 
-    configured_mounts = (profile.get('thresholds') or {}).get('mounts') or {}
-    for mnt in configured_mounts.keys():
-        if isinstance(mnt, str) and mnt.startswith('/'):
-            discovered.setdefault(mnt, '')
+    for mnt in configured_set:
+        discovered.setdefault(mnt, '')
     discovered.setdefault('/', '')
 
     mounts = []
@@ -469,42 +477,76 @@ def collect_containers(profile, probe_snap, snap_stale):
     return results
 
 
+def _probe_single_http(cfg, now_ts):
+    pid = cfg.get('id')
+    url = cfg.get('url')
+    timeout_sec = max(0.2, min(15.0, float(cfg.get('timeoutMs', 5000)) / 1000.0))
+    started = time.monotonic()
+    status_code = None
+    error_text = None
+    try:
+        req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'server-ops-agent/0.4'})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status_code = int(resp.status)
+    except urllib.error.HTTPError as err:
+        status_code = int(err.code)
+    except Exception as err:
+        error_text = str(err)[:160]
+    latency_ms = int((time.monotonic() - started) * 1000)
+    item = {
+        'id': pid,
+        'url': url,
+        'statusCode': status_code,
+        'latencyMs': latency_ms,
+        'checkedAt': now_ts,
+    }
+    if cfg.get('label'):
+        item['label'] = cfg['label']
+    if error_text:
+        item['error'] = error_text
+    return item
+
+
 def collect_http_probes(profile, now_ts):
-    configs = profile.get('httpProbes') or []
-    results = []
-    for cfg in configs:
-        if not isinstance(cfg, dict):
-            continue
-        pid = cfg.get('id')
-        url = cfg.get('url')
-        if not isinstance(pid, str) or not isinstance(url, str):
-            continue
-        timeout_sec = max(0.2, min(30.0, float(cfg.get('timeoutMs', 5000)) / 1000.0))
-        started = time.monotonic()
-        status_code = None
-        error_text = None
-        try:
-            req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'server-ops-agent/0.4'})
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                status_code = int(resp.status)
-        except urllib.error.HTTPError as err:
-            status_code = int(err.code)
-        except Exception as err:
-            error_text = str(err)[:160]
-        latency_ms = int((time.monotonic() - started) * 1000)
-        item = {
-            'id': pid,
-            'url': url,
-            'statusCode': status_code,
-            'latencyMs': latency_ms,
-            'checkedAt': now_ts,
-        }
-        if cfg.get('label'):
-            item['label'] = cfg['label']
-        if error_text:
-            item['error'] = error_text
-        results.append(item)
-    return results
+    raw_configs = profile.get('httpProbes') or []
+    configs = [
+        cfg for cfg in raw_configs
+        if isinstance(cfg, dict) and isinstance(cfg.get('id'), str) and isinstance(cfg.get('url'), str)
+    ]
+    if not configs:
+        return []
+    if len(configs) == 1:
+        return [_probe_single_http(configs[0], now_ts)]
+
+    workers = min(6, len(configs))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(_probe_single_http, cfg, now_ts) for cfg in configs]
+        concurrent.futures.wait(futures, timeout=12.0)
+        results = []
+        for cfg, fut in zip(configs, futures):
+            if fut.done():
+                try:
+                    results.append(fut.result())
+                    continue
+                except Exception as err:
+                    err_msg = str(err)[:160]
+            else:
+                err_msg = 'http probe budget exceeded'
+            item = {
+                'id': cfg.get('id'),
+                'url': cfg.get('url'),
+                'statusCode': None,
+                'latencyMs': None,
+                'checkedAt': now_ts,
+                'error': err_msg,
+            }
+            if cfg.get('label'):
+                item['label'] = cfg['label']
+            results.append(item)
+        return results
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def parse_caddyfile_hosts(caddyfile_path):
@@ -536,34 +578,145 @@ def parse_caddyfile_hosts(caddyfile_path):
     return hosts[:20]
 
 
+TLS_CACHE_TTL_SEC = 21600  # 6 hours
+TLS_CACHE_NEAR_EXPIRY_TTL_SEC = 3600  # 1 hour when any cert <= 14 days left
+
+
+def _tls_cache_path():
+    cache_dir = os.environ.get('SERVER_OPS_CACHE_DIR', '/tmp')
+    return os.path.join(cache_dir, f'server-ops-tls-cache-{os.geteuid()}.json')
+
+
+def _read_tls_cache(expected_hosts, now_ts):
+    cache_path = _tls_cache_path()
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(cache_path, flags)
+    except OSError:
+        return None, {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 262144:
+            os.close(fd)
+            return None, {}
+        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None, {}
+
+    if not isinstance(data, dict):
+        return None, {}
+    cached_certs = data.get('certs')
+    if not isinstance(cached_certs, list):
+        return None, {}
+
+    by_host = {}
+    for c in cached_certs:
+        if isinstance(c, dict) and isinstance(c.get('host'), str) and isinstance(c.get('expiresAt'), (int, float)):
+            exp_ts = int(c['expiresAt'])
+            by_host[c['host']] = {
+                'host': c['host'],
+                'port': int(c.get('port', 443)),
+                'expiresAt': exp_ts,
+                'daysLeft': max(0, (exp_ts - now_ts) // 86400),
+                **({'issuer': str(c['issuer'])} if c.get('issuer') else {}),
+            }
+
+    cached_at = data.get('cachedAt')
+    cached_hosts = data.get('hosts')
+    if (
+        isinstance(cached_at, (int, float))
+        and isinstance(cached_hosts, list)
+        and cached_hosts == expected_hosts
+        and len(by_host) == len(expected_hosts)
+    ):
+        age = now_ts - int(cached_at)
+        min_days = min((c['daysLeft'] for c in by_host.values()), default=999)
+        ttl = TLS_CACHE_NEAR_EXPIRY_TTL_SEC if min_days <= 14 else TLS_CACHE_TTL_SEC
+        if 0 <= age < ttl:
+            return [by_host[h] for h in expected_hosts if h in by_host], by_host
+    return None, by_host
+
+
+def _write_tls_cache(hosts, certs, now_ts):
+    cache_path = _tls_cache_path()
+    tmp_path = f'{cache_path}.tmp.{os.getpid()}'
+    payload = json.dumps({'cachedAt': now_ts, 'hosts': hosts, 'certs': certs}, ensure_ascii=False)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(payload)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _probe_single_tls_cert(host, ctx, now_ts):
+    try:
+        with socket.create_connection((host, 443), timeout=3.0) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
+                cert = tls_sock.getpeercert()
+        not_after = cert.get('notAfter')
+        if not not_after:
+            return None
+        exp_ts = int(ssl.cert_time_to_seconds(not_after))
+        days_left = max(0, (exp_ts - now_ts) // 86400)
+        issuer_parts = dict(x[0] for x in cert.get('issuer', ()) if x)
+        issuer = issuer_parts.get('organizationName') or issuer_parts.get('commonName') or ''
+        return {
+            'host': host,
+            'port': 443,
+            'expiresAt': exp_ts,
+            'daysLeft': int(days_left),
+            **({'issuer': issuer} if issuer else {}),
+        }
+    except Exception:
+        return None
+
+
 def collect_tls_certs(profile, now_ts):
     caddy_path = profile.get('caddyfilePath')
     if not isinstance(caddy_path, str) or not caddy_path:
         return []
     hosts = parse_caddyfile_hosts(caddy_path)
-    certs = []
+    if not hosts:
+        return []
+
+    cached_hit, prev_by_host = _read_tls_cache(hosts, now_ts)
+    if cached_hit is not None:
+        return cached_hit
+
     ctx = ssl.create_default_context()
+    workers = min(8, len(hosts))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    fresh_by_host = {}
+    try:
+        futures = {pool.submit(_probe_single_tls_cert, host, ctx, now_ts): host for host in hosts}
+        done, _ = concurrent.futures.wait(futures.keys(), timeout=6.0)
+        for fut in done:
+            host = futures[fut]
+            try:
+                res = fut.result()
+                if res is not None:
+                    fresh_by_host[host] = res
+            except Exception:
+                pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    certs = []
     for host in hosts:
-        try:
-            with socket.create_connection((host, 443), timeout=3.0) as sock:
-                with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
-                    cert = tls_sock.getpeercert()
-            not_after = cert.get('notAfter')
-            if not not_after:
-                continue
-            exp_ts = int(ssl.cert_time_to_seconds(not_after))
-            days_left = max(0, (exp_ts - now_ts) // 86400)
-            issuer_parts = dict(x[0] for x in cert.get('issuer', ()) if x)
-            issuer = issuer_parts.get('organizationName') or issuer_parts.get('commonName') or ''
-            certs.append({
-                'host': host,
-                'port': 443,
-                'expiresAt': exp_ts,
-                'daysLeft': int(days_left),
-                **({'issuer': issuer} if issuer else {}),
-            })
-        except Exception:
-            continue
+        if host in fresh_by_host:
+            certs.append(fresh_by_host[host])
+        elif host in prev_by_host:
+            certs.append(prev_by_host[host])
+
+    if certs:
+        _write_tls_cache(hosts, certs, now_ts)
     return certs
 
 
@@ -740,8 +893,16 @@ def main():
 
     now_ts = int(time.time())
     visible = has_journal_visibility()
-    probe_snap, snap_stale = read_container_probe_snapshot(profile, now_ts)
-    mounts = collect_mounts(profile)
+    durations = {}
+
+    def timed(name, fn):
+        t0 = time.monotonic()
+        res = fn()
+        durations[name] = int((time.monotonic() - t0) * 1000)
+        return res
+
+    probe_snap, snap_stale = timed('containerSnapshot', lambda: read_container_probe_snapshot(profile, now_ts))
+    mounts = timed('mounts', lambda: collect_mounts(profile))
 
     payload = {
         'identity': read_machine_identity(),
@@ -750,16 +911,17 @@ def main():
         'collectedAt': now_ts,
         'cpu': collect_cpu(),
         'memory': collect_memory(),
-        'oom': collect_oom(visible),
+        'oom': timed('oom', lambda: collect_oom(visible)),
         'mounts': mounts,
-        'failedUnits': collect_failed_units(),
-        'ssh': collect_ssh(now_ts, visible),
-        'certs': collect_tls_certs(profile, now_ts),
+        'failedUnits': timed('failedUnits', collect_failed_units),
+        'ssh': timed('ssh', lambda: collect_ssh(now_ts, visible)),
+        'certs': timed('tlsCerts', lambda: collect_tls_certs(profile, now_ts)),
         'containers': collect_containers(profile, probe_snap, snap_stale),
-        'httpProbes': collect_http_probes(profile, now_ts),
+        'httpProbes': timed('httpProbes', lambda: collect_http_probes(profile, now_ts)),
         'supervisors': collect_supervisor_checks(profile, now_ts, probe_snap, snap_stale),
-        'externalProbes': collect_external_sample_dbs(profile, now_ts),
-        'directorySizes': collect_directory_sizes(profile, mounts),
+        'externalProbes': timed('externalProbes', lambda: collect_external_sample_dbs(profile, now_ts)),
+        'directorySizes': timed('directorySizes', lambda: collect_directory_sizes(profile, mounts)),
+        'sectionDurationsMs': durations,
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')
 

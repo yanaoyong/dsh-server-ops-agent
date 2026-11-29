@@ -1,3 +1,4 @@
+import type { AgentRunTriggerKind, CachePruneMode } from './protocol.js'
 import { parseProfileYaml } from './profile.js'
 
 // ---------------------------------------------------------------------------
@@ -12,6 +13,7 @@ export interface OncallRules {
     maxStepsPerRun: number
   }
   l1: {
+    cachePrune?: { dockerBuildCache?: CacheRuleMode; aptCache?: CacheRuleMode }
     restorePurgeExpired: boolean
     vaultUnlockStaleAndRetry: {
       enabled: boolean
@@ -41,9 +43,20 @@ export interface OncallRules {
   morningReportEnhancement: boolean
 }
 
+export type ActionOutcome = 'ok' | 'failed' | 'unknown'
+type CacheRuleMode = 'off' | CachePruneMode
+
+export interface PolicyContext {
+  targetType?: 'systemd' | 'container'
+  operation?: 'restart' | 'reload'
+  triggerKind?: AgentRunTriggerKind
+  signal?: string | null
+  mount?: string | null
+}
+
 export interface ActionCooldownState {
   lastAttemptAt: number
-  lastResult: 'ok' | 'failed'
+  lastResult: ActionOutcome
   consecutiveFailures: number
   firstFailureAt: number | null
   lockedUntil?: number | null
@@ -162,6 +175,7 @@ const ALLOWED_TOP_KEYS = new Set([
 ])
 const ALLOWED_L0_KEYS = new Set(['enabled', 'maxStepsPerRun'])
 const ALLOWED_L1_KEYS = new Set([
+  'cachePrune',
   'restorePurgeExpired',
   'vaultUnlockStaleAndRetry',
   'serviceRestartAllowlisted',
@@ -184,6 +198,7 @@ export function createDefaultRules(): OncallRules {
       maxStepsPerRun: 6
     },
     l1: {
+      cachePrune: { dockerBuildCache: 'off', aptCache: 'off' },
       restorePurgeExpired: false,
       vaultUnlockStaleAndRetry: {
         enabled: false,
@@ -292,6 +307,21 @@ export function validateRules(raw: unknown): OncallRules {
   if (obj.l1 !== undefined) {
     const l1 = assertPlainObj(obj.l1, 'rules.l1')
     assertAllowed(l1, ALLOWED_L1_KEYS, 'rules.l1')
+    if (l1.cachePrune !== undefined) {
+      const cache = assertPlainObj(l1.cachePrune, 'rules.l1.cachePrune')
+      const modes = { ...l1Result.cachePrune }
+      const keys = ['dockerBuildCache', 'aptCache'] as const
+      assertAllowed(cache, new Set(keys), 'rules.l1.cachePrune')
+      for (const key of keys) {
+        const mode = cache[key]
+        if (mode === undefined) continue
+        if (mode !== 'off' && mode !== 'observe' && mode !== 'enforce') {
+          throw new Error(`rules.l1.cachePrune.${key} must be off, observe or enforce`)
+        }
+        modes[key] = mode
+      }
+      l1Result.cachePrune = modes
+    }
     l1Result.restorePurgeExpired = assertBool(
       l1.restorePurgeExpired,
       'rules.l1.restorePurgeExpired',
@@ -394,12 +424,42 @@ export function isL3ForbiddenTarget(target: string): boolean {
   return false
 }
 
+export function cachePruneMode(rules: OncallRules, preset: string): CacheRuleMode {
+  if (preset === 'docker_build_cache') return rules.l1.cachePrune?.dockerBuildCache ?? 'off'
+  if (preset === 'apt_cache') return rules.l1.cachePrune?.aptCache ?? 'off'
+  return 'off'
+}
+
+// Both the scheduler and the privileged executor use these exact rule switches.
+export function rulePermitsL1(rules: OncallRules, action: string, target: string, ctx: PolicyContext): boolean {
+  if (!rules.enabled || isL3ForbiddenTarget(target)) return false
+  switch (action) {
+    case 'restore.purge_expired':
+      return rules.l1.restorePurgeExpired
+    case 'cache.prune':
+      return cachePruneMode(rules, target) !== 'off'
+    case 'service.control': {
+      const cfg = rules.l1.serviceRestartAllowlisted
+      if (!cfg.enabled || ctx.operation !== 'restart') return false
+      if (ctx.targetType === 'systemd') return cfg.allowUnits.includes(target)
+      return ctx.targetType === 'container' && cfg.allowContainers.includes(target)
+    }
+    case 'vault.unlock':
+      return rules.l1.vaultUnlockStaleAndRetry.enabled && rules.l1.vaultUnlockStaleAndRetry.allowVaults.includes(target)
+    case 'snapshot.now':
+      return rules.l1.backupSnapshotNow.enabled && rules.l1.backupSnapshotNow.allowVaults.includes(target)
+    default:
+      return false
+  }
+}
+
 export function evaluateActionPolicy(
   rules: OncallRules,
   action: string,
   target: string,
   cooldown: ActionCooldownState | null,
-  nowTs: number
+  nowTs: number,
+  ctx: PolicyContext = {}
 ): OncallPolicyDecision {
   // L0: Read-only evidence gathering (always allowed within step cap)
   if (L0_READONLY_ACTIONS.has(action)) {
@@ -407,6 +467,10 @@ export function evaluateActionPolicy(
       return { level: 'L3', allowed: false, reason: `L3 hard boundary blocks reading ${target}` }
     }
     return { level: 'L0', allowed: true, reason: 'L0 read-only evidence action' }
+  }
+
+  if (ctx.triggerKind === 'manual' || ctx.triggerKind === 'daily_report') {
+    return { level: 'L0', allowed: false, reason: 'This trigger only permits read-only evidence' }
   }
 
   // L3: Hard forbidden actions or L3 targets
@@ -437,33 +501,7 @@ export function evaluateActionPolicy(
   }
 
   // L1 candidate actions (Safe-by-Default: must be explicitly enabled & allowlisted)
-  let l1AllowedByRule = false
-  let disabledReason = `L1 action "${action}" is disabled by Safe-by-Default policy`
-
-  if (action === 'restore.purge_expired') {
-    l1AllowedByRule = rules.l1.restorePurgeExpired
-  } else if (action === 'vault.unlock') {
-    const cfg = rules.l1.vaultUnlockStaleAndRetry
-    if (cfg.enabled && cfg.allowVaults.includes(target)) {
-      l1AllowedByRule = true
-    } else if (cfg.enabled) {
-      disabledReason = `Vault "${target}" is not in l1.vaultUnlockStaleAndRetry.allowVaults`
-    }
-  } else if (action === 'service.control') {
-    const cfg = rules.l1.serviceRestartAllowlisted
-    if (cfg.enabled && (cfg.allowUnits.includes(target) || cfg.allowContainers.includes(target))) {
-      l1AllowedByRule = true
-    } else if (cfg.enabled) {
-      disabledReason = `Target "${target}" is not in l1.serviceRestartAllowlisted allowlist`
-    }
-  } else if (action === 'snapshot.now') {
-    const cfg = rules.l1.backupSnapshotNow
-    if (cfg.enabled && cfg.allowVaults.includes(target)) {
-      l1AllowedByRule = true
-    } else if (cfg.enabled) {
-      disabledReason = `Vault "${target}" is not in l1.backupSnapshotNow.allowVaults`
-    }
-  } else {
+  if (!['restore.purge_expired', 'cache.prune', 'vault.unlock', 'snapshot.now', 'service.control'].includes(action)) {
     return {
       level: 'L3',
       allowed: false,
@@ -471,12 +509,20 @@ export function evaluateActionPolicy(
     }
   }
 
-  if (!l1AllowedByRule) {
+  const diskPrefix = ctx.triggerKind === 'incident' ? 'disk:' :
+    ctx.triggerKind === 'trend_precursor' ? 'precursor:disk:' : null
+  const diskSignal = diskPrefix && ctx.signal?.startsWith(diskPrefix) ? ctx.signal.slice(diskPrefix.length) : null
+  const signalMount = diskSignal?.startsWith('/') ? diskSignal : null
+  const mount = ctx.mount ?? signalMount
+  const cleanup = action === 'restore.purge_expired' || action === 'cache.prune'
+  const eventPermits = !cleanup || (diskSignal && (!signalMount || signalMount === mount) &&
+    (action !== 'cache.prune' || mount === '/'))
+  if (!eventPermits || !rulePermitsL1(rules, action, target, ctx)) {
     return {
       level: 'L2',
       allowed: false,
       escalatedToL2: true,
-      reason: `${disabledReason}; escalated to L2 human proposal`
+      reason: 'Rule, target or event scope does not permit L1'
     }
   }
 

@@ -545,6 +545,11 @@
 
 /* Charts */
 .dsh-ops-root .ops-chart-wrap {
+  position: relative;
+  margin-top: 6px;
+}
+
+.dsh-ops-root .ops-ssh-chart-wrap {
   margin-top: 6px;
 }
 
@@ -552,6 +557,51 @@
   display: block;
   width: 100%;
   height: auto;
+}
+
+.dsh-ops-root .ops-svg-chart.is-interactive,
+.dsh-ops-root .ops-ssh-bars.is-interactive {
+  cursor: crosshair;
+}
+
+.dsh-ops-root .ops-chart-tooltip {
+  position: absolute;
+  top: -8px;
+  z-index: 6;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  border-radius: var(--dsw-radius-xs, 6px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  box-shadow: var(--dsw-shadow-lv2, 0 4px 12px rgba(15, 17, 21, 0.12));
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.dsh-ops-root .ops-chart-tooltip.is-align-center {
+  transform: translate(-50%, -100%);
+}
+
+.dsh-ops-root .ops-chart-tooltip.is-align-left {
+  transform: translate(0, -100%);
+}
+
+.dsh-ops-root .ops-chart-tooltip.is-align-right {
+  transform: translate(-100%, -100%);
+}
+
+.dsh-ops-root .ops-chart-tooltip-time {
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+
+.dsh-ops-root .ops-chart-tooltip-val {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #0f1115);
 }
 
 .dsh-ops-root .ops-chart-tick {
@@ -804,6 +854,25 @@
 
 .dsh-ops-root .ops-service-top strong {
   flex: 1;
+}
+
+.dsh-ops-root .ops-service-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dsh-ops-root .ops-service-kind {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-xs, 4px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-size: 10px;
+  line-height: 1.6;
+  font-weight: 500;
 }
 
 /* Bottom Backup Strip */
@@ -1176,6 +1245,71 @@
   font-size: 12px;
 }
 
+.dsh-ops-root .ops-tm-changes-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+}
+
+.dsh-ops-root .ops-tm-changes-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  white-space: nowrap;
+}
+
+.dsh-ops-root .ops-tm-changes-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dsh-ops-root .ops-tm-change-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.dsh-ops-root .ops-tm-change-chip.is-clickable {
+  cursor: pointer;
+}
+
+.dsh-ops-root .ops-tm-change-chip.is-clickable:hover {
+  border-color: var(--dsw-alias-link, #4176e6);
+  background: var(--dsw-alias-state-business-tertiary, #e4edfd);
+}
+
+.dsh-ops-root .ops-tm-change-chip.is-deleted {
+  border-color: var(--dsw-alias-state-error-secondary, #f25a5a);
+  background: var(--dsw-alias-interactive-bg-hover-danger, rgba(236, 19, 19, 0.05));
+}
+
+.dsh-ops-root .ops-tm-change-chip-name {
+  font-weight: 500;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsh-ops-root .ops-delta-num {
+  font-weight: 600;
+}
+
 .dsh-ops-root .ops-file-table {
   border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
   border-radius: var(--dsw-radius-sm, 8px);
@@ -1185,13 +1319,24 @@
 
 .dsh-ops-root .ops-file-row {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 68px 84px 104px;
+  grid-template-columns: 32px minmax(0, 1fr) 124px 84px 104px;
   align-items: center;
   gap: 8px;
   min-height: 36px;
   padding: 4px 10px;
   border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.04));
   font-size: 12px;
+}
+
+.dsh-ops-root .ops-file-row.is-has-changes {
+  background: rgba(34, 197, 94, 0.035);
+}
+
+.dsh-ops-root .ops-change-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 
 .dsh-ops-root .ops-file-row:last-child {

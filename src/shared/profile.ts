@@ -262,6 +262,8 @@ export function parseProfileYaml(source: string): unknown {
 function tokenizeYamlLines(source: string): YamlLine[] {
   const rawLines = source.replace(/\r\n/g, '\n').split('\n')
   const out: YamlLine[] = []
+  let startedDocument = false
+  let endedDocument = false
   for (let i = 0; i < rawLines.length; i++) {
     const raw = rawLines[i]
     if (raw.includes('\t')) {
@@ -271,7 +273,16 @@ function tokenizeYamlLines(source: string): YamlLine[] {
     if (stripped.trim() === '') continue
     const indent = stripped.length - stripped.trimStart().length
     const text = stripped.trim()
-    if (text === '---' || text === '...') continue
+    if (endedDocument) throw new Error(`Unexpected YAML content after document end at line ${i + 1}`)
+    if (text === '---') {
+      if (startedDocument || out.length > 0 || indent !== 0) throw new Error(`Unexpected YAML document at line ${i + 1}`)
+      startedDocument = true
+      continue
+    }
+    if (text === '...') {
+      endedDocument = true
+      continue
+    }
     out.push({ lineNo: i + 1, indent, text })
   }
   return out
@@ -376,7 +387,7 @@ function parseMapping(
   start: number,
   indent: number
 ): [Record<string, unknown>, number] {
-  const obj: Record<string, unknown> = {}
+  const obj: Record<string, unknown> = Object.create(null)
   let i = start
   while (i < lines.length) {
     const line = lines[i]
@@ -481,6 +492,7 @@ function parseScalarOrFlow(raw: string, lineNo: number): unknown {
   ) {
     return unquoteString(raw, lineNo)
   }
+  if (raw.startsWith('"') || raw.startsWith("'")) throw new Error(`Unterminated YAML quote at line ${lineNo}`)
   if (raw === 'true') return true
   if (raw === 'false') return false
   if (raw === 'null' || raw === '~') return null
@@ -505,7 +517,7 @@ function parseFlowObject(raw: string, lineNo: number): Record<string, unknown> {
   }
   const inner = raw.slice(1, -1).trim()
   if (inner === '') return {}
-  const obj: Record<string, unknown> = {}
+  const obj: Record<string, unknown> = Object.create(null)
   for (const part of splitFlowItems(inner, lineNo)) {
     const colon = findMappingColon(part)
     if (colon === -1) {

@@ -533,6 +533,7 @@ oncall_text = oncall_text.replace('/opt/server-ops-agent/node/bin/node', node_bi
 with open(oncall_unit, 'w', encoding='utf-8') as fh:
     fh.write(oncall_text)
 
+jobs_text = open(jobs_unit, 'r', encoding='utf-8').read().replace('/opt/server-ops-agent/node/bin/node', node_bin)
 if data_dir and data_dir != root_state_dir:
     exp_text = open(export_unit, 'r', encoding='utf-8').read()
     exp_text = exp_text.replace(
@@ -542,13 +543,12 @@ if data_dir and data_dir != root_state_dir:
     with open(export_unit, 'w', encoding='utf-8') as fh:
         fh.write(exp_text)
 
-    jobs_text = open(jobs_unit, 'r', encoding='utf-8').read()
     jobs_text = jobs_text.replace(
         f'Environment=SERVER_OPS_RESTORE_ROOT={root_state_dir}/restores',
         f'Environment=SERVER_OPS_RESTORE_ROOT={data_dir}/restores\nEnvironment=SERVER_OPS_CATALOG_ROOT={data_dir}/catalog',
     )
-    with open(jobs_unit, 'w', encoding='utf-8') as fh:
-        fh.write(jobs_text)
+with open(jobs_unit, 'w', encoding='utf-8') as fh:
+    fh.write(jobs_text)
 PY
 
 chmod 0755 "$release"

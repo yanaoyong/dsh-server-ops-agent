@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -185,6 +185,35 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
     openDaemons.push(daemon)
     return { daemon, tmp, resultsDir }
   }
+
+  it('persists L1 origin for every automatic verb and queues approved cache proposals as L2', () => {
+    const { daemon, tmp } = createTestDaemon({ value: 1764374400 })
+    const dispatch = (action: string, data: Record<string, unknown>, channel: 'admin' | 'read' = 'admin') =>
+      daemon.dispatchLine(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, action, data }), channel)
+    const queued = (id: string) => JSON.parse(readFileSync(path.join(tmp, 'state/jobs', id + '.json'), 'utf8'))
+    const cache = { preset: 'apt_cache', mode: 'observe' }
+    expect(dispatch('cache.prune', cache, 'read').errorCode).toBe('FORBIDDEN_SOCKET')
+    expect(dispatch('cache.prune', { ...cache, path: '/tmp' }).ok).toBe(false)
+    for (const [action, params] of [
+      ['cache.prune', cache], ['restore.purge_expired', {}], ['snapshot.now', { vaultId: 'local-restic' }],
+      ['vault.unlock', { vaultId: 'local-restic' }],
+      ['service.control', { targetType: 'container', target: 'codeg2', operation: 'restart' }]
+    ] as const) {
+      const response = dispatch(action, { ...params, origin: 'oncall-l1' })
+      expect(response.ok, response.error).toBe(true)
+      const id = (response.data as { jobId: string }).jobId
+      expect(queued(id)).toMatchObject({ action, ...params, origin: 'oncall-l1' })
+      if (action === 'cache.prune') expect(dispatch('job.status', { jobId: id }, 'read').data).toMatchObject({ kind: 'cache-prune' })
+    }
+    const proposal = dispatch('agent.proposal.create', { action: 'cache.prune', target: 'apt_cache', params: cache,
+      title: 'APT cache', rationale: 'Review usage' })
+    expect(proposal.ok).toBe(true)
+    const approval = dispatch('agent.decide', { proposalId: (proposal.data as { id: string }).id, decision: 'approve' })
+    expect(approval.ok, approval.error).toBe(true)
+    const job = queued((approval.data as { job: { jobId: string } }).job.jobId)
+    expect(job).toMatchObject({ kind: 'cache-prune', ...cache })
+    expect(job).not.toHaveProperty('origin')
+  })
 
   it('enforces read.sock vs admin.sock verb isolation and serves overview from memory <10ms', async () => {
     const nowRef = { value: 1764374400 }

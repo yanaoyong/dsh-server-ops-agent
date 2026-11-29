@@ -6,6 +6,7 @@ After=local-fs.target
 Type=oneshot
 User=root
 Group=server-ops-read
+Environment=SERVER_OPS_NODE=/opt/server-ops-agent/node/bin/node
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=SERVER_OPS_JOBS_DIR=/var/lib/server-ops-agent/jobs
 Environment=SERVER_OPS_RESULTS_DIR=/var/lib/server-ops-agent-root/results

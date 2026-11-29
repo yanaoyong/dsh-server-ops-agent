@@ -9,6 +9,9 @@ l0:
   maxStepsPerRun: 6
 
 l1:
+  cachePrune:
+    dockerBuildCache: off
+    aptCache: off
   restorePurgeExpired: false
   vaultUnlockStaleAndRetry:
     enabled: false

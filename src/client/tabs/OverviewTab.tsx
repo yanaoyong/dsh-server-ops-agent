@@ -407,6 +407,7 @@ export function OverviewTab({
               intervalSec={historyStep}
               accessor={(p) => p.loadPerCpu ?? p.load15}
               unit=""
+              tooltipUnit="/ 核"
               minY={0}
               tone={metrics.cpu.status === 'bad' ? 'error' : metrics.cpu.status === 'warn' ? 'warn' : 'business'}
               height={112}
@@ -547,7 +548,16 @@ export function OverviewTab({
           <header className="ops-card-head">
             <div>
               <span className="ops-card-label">服务与业务健康矩阵</span>
-              <div className="ops-caption">按主机配置动态发现的容器、探针与常驻进程</div>
+              <div className="ops-caption">
+                {[
+                  services.containers.length > 0 ? `${services.containers.length} 容器` : null,
+                  services.httpProbes.length > 0 ? `${services.httpProbes.length} HTTP 探针` : null,
+                  services.supervisors.length > 0 ? `${services.supervisors.length} 常驻进程组` : null,
+                  services.externalProbes.length > 0 ? `${services.externalProbes.length} 业务探针` : null
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
             </div>
           </header>
 
@@ -559,9 +569,12 @@ export function OverviewTab({
                   <strong className="ops-truncate">{c.label ?? c.name}</strong>
                   <span className={`ops-pill is-${c.status}`}>{c.health && c.health !== 'none' ? c.health : c.state}</span>
                 </div>
-                <div className="ops-caption ops-mono ops-truncate">
-                  {c.name}
-                  {c.uptimeSec ? ` · 运行 ${formatUptime(c.uptimeSec)}` : ''}
+                <div className="ops-service-foot">
+                  <span className="ops-service-kind">容器</span>
+                  <span className="ops-caption ops-mono ops-truncate">
+                    {c.name}
+                    {c.uptimeSec ? ` · 运行 ${formatUptime(c.uptimeSec)}` : ''}
+                  </span>
                 </div>
               </div>
             ))}
@@ -575,8 +588,11 @@ export function OverviewTab({
                     {p.statusCode ?? 'ERR'}{p.latencyMs !== null ? ` · ${p.latencyMs}ms` : ''}
                   </span>
                 </div>
-                <div className="ops-caption ops-mono ops-truncate" title={p.url}>
-                  {p.url}
+                <div className="ops-service-foot">
+                  <span className="ops-service-kind">HTTP 探针</span>
+                  <span className="ops-caption ops-mono ops-truncate" title={p.url}>
+                    {p.url}
+                  </span>
                 </div>
               </div>
             ))}
@@ -590,7 +606,10 @@ export function OverviewTab({
                     {s.runningPrograms.length} 运行 / {s.stoppedPrograms.length} 停止
                   </span>
                 </div>
-                <div className="ops-caption ops-truncate">{s.detail ?? s.runningPrograms.join('、')}</div>
+                <div className="ops-service-foot">
+                  <span className="ops-service-kind">常驻进程</span>
+                  <span className="ops-caption ops-truncate">{s.detail ?? s.runningPrograms.join('、')}</span>
+                </div>
               </div>
             ))}
 
@@ -601,8 +620,11 @@ export function OverviewTab({
                   <strong className="ops-truncate">{ep.label}</strong>
                   <span className={`ops-pill is-${ep.status}`}>{ep.stale ? '已过期' : healthLabel(ep.status)}</span>
                 </div>
-                <div className="ops-caption ops-truncate">
-                  {ep.summary ?? (ep.observedAt ? `更新于 ${formatRelativeTime(ep.observedAt)}` : '暂无观测')}
+                <div className="ops-service-foot">
+                  <span className="ops-service-kind">业务探针</span>
+                  <span className="ops-caption ops-truncate">
+                    {ep.summary ?? (ep.observedAt ? `更新于 ${formatRelativeTime(ep.observedAt)}` : '暂无观测')}
+                  </span>
                 </div>
               </div>
             ))}

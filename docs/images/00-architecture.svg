@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="DSH 服务器运维 Agent 架构与 L0-L3 安全边界图解">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 14; }
+      .panel-blue { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.5; rx: 14; }
+      .panel-green { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.5; rx: 14; }
+      .panel-amber { fill: #fffbeb; stroke: #fcd34d; stroke-width: 1.5; rx: 14; }
+      .panel-red { fill: #fef2f2; stroke: #fca5a5; stroke-width: 1.5; rx: 14; }
+      .panel-slate { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1.5; rx: 12; }
+      .h1 { font: 700 20px system-ui, -apple-system, "PingFang SC", sans-serif; fill: #0f172a; }
+      .h2 { font: 700 14px system-ui, -apple-system, "PingFang SC", sans-serif; fill: #0f172a; }
+      .sub { font: 500 12px system-ui, -apple-system, "PingFang SC", sans-serif; fill: #475569; }
+      .code { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e293b; }
+      .tag-ok { fill: #dcfce7; stroke: #4ade80; stroke-width: 1; }
+      .tag-blue { fill: #dbeafe; stroke: #60a5fa; stroke-width: 1; }
+      .tag-warn { fill: #fef3c7; stroke: #fbbf24; stroke-width: 1; }
+      .tag-bad { fill: #fee2e2; stroke: #f87171; stroke-width: 1; }
+      .tag-txt { font: 700 11px system-ui, -apple-system, "PingFang SC", sans-serif; }
+      .arrow { stroke: #475569; stroke-width: 2; fill: none; marker-end: url(#arr); }
+      .arrow-blue { stroke: #2563eb; stroke-width: 2; fill: none; marker-end: url(#arr-blue); }
+      .arrow-dashed { stroke: #64748b; stroke-width: 1.8; stroke-dasharray: 5 4; fill: none; marker-end: url(#arr); }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1120" height="560" rx="18"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="h1">DSH 服务器运维 Agent · 权限四分架构与 L0–L3 安全边界</text>
+  <text x="32" y="64" class="sub">零公网入站端口 · 桌面端关闭后服务端 24h 独立巡检与规则受控值守 · SSH 单连接复用</text>
+
+  <!-- Left Column: DSH Desktop -->
+  <rect x="28" y="88" width="250" height="310" class="panel-blue"/>
+  <text x="48" y="116" class="h2">DSH 桌面端（零常驻后台）</text>
+  <text x="48" y="135" class="sub">冷启动 KV 缓存 &lt;500ms 首屏</text>
+
+  <rect x="44" y="152" width="218" height="72" class="panel"/>
+  <text x="58" y="174" class="h2">3-Tab 封闭运维工作台</text>
+  <text x="58" y="194" class="sub">• 总览：趋势图悬停 + 服务矩阵</text>
+  <text x="58" y="212" class="sub">• 时间机器 · 动态与 L2 审批</text>
+
+  <rect x="44" y="236" width="218" height="72" class="panel"/>
+  <text x="58" y="258" class="h2">原生运维 Agent 会话</text>
+  <text x="58" y="278" class="sub">22 个受控工具（无自由 Shell）</text>
+  <text x="58" y="296" class="sub">按工作区绑定目标主机 serverId</text>
+
+  <rect x="44" y="320" width="218" height="62" class="panel-slate"/>
+  <text x="58" y="342" class="h2">SSH 单连接复用</text>
+  <text x="58" y="362" class="sub">强制 SHA-256 指纹 · 5m 回收</text>
+
+  <!-- Arrow Desktop -> Bridge -->
+  <line x1="278" y1="242" x2="334" y2="242" class="arrow-blue"/>
+  <text x="284" y="232" class="code" fill="#2563eb">SSH</text>
+
+  <!-- Middle + Right: Linux Server Box -->
+  <rect x="336" y="88" width="756" height="310" class="panel"/>
+  <text x="356" y="114" class="h2">目标 Linux 服务器（systemd 独立 24h 运行 · 零公网监听端口）</text>
+
+  <!-- Bridge -->
+  <rect x="354" y="132" width="144" height="248" class="panel-slate"/>
+  <text x="368" y="158" class="h2">瘦转发入口</text>
+  <text x="368" y="178" class="code">dsh-server-ops</text>
+  <text x="368" y="202" class="sub">按 RPC 动词</text>
+  <text x="368" y="218" class="sub">严格分流至：</text>
+  <rect x="366" y="234" width="120" height="34" class="panel"/>
+  <text x="378" y="255" class="code">read.sock</text>
+  <rect x="366" y="280" width="120" height="34" class="panel"/>
+  <text x="378" y="301" class="code">admin.sock</text>
+  <text x="368" y="338" class="sub">读完即退</text>
+  <text x="368" y="354" class="sub">无孤儿进程</text>
+
+  <!-- Arrows from Bridge to Daemon -->
+  <line x1="498" y1="251" x2="538" y2="205" class="arrow"/>
+  <line x1="498" y1="297" x2="538" y2="297" class="arrow"/>
+
+  <!-- Daemon -->
+  <rect x="540" y="132" width="250" height="122" class="panel-green"/>
+  <text x="556" y="156" class="h2">1. 低权限观测守护进程</text>
+  <text x="556" y="175" class="code">User=server-ops (无 docker 组)</text>
+  <text x="556" y="196" class="sub">• 60s 并发采样 + TLS 6h 缓存</text>
+  <text x="556" y="214" class="sub">• SQLite WAL 账本 + 07:00 日报</text>
+  <text x="556" y="232" class="sub">• 物理隔离 vaults.d / llm.d</text>
+
+  <!-- Oncall LLM -->
+  <rect x="540" y="266" width="250" height="114" class="panel-amber"/>
+  <text x="556" y="290" class="h2">2. 24h 规则受控 AI 值守</text>
+  <text x="556" y="309" class="code">User=server-ops-oncall</text>
+  <text x="556" y="328" class="sub">• 仅读 llm.d (0600) + rules.yaml</text>
+  <text x="556" y="346" class="sub">• 冷却 / 熔断 / 每日预算 + 兜底</text>
+  <text x="556" y="364" class="sub">• 可选单向脱敏 Webhook 提醒</text>
+
+  <!-- Arrow Daemon/Oncall -> Root Runner -->
+  <line x1="790" y1="192" x2="836" y2="192" class="arrow"/>
+  <line x1="790" y1="322" x2="836" y2="322" class="arrow"/>
+
+  <!-- Root Executor -->
+  <rect x="838" y="132" width="236" height="248" class="panel-red"/>
+  <text x="854" y="156" class="h2">3. Root 白名单执行层</text>
+  <text x="854" y="175" class="code">job-runner.py (oneshot)</text>
+  <text x="854" y="198" class="sub">• 校验 O_NOFOLLOW / UID / 0600</text>
+  <text x="854" y="216" class="sub">• 执行前二次复核 rules.yaml</text>
+  <text x="854" y="234" class="sub">  (急停立即拦截在途 L1 任务)</text>
+  <text x="854" y="256" class="sub">• 四重锁原子回填 + 秒级回滚</text>
+  <text x="854" y="274" class="sub">• 容器只读探针 + 目录索引导出</text>
+  <text x="854" y="292" class="sub">• 代码级缓存 Preset 观察/清理</text>
+  <rect x="854" y="314" width="204" height="50" class="panel"/>
+  <text x="866" y="335" class="code">/etc/server-ops-agent/</text>
+  <text x="866" y="353" class="sub">rules.yaml (root:root 0644)</text>
+
+  <!-- Bottom Row: L0 - L3 Matrix -->
+  <text x="32" y="428" class="h2">四级受控安全边界（rules.yaml 由 root 独占维护，LLM 永远不可自改）</text>
+
+  <rect x="28" y="442" width="256" height="94" class="panel-green"/>
+  <rect x="42" y="454" width="44" height="20" rx="6" class="tag-ok"/>
+  <text x="56" y="468" class="tag-txt" fill="#15803d">L0</text>
+  <text x="96" y="469" class="h2">默认开启 · 只读取证</text>
+  <text x="42" y="492" class="sub">脱敏日志、运行态、白名单配置、</text>
+  <text x="42" y="510" class="sub">07:00 AI 日报点评与根因定位</text>
+
+  <rect x="298" y="442" width="256" height="94" class="panel-blue"/>
+  <rect x="312" y="454" width="44" height="20" rx="6" class="tag-blue"/>
+  <text x="326" y="468" class="tag-txt" fill="#1d4ed8">L1</text>
+  <text x="366" y="469" class="h2">默认全关 · 按需自愈</text>
+  <text x="312" y="492" class="sub">白名单重启 / 过期恢复区清理 /</text>
+  <text x="312" y="510" class="sub">代码级缓存观察 · 30m 冷却 + 熔断</text>
+
+  <rect x="568" y="442" width="256" height="94" class="panel-amber"/>
+  <rect x="582" y="454" width="44" height="20" rx="6" class="tag-warn"/>
+  <text x="596" y="468" class="tag-txt" fill="#b45309">L2</text>
+  <text x="636" y="469" class="h2">必须真人审批提案</text>
+  <text x="582" y="492" class="sub">四重锁配置回填、核心服务操作、</text>
+  <text x="582" y="510" class="sub">L1 熔断升级 → DSH 内点批准执行</text>
+
+  <rect x="838" y="442" width="254" height="94" class="panel-red"/>
+  <rect x="852" y="454" width="44" height="20" rx="6" class="tag-bad"/>
+  <text x="866" y="468" class="tag-txt" fill="#b91c1c">L3</text>
+  <text x="906" y="469" class="h2">代码级永久禁区</text>
+  <text x="852" y="492" class="sub">禁止自由 Shell、sshd/防火墙、</text>
+  <text x="852" y="510" class="sub">vaults.d/llm.d 与公网入站监听</text>
+</svg>

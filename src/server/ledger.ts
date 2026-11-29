@@ -29,7 +29,7 @@ import type {
   ResourceSamplePoint
 } from '../shared/protocol.js'
 import { validateServerId } from '../shared/protocol.js'
-import { type ActionCooldownState, formatCalendarDayKey, type OncallRules } from '../shared/rules.js'
+import { type ActionCooldownState, type ActionOutcome, formatCalendarDayKey, type OncallRules } from '../shared/rules.js'
 
 export const COLLECTOR_SIGNAL = '本机采集'
 export const LEGACY_SSH_SIGNAL = 'SSH 连接'
@@ -1514,13 +1514,16 @@ export class ServerLedger {
   }
 
   getActionCooldown(host: string, action: string, target: string): ActionCooldownState | null {
-    const row = this.db
-      .prepare('SELECT * FROM action_cooldowns WHERE host=? AND action=? AND target=?')
-      .get(host, action, target) as Record<string, unknown> | undefined
+    const lookup = this.db.prepare('SELECT * FROM action_cooldowns WHERE host=? AND action=? AND target=?')
+    let row = lookup.get(host, action, target)
+    // Old ledgers used the bare service name. Carry its history into the first typed attempt.
+    if (!row && action === 'service.control' && /^(systemd|container):/.test(target)) {
+      row = lookup.get(host, action, target.slice(target.indexOf(':') + 1))
+    }
     if (!row) return null
     return {
       lastAttemptAt: Number(row.last_attempt_at),
-      lastResult: row.last_result === 'ok' ? 'ok' : 'failed',
+      lastResult: row.last_result === 'unknown' ? 'unknown' : row.last_result === 'ok' ? 'ok' : 'failed',
       consecutiveFailures: Number(row.consecutive_failures ?? 0),
       firstFailureAt: row.first_failure_at != null ? Number(row.first_failure_at) : null,
       lockedUntil: row.locked_until != null ? Number(row.locked_until) : null
@@ -1531,7 +1534,7 @@ export class ServerLedger {
     host: string,
     action: string,
     target: string,
-    ok: boolean,
+    result: ActionOutcome | boolean,
     nowTs = nowSec(),
     failureWindowSec = 86400
   ): ActionCooldownState {
@@ -1539,7 +1542,11 @@ export class ServerLedger {
       const prev = this.getActionCooldown(host, action, target)
       let nextFails = 0
       let firstFail: number | null = null
-      if (!ok) {
+      const outcome = typeof result === 'boolean' ? (result ? 'ok' : 'failed') : result
+      if (outcome === 'unknown') {
+        nextFails = prev?.consecutiveFailures ?? 0
+        firstFail = prev?.firstFailureAt ?? null
+      } else if (outcome === 'failed') {
         const withinWindow =
           prev !== null && prev.firstFailureAt !== null && nowTs - prev.firstFailureAt <= failureWindowSec
         nextFails = withinWindow ? prev.consecutiveFailures + 1 : 1
@@ -1555,10 +1562,10 @@ export class ServerLedger {
              consecutive_failures=excluded.consecutive_failures,
              first_failure_at=excluded.first_failure_at`
         )
-        .run(host, action, target, nowTs, ok ? 'ok' : 'failed', nextFails, firstFail)
+        .run(host, action, target, nowTs, outcome, nextFails, firstFail)
       return {
         lastAttemptAt: nowTs,
-        lastResult: ok ? 'ok' : 'failed',
+        lastResult: outcome,
         consecutiveFailures: nextFails,
         firstFailureAt: firstFail,
         lockedUntil: null

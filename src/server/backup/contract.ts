@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { VaultProfileConfig } from '../../shared/profile.js'
 import type {
   BackupCopySummary,
   BackupEngine,
+  BrowseChangedChildSummary,
   BrowseEntry,
   BrowseRequest,
   BrowseResponse,
@@ -18,6 +19,7 @@ import type {
   SnapshotListRequest,
   SnapshotListResponse,
   SnapshotSummary,
+  SubtreeChangeSummary,
   VaultDescriptor,
   VaultProvider
 } from '../../shared/protocol.js'
@@ -536,6 +538,7 @@ export function browseCatalogSqlite(options: {
   }
 
   let prevMap: Map<string, CatalogRow> | null = null
+  let prevPathForRollup: string | null = null
   if (compareSnapshot) {
     const prevPath = findSnapshotDbPath(catalogDir, compareSnapshot)
     if (!prevPath) {
@@ -555,11 +558,18 @@ export function browseCatalogSqlite(options: {
         }
       }
     } else {
+      prevPathForRollup = prevPath
       prevMap = query
         ? loadMatchingRowsMap(prevPath, dirPath, query)
         : loadDirectChildrenMap(prevPath, dirPath)
     }
   }
+
+  const pairMetadataComplete = Boolean(snapshot.metadataComplete && (compareSnapshot?.metadataComplete ?? true))
+  const subtreeRollup =
+    !onlyChanged && !query && prevPathForRollup
+      ? getSubtreeChangeRollup(prevPathForRollup, dbPath, pairMetadataComplete)
+      : null
 
   const { db, schema } = openReadOnlyCatalog(dbPath)
   try {
@@ -619,13 +629,31 @@ export function browseCatalogSqlite(options: {
             size: typeof r.size === 'number' ? r.size : null,
             mtime: typeof r.mtime === 'number' ? r.mtime : null
           }
-          return toBrowseEntry(cur, prevMap)
+          return toBrowseEntry(cur, prevMap, subtreeRollup)
         })
+        const allCurrentDirectPaths =
+          offset === 0 && entries.length >= countRow.cnt
+            ? new Set(entries.map((e) => e.path))
+            : new Set(
+                (
+                  db
+                    .prepare('SELECT name FROM files WHERE parent_id = ?')
+                    .all(parentRow.id) as Array<{ name: unknown }>
+                ).map((r) => joinRelPath(dirPath, decodeText(r.name)))
+              )
+        const changedChildren = buildChangedChildrenSummary(
+          dirPath,
+          entries,
+          allCurrentDirectPaths,
+          prevMap,
+          subtreeRollup
+        )
         const nextCursor = offset + entries.length < countRow.cnt ? String(offset + entries.length) : null
         return {
           point: snapshot.point,
           path: dirPath,
           entries,
+          ...(changedChildren.length > 0 ? { changedChildren } : {}),
           totalCount: countRow.cnt,
           nextCursor,
           metadataComplete: snapshot.metadataComplete,
@@ -807,13 +835,31 @@ export function browseCatalogSqlite(options: {
             size: typeof r.size === 'number' ? r.size : null,
             mtime: typeof r.mtime === 'number' ? r.mtime : null
           }
-          return toBrowseEntry(cur, prevMap)
+          return toBrowseEntry(cur, prevMap, subtreeRollup)
         })
+        const allCurrentDirectPaths =
+          offset === 0 && entries.length >= countRow.cnt
+            ? new Set(entries.map((e) => e.path))
+            : new Set(
+                (
+                  db
+                    .prepare('SELECT path FROM files WHERE parent = ?')
+                    .all(dirPath) as Array<{ path: unknown }>
+                ).map((r) => decodeText(r.path))
+              )
+        const changedChildren = buildChangedChildrenSummary(
+          dirPath,
+          entries,
+          allCurrentDirectPaths,
+          prevMap,
+          subtreeRollup
+        )
         const nextCursor = offset + entries.length < countRow.cnt ? String(offset + entries.length) : null
         return {
           point: snapshot.point,
           path: dirPath,
           entries,
+          ...(changedChildren.length > 0 ? { changedChildren } : {}),
           totalCount: countRow.cnt,
           nextCursor,
           metadataComplete: snapshot.metadataComplete,
@@ -948,7 +994,323 @@ export function browseCatalogSqlite(options: {
   }
 }
 
-function toBrowseEntry(cur: CatalogRow, prevMap: Map<string, CatalogRow> | null): BrowseEntry {
+const SUBTREE_ROLLUP_CACHE_MAX = 8
+const SUBTREE_ROLLUP_CACHE = new Map<string, Map<string, SubtreeChangeSummary>>()
+
+function addRollupToAncestors(
+  rollup: Map<string, SubtreeChangeSummary>,
+  parentPath: string,
+  added: number,
+  modified: number,
+  deleted: number,
+  metadataComplete: boolean
+): void {
+  if (!parentPath || (added === 0 && modified === 0 && deleted === 0)) return
+  const parts = parentPath.split('/')
+  let acc = ''
+  for (let i = 0; i < parts.length; i++) {
+    acc = i === 0 ? parts[0] : `${acc}/${parts[i]}`
+    let cur = rollup.get(acc)
+    if (!cur) {
+      cur = { added: 0, modified: metadataComplete ? 0 : null, deleted: 0 }
+      rollup.set(acc, cur)
+    }
+    cur.added += added
+    if (metadataComplete && cur.modified !== null) {
+      cur.modified += modified
+    }
+    cur.deleted += deleted
+  }
+}
+
+function getSubtreeChangeRollup(
+  fromDbPath: string,
+  toDbPath: string,
+  metadataComplete: boolean
+): Map<string, SubtreeChangeSummary> | null {
+  let cacheKey: string
+  try {
+    const stA = statSync(fromDbPath)
+    const stB = statSync(toDbPath)
+    cacheKey = `${fromDbPath}:${stA.mtimeMs}:${stA.size}::${toDbPath}:${stB.mtimeMs}:${stB.size}::${metadataComplete ? '1' : '0'}`
+  } catch {
+    return null
+  }
+
+  const cached = SUBTREE_ROLLUP_CACHE.get(cacheKey)
+  if (cached) {
+    // Refresh LRU order
+    SUBTREE_ROLLUP_CACHE.delete(cacheKey)
+    SUBTREE_ROLLUP_CACHE.set(cacheKey, cached)
+    return cached
+  }
+
+  const rollup = new Map<string, SubtreeChangeSummary>()
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA temp_store = MEMORY')
+    db.prepare('ATTACH DATABASE ? AS before_db').run(fromDbPath)
+    db.prepare('ATTACH DATABASE ? AS after_db').run(toDbPath)
+    try {
+      db.exec('PRAGMA before_db.mmap_size = 268435456; PRAGMA after_db.mmap_size = 268435456;')
+    } catch {
+      // Optional optimization
+    }
+
+    const beforeSchema = detectCatalogSchema(db, 'before_db')
+    const afterSchema = detectCatalogSchema(db, 'after_db')
+    const bKindExpr = sqlNormKind('b.kind')
+    const aKindExpr = sqlNormKind('a.kind')
+
+    if (beforeSchema === 'dict' && afterSchema === 'dict') {
+      const beforeCols = (
+        db.prepare('SELECT name FROM before_db.pragma_table_info(\'parents\')').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      const afterCols = (
+        db.prepare('SELECT name FROM after_db.pragma_table_info(\'parents\')').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      const hasDirHash =
+        beforeCols.includes('dir_hash') &&
+        afterCols.includes('dir_hash') &&
+        Boolean(
+          (db.prepare('SELECT EXISTS(SELECT 1 FROM before_db.parents WHERE dir_hash != 0 LIMIT 1) AS h').get() as { h: number }).h
+        ) &&
+        Boolean(
+          (db.prepare('SELECT EXISTS(SELECT 1 FROM after_db.parents WHERE dir_hash != 0 LIMIT 1) AS h').get() as { h: number }).h
+        )
+
+      if (hasDirHash) {
+        db.exec(`
+          CREATE TEMP TABLE changed_parents(b_id INTEGER, a_id INTEGER, path TEXT NOT NULL);
+          INSERT INTO changed_parents(b_id, a_id, path)
+            SELECT bp.id, ap.id, bp.path
+            FROM before_db.parents bp
+            LEFT JOIN after_db.parents ap ON ap.path = bp.path
+            WHERE ap.id IS NULL OR bp.dir_hash != ap.dir_hash;
+          INSERT INTO changed_parents(b_id, a_id, path)
+            SELECT NULL, ap.id, ap.path
+            FROM after_db.parents ap
+            LEFT JOIN before_db.parents bp ON bp.path = ap.path
+            WHERE bp.id IS NULL;
+        `)
+
+        const addedRows = db
+          .prepare(
+            `SELECT m.path, COUNT(*) AS cnt
+             FROM changed_parents m
+             JOIN after_db.files a ON a.parent_id = m.a_id
+             LEFT JOIN before_db.files b ON m.b_id IS NOT NULL AND b.parent_id = m.b_id AND b.name = a.name
+             WHERE m.a_id IS NOT NULL AND b.name IS NULL AND m.path != ''
+             GROUP BY m.path`
+          )
+          .all() as Array<{ path: string; cnt: number }>
+        for (const r of addedRows) {
+          addRollupToAncestors(rollup, decodeText(r.path), r.cnt, 0, 0, metadataComplete)
+        }
+
+        const delModRows = db
+          .prepare(
+            `SELECT
+               m.path,
+               SUM(CASE WHEN a.name IS NULL THEN 1 ELSE 0 END) AS del_cnt,
+               SUM(CASE WHEN a.name IS NOT NULL THEN 1 ELSE 0 END) AS mod_cnt
+             FROM changed_parents m
+             JOIN before_db.files b ON b.parent_id = m.b_id
+             LEFT JOIN after_db.files a ON m.a_id IS NOT NULL AND a.parent_id = m.a_id AND a.name = b.name
+             WHERE m.b_id IS NOT NULL AND m.path != ''
+               AND (a.name IS NULL
+                 OR ${bKindExpr} != ${aKindExpr}
+                 OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size)
+                 OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))
+             GROUP BY m.path`
+          )
+          .all() as Array<{ path: string; del_cnt: number; mod_cnt: number }>
+        for (const r of delModRows) {
+          addRollupToAncestors(
+            rollup,
+            decodeText(r.path),
+            0,
+            metadataComplete ? r.mod_cnt : 0,
+            r.del_cnt,
+            metadataComplete
+          )
+        }
+      } else {
+        const isLarge =
+          (db.prepare('SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM after_db.files LIMIT 50001)').get() as { cnt: number }).cnt > 50_000
+        if (isLarge) return null
+        const addedRows = db
+          .prepare(
+            `SELECT ap.path, COUNT(*) AS cnt
+             FROM after_db.files a
+             JOIN after_db.parents ap ON ap.id = a.parent_id
+             LEFT JOIN before_db.parents bp ON bp.path = ap.path
+             LEFT JOIN before_db.files b ON bp.id IS NOT NULL AND b.parent_id = bp.id AND b.name = a.name
+             WHERE ap.path != '' AND b.name IS NULL
+             GROUP BY ap.path`
+          )
+          .all() as Array<{ path: string; cnt: number }>
+        for (const r of addedRows) {
+          addRollupToAncestors(rollup, decodeText(r.path), r.cnt, 0, 0, metadataComplete)
+        }
+        const delModRows = db
+          .prepare(
+            `SELECT
+               bp.path,
+               SUM(CASE WHEN a.name IS NULL THEN 1 ELSE 0 END) AS del_cnt,
+               SUM(CASE WHEN a.name IS NOT NULL THEN 1 ELSE 0 END) AS mod_cnt
+             FROM before_db.files b
+             JOIN before_db.parents bp ON bp.id = b.parent_id
+             LEFT JOIN after_db.parents ap ON ap.path = bp.path
+             LEFT JOIN after_db.files a ON ap.id IS NOT NULL AND a.parent_id = ap.id AND a.name = b.name
+             WHERE bp.path != ''
+               AND (a.name IS NULL
+                 OR ${bKindExpr} != ${aKindExpr}
+                 OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size)
+                 OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))
+             GROUP BY bp.path`
+          )
+          .all() as Array<{ path: string; del_cnt: number; mod_cnt: number }>
+        for (const r of delModRows) {
+          addRollupToAncestors(
+            rollup,
+            decodeText(r.path),
+            0,
+            metadataComplete ? r.mod_cnt : 0,
+            r.del_cnt,
+            metadataComplete
+          )
+        }
+      }
+    } else if (beforeSchema === 'normalized' && afterSchema === 'normalized') {
+      const isLarge =
+        (db.prepare('SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM after_db.files LIMIT 50001)').get() as { cnt: number }).cnt > 50_000
+      if (isLarge) return null
+      const addedRows = db
+        .prepare(
+          `SELECT a.parent AS path, COUNT(*) AS cnt
+           FROM after_db.files a
+           LEFT JOIN before_db.files b ON b.parent = a.parent AND b.name = a.name
+           WHERE a.parent != '' AND b.name IS NULL
+           GROUP BY a.parent`
+        )
+        .all() as Array<{ path: string; cnt: number }>
+      for (const r of addedRows) {
+        addRollupToAncestors(rollup, decodeText(r.path), r.cnt, 0, 0, metadataComplete)
+      }
+      const delModRows = db
+        .prepare(
+          `SELECT
+             b.parent AS path,
+             SUM(CASE WHEN a.name IS NULL THEN 1 ELSE 0 END) AS del_cnt,
+             SUM(CASE WHEN a.name IS NOT NULL THEN 1 ELSE 0 END) AS mod_cnt
+           FROM before_db.files b
+           LEFT JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
+           WHERE b.parent != ''
+             AND (a.name IS NULL
+               OR (b.kind != a.kind AND ${bKindExpr} != ${aKindExpr})
+               OR (b.size IS NOT NULL AND a.size IS NOT NULL AND b.size != a.size)
+               OR (b.mtime IS NOT NULL AND a.mtime IS NOT NULL AND b.mtime != a.mtime))
+           GROUP BY b.parent`
+        )
+        .all() as Array<{ path: string; del_cnt: number; mod_cnt: number }>
+      for (const r of delModRows) {
+        addRollupToAncestors(
+          rollup,
+          decodeText(r.path),
+          0,
+          metadataComplete ? r.mod_cnt : 0,
+          r.del_cnt,
+          metadataComplete
+        )
+      }
+    } else {
+      return null
+    }
+  } catch {
+    return null
+  } finally {
+    db.close()
+  }
+
+  if (SUBTREE_ROLLUP_CACHE.size >= SUBTREE_ROLLUP_CACHE_MAX) {
+    const oldestKey = SUBTREE_ROLLUP_CACHE.keys().next().value
+    if (oldestKey !== undefined) SUBTREE_ROLLUP_CACHE.delete(oldestKey)
+  }
+  SUBTREE_ROLLUP_CACHE.set(cacheKey, rollup)
+  return rollup
+}
+
+function buildChangedChildrenSummary(
+  dirPath: string,
+  entries: BrowseEntry[],
+  allCurrentDirectPaths: Set<string>,
+  prevMap: Map<string, CatalogRow> | null,
+  subtreeRollup: Map<string, SubtreeChangeSummary> | null
+): BrowseChangedChildSummary[] {
+  const seen = new Set<string>()
+  const list: Array<{ item: BrowseChangedChildSummary; weight: number }> = []
+
+  const addItem = (item: BrowseChangedChildSummary) => {
+    if (seen.has(item.path)) return
+    const sc = item.subtreeChanges
+    const subTotal = sc ? sc.added + (sc.modified ?? 0) + sc.deleted : 0
+    const directChanged = Boolean(item.change && item.change !== 'unchanged')
+    if (!directChanged && subTotal === 0) return
+    seen.add(item.path)
+    list.push({ item, weight: subTotal + (directChanged ? 1 : 0) })
+  }
+
+  for (const e of entries) {
+    addItem({
+      name: e.name,
+      path: e.path,
+      kind: e.kind,
+      ...(e.change ? { change: e.change } : {}),
+      ...(e.subtreeChanges ? { subtreeChanges: e.subtreeChanges } : {})
+    })
+  }
+
+  // Also include changed direct child directories that may fall outside current pagination page
+  if (subtreeRollup) {
+    const prefix = dirPath ? `${dirPath}/` : ''
+    for (const [p, sc] of subtreeRollup.entries()) {
+      if (prefix && !p.startsWith(prefix)) continue
+      const rest = prefix ? p.slice(prefix.length) : p
+      if (!rest || rest.includes('/')) continue
+      addItem({
+        name: rest,
+        path: p,
+        kind: 'dir',
+        subtreeChanges: sc
+      })
+    }
+  }
+
+  // Also include direct children genuinely deleted since previous snapshot (compared against full dir listing)
+  if (prevMap) {
+    for (const [p, row] of prevMap.entries()) {
+      if (row.parent !== dirPath || allCurrentDirectPaths.has(p) || seen.has(p)) continue
+      const sc = subtreeRollup?.get(p)
+      addItem({
+        name: row.name,
+        path: p,
+        kind: row.kind,
+        change: 'deleted',
+        ...(sc ? { subtreeChanges: sc } : {})
+      })
+    }
+  }
+
+  list.sort((a, b) => b.weight - a.weight || a.item.name.localeCompare(b.item.name))
+  return list.slice(0, 12).map((x) => x.item)
+}
+
+function toBrowseEntry(
+  cur: CatalogRow,
+  prevMap: Map<string, CatalogRow> | null,
+  subtreeRollup?: Map<string, SubtreeChangeSummary> | null
+): BrowseEntry {
   let change: ChangeKind | 'unchanged' | undefined
   if (prevMap) {
     const prev = prevMap.get(cur.path)
@@ -964,13 +1326,19 @@ function toBrowseEntry(cur: CatalogRow, prevMap: Map<string, CatalogRow> | null)
       change = 'unchanged'
     }
   }
+  const rawSubtree = cur.kind === 'dir' ? subtreeRollup?.get(cur.path) : undefined
+  const subtreeChanges =
+    rawSubtree && (rawSubtree.added > 0 || (rawSubtree.modified ?? 0) > 0 || rawSubtree.deleted > 0)
+      ? rawSubtree
+      : undefined
   return {
     name: cur.name,
     path: cur.path,
     kind: cur.kind,
     ...(cur.size !== null ? { size: cur.size } : {}),
     ...(cur.mtime !== null ? { mtime: cur.mtime } : {}),
-    ...(change !== undefined ? { change } : {})
+    ...(change !== undefined ? { change } : {}),
+    ...(subtreeChanges ? { subtreeChanges } : {})
   }
 }
 

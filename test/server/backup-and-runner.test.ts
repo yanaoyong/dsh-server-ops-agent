@@ -171,6 +171,17 @@ describe('catalog-export.py, backup read adapters (duplicity-legacy & restic), a
     })
     expect(browseChanged.entries.map((e) => `${e.path}:${e.change}`)).toEqual(['docs/new-spec.md:added'])
 
+    // Root browse rolls up nested additions/deletions onto parent directories (`docs`)
+    const browseRoot = manager.browse({
+      vaultId: 'legacy-local',
+      point: v2,
+      path: ''
+    })
+    const docsEntry = browseRoot.entries.find((e) => e.path === 'docs')
+    expect(docsEntry?.subtreeChanges?.added).toBe(1)
+    expect(docsEntry?.subtreeChanges?.deleted).toBe(1)
+    expect(browseRoot.changedChildren?.map((c) => c.path)).toContain('docs')
+
     // Time-range misdeletion search across [t1+60, t2-60]
     const timeDiff = manager.diff({
       fromTs: t1 + 60,
@@ -617,5 +628,100 @@ describe('catalog-export.py, backup read adapters (duplicity-legacy & restic), a
     expect(badStatus.status).toBe('bad')
     expect(badStatus.lastSuccessAt).toBe(1700000000)
     expect(String(badStatus.lastError)).toMatch(/Missing password file/i)
+  })
+
+  it('filters snapshots and allows browse/verify on derived remote copies (baidu-cloud / google-drive)', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-derived-remote-'))
+    dirs.push(tmp)
+
+    const catDir = path.join(tmp, 'base-workspace')
+    mkdirSync(path.join(catDir, 'snapshots'), { recursive: true })
+    const db = new DatabaseSync(path.join(catDir, 'snapshots', '20261129T101808Z.sqlite'))
+    db.exec('CREATE TABLE files(parent TEXT, name TEXT, kind TEXT, size INTEGER, mtime INTEGER)')
+    db.prepare('INSERT INTO files VALUES(?, ?, ?, ?, ?)').run('', 'notes.md', 'file', 128, 1795946400)
+    db.close()
+
+    writeFileSync(
+      path.join(catDir, 'status.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        vaultId: 'base-workspace',
+        engine: 'duplicity-legacy',
+        status: 'ok',
+        lastSuccessAt: 1795946400,
+        snapshotCount: 2,
+        remoteCopies: [
+          { vaultId: 'baidu-cloud', code: 'B', label: '百度网盘', provider: 'baidu', status: 'ok', lastSuccessAt: 1795948251, snapshotCount: 2 },
+          { vaultId: 'google-drive', code: 'G', label: 'Google Drive', provider: 'google-drive', status: 'ok', lastSuccessAt: 1795948251, snapshotCount: 1 }
+        ]
+      })
+    )
+    writeFileSync(
+      path.join(catDir, 'snapshots.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        vaultId: 'base-workspace',
+        engine: 'duplicity-legacy',
+        snapshots: [
+          {
+            point: '20261129T101808Z',
+            version: '20261129T101808Z',
+            ts: 1795946400,
+            labels: ['duplicity-legacy'],
+            copies: [
+              { vaultId: 'base-workspace', code: 'L', provider: 'local', state: 'ok', verifiedAt: 1795946400 },
+              { vaultId: 'baidu-cloud', code: 'B', provider: 'baidu', state: 'ok', verifiedAt: 1795948251 },
+              { vaultId: 'google-drive', code: 'G', provider: 'google-drive', state: 'ok', verifiedAt: 1795948251 }
+            ],
+            metadataComplete: true
+          },
+          {
+            point: '20261129T041511Z',
+            version: '20261129T041511Z',
+            ts: 1795924800,
+            labels: ['duplicity-legacy'],
+            copies: [
+              { vaultId: 'base-workspace', code: 'L', provider: 'local', state: 'ok', verifiedAt: 1795924800 },
+              { vaultId: 'baidu-cloud', code: 'B', provider: 'baidu', state: 'ok', verifiedAt: 1795926000 }
+            ],
+            metadataComplete: true
+          }
+        ]
+      })
+    )
+
+    const manager = new BackupCatalogManager(
+      [
+        {
+          id: 'base-workspace',
+          label: 'Base Workspace',
+          engine: 'duplicity-legacy',
+          role: 'local',
+          provider: 'local',
+          staleAfterSec: 28800,
+          readOnly: false
+        }
+      ],
+      tmp
+    )
+
+    expect(manager.listSnapshots({ vaultId: 'base-workspace' }).snapshots).toHaveLength(2)
+    expect(manager.listSnapshots({ vaultId: 'baidu-cloud' }).snapshots).toHaveLength(2)
+    expect(manager.listSnapshots({ vaultId: 'google-drive' }).snapshots).toHaveLength(1)
+    expect(manager.listSnapshots({ vaultId: 'google-drive' }).snapshots[0].point).toBe('20261129T101808Z')
+
+    const browseRes = manager.browse({ vaultId: 'google-drive', point: '20261129T101808Z', path: '' })
+    expect(browseRes.entries.some((e) => e.name === 'notes.md')).toBe(true)
+
+    const verified = manager.verifyRestoreTarget({
+      vaultId: 'google-drive',
+      point: '20261129T101808Z',
+      paths: ['notes.md']
+    })
+    expect(verified.vaultId).toBe('base-workspace')
+    expect(() =>
+      manager.verifyRestoreTarget({ vaultId: 'google-drive', point: '20261129T041511Z', paths: ['notes.md'] })
+    ).toThrow(/not verified on remote copy/i)
+    expect(() => manager.listSnapshots({ vaultId: 'nonexistent-vault' })).toThrow(/Unknown backup vault/i)
   })
 })

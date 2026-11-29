@@ -137,7 +137,7 @@ budget:
         executeL1: async (action: string, params: Record<string, unknown>) => {
           executedActions.push({ action, target: String(params.target ?? '') })
           const outcome = getL1Outcome()
-          return { ok: outcome === 'ok', jobId: `job-l1-${executedActions.length}`, error: outcome === 'failed' ? 'service still failing' : undefined }
+          return { outcome, jobId: `job-l1-${executedActions.length}`, error: outcome === 'failed' ? 'service still failing' : undefined }
         },
         recordRun: async (run: any) => {
           recordedRuns.push(run)
@@ -153,10 +153,10 @@ budget:
           return { id: `prop-${proposalsCreated.length}`, ...prop }
         },
         getCooldown: async (action: string, target: string) => cooldownStore.get(`${action}:${target}`) ?? null,
-        recordOutcome: async (action: string, target: string, ok: boolean, ts: number) => {
+        recordOutcome: async (action: string, target: string, outcome: 'ok' | 'failed', ts: number) => {
           const key = `${action}:${target}`
           const prev = cooldownStore.get(key)
-          if (ok) {
+          if (outcome === 'ok') {
             cooldownStore.set(key, { lastAttemptAt: ts, lastResult: 'ok', consecutiveFailures: 0, firstFailureAt: null })
           } else {
             const withinWindow = prev?.firstFailureAt && ts - prev.firstFailureAt <= rules.guardrails.failureWindowSec

@@ -548,7 +548,11 @@ export function TimeMachineTab({
             <button
               type="button"
               className={`ops-vault-chip ${selectedVaultId === '' ? 'is-selected' : ''}`}
-              onClick={() => setSelectedVaultId('')}
+              onClick={() => {
+                setSelectedVaultId('')
+                setCursor(undefined)
+                setSelectedPaths([])
+              }}
             >
               全部存储端 ({vaults.length})
             </button>
@@ -566,7 +570,11 @@ export function TimeMachineTab({
                   <button
                     type="button"
                     className="ops-vault-chip-main"
-                    onClick={() => setSelectedVaultId(v.id === selectedVaultId ? '' : v.id)}
+                    onClick={() => {
+                      setSelectedVaultId(v.id === selectedVaultId ? '' : v.id)
+                      setCursor(undefined)
+                      setSelectedPaths([])
+                    }}
                     title={
                       v.lastError ??
                       `${PROVIDER_LABELS[v.provider] ?? v.provider} · ${v.snapshotCount} 个快照${formattedRepoSize ? ` · 仓库大小 ${formattedRepoSize}` : ''}`
@@ -724,7 +732,11 @@ export function TimeMachineTab({
           </div>
 
           <div className="ops-timeline-scroll">
-            {groupedSnapshots.length === 0 ? (
+            {snapQuery.error ? (
+              <div className="ops-empty-inline is-text-bad">
+                加载快照列表失败：{snapQuery.error}
+              </div>
+            ) : groupedSnapshots.length === 0 ? (
               <div className="ops-empty-inline">当前筛选条件下暂无快照</div>
             ) : (
               groupedSnapshots.map((group) => (
@@ -890,6 +902,66 @@ export function TimeMachineTab({
             </div>
           )}
 
+          {/* Quick-Jump Changed Children Strip (surfaces subtree additions/deletions immediately) */}
+          {!onlyChanged &&
+            !debouncedQuery &&
+            !isBrowseUnindexed &&
+            (browseQuery.data?.changedChildren?.length ?? 0) > 0 && (
+              <div className="ops-tm-changes-bar" role="region" aria-label="本层较上一快照变动速览">
+                <span className="ops-tm-changes-label">本层变动速览</span>
+                <div className="ops-tm-changes-chips">
+                  {browseQuery.data!.changedChildren!.map((item) => {
+                    const sc = item.subtreeChanges
+                    const isDel = item.change === 'deleted'
+                    const isDir = item.kind === 'dir' && !isDel
+                    const content = (
+                      <>
+                        <span aria-hidden="true">{item.kind === 'dir' ? '📁' : '📄'}</span>
+                        <span className="ops-tm-change-chip-name">{item.name}</span>
+                        {item.change && item.change !== 'unchanged' && (
+                          <span className={`ops-change-pill is-${item.change}`}>
+                            {changeLabel(item.change)}
+                          </span>
+                        )}
+                        {sc && sc.added > 0 && (
+                          <span className="ops-delta-num is-chg-added ops-tabular">+{sc.added}</span>
+                        )}
+                        {sc && typeof sc.modified === 'number' && sc.modified > 0 && (
+                          <span className="ops-delta-num is-chg-modified ops-tabular">~{sc.modified}</span>
+                        )}
+                        {sc && sc.deleted > 0 && (
+                          <span className="ops-delta-num is-chg-deleted ops-tabular">-{sc.deleted}</span>
+                        )}
+                      </>
+                    )
+                    return isDir ? (
+                      <button
+                        key={item.path}
+                        type="button"
+                        className="ops-tm-change-chip is-clickable"
+                        title={`点击进入 ${item.path}`}
+                        onClick={() => {
+                          setCurrentPath(item.path)
+                          setCursor(undefined)
+                          setSelectedPaths([])
+                        }}
+                      >
+                        {content}
+                      </button>
+                    ) : (
+                      <span
+                        key={item.path}
+                        className={`ops-tm-change-chip ${isDel ? 'is-deleted' : ''}`}
+                        title={item.path}
+                      >
+                        {content}
+                      </span>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
           {/* Structured CSS Grid File Table (Zero naked <ul><li>) */}
           <div className="ops-file-table" role="table" aria-label="快照文件列表">
             <div className="ops-file-row is-header" role="row">
@@ -918,6 +990,12 @@ export function TimeMachineTab({
               displayEntries.map((entry) => {
                 const checked = selectedPaths.includes(entry.path)
                 const isDeleted = entry.change === 'deleted'
+                const sc = entry.subtreeChanges
+                const hasSubtreeChanges = Boolean(
+                  sc && (sc.added > 0 || (typeof sc.modified === 'number' && sc.modified > 0) || sc.deleted > 0)
+                )
+                const hasDirectChange = Boolean(entry.change && entry.change !== 'unchanged')
+                const hasAnyChange = hasDirectChange || hasSubtreeChanges
                 const parentPath =
                   Boolean(debouncedQuery || searchText.trim() || onlyChanged)
                     ? relativeParentPath(entry.path, currentPath)
@@ -926,7 +1004,7 @@ export function TimeMachineTab({
                   <div
                     key={entry.path}
                     role="row"
-                    className={`ops-file-row ${checked ? 'is-checked' : ''} ${isDeleted ? 'is-deleted' : ''}`}
+                    className={`ops-file-row ${checked ? 'is-checked' : ''} ${isDeleted ? 'is-deleted' : ''} ${!isDeleted && hasAnyChange ? 'is-has-changes' : ''}`}
                   >
                     <span className="ops-file-col-check" role="cell">
                       <input
@@ -967,10 +1045,42 @@ export function TimeMachineTab({
                         )}
                       </span>
                     </span>
-                    <span className="ops-file-col-change" role="cell">
-                      {entry.change && entry.change !== 'unchanged' ? (
-                        <span className={`ops-change-pill is-${entry.change}`}>
-                          {changeLabel(entry.change)}
+                    <span className="ops-file-col-change ops-tabular" role="cell">
+                      {hasAnyChange ? (
+                        <span className="ops-change-group">
+                          {hasDirectChange && (
+                            <span className={`ops-change-pill is-${entry.change}`}>
+                              {changeLabel(entry.change)}
+                            </span>
+                          )}
+                          {hasSubtreeChanges && sc && (
+                            <>
+                              {sc.added > 0 && (
+                                <span
+                                  className="ops-change-pill is-added"
+                                  title={`该目录内较上一快照新增 ${sc.added} 项`}
+                                >
+                                  +{sc.added}
+                                </span>
+                              )}
+                              {typeof sc.modified === 'number' && sc.modified > 0 && (
+                                <span
+                                  className="ops-change-pill is-modified"
+                                  title={`该目录内较上一快照变更 ${sc.modified} 项`}
+                                >
+                                  ~{sc.modified}
+                                </span>
+                              )}
+                              {sc.deleted > 0 && (
+                                <span
+                                  className="ops-change-pill is-deleted"
+                                  title={`该目录内较上一快照删除 ${sc.deleted} 项`}
+                                >
+                                  -{sc.deleted}
+                                </span>
+                              )}
+                            </>
+                          )}
                         </span>
                       ) : (
                         <span className="ops-caption">—</span>

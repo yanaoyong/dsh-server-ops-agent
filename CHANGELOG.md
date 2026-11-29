@@ -2,14 +2,22 @@
 
 All notable changes to `dsh-server-ops-agent` are documented in this file.
 
-## [0.5.0-beta.1] - 2026-11-29
+## [0.5.0-beta.1] - 2026-11-30
 
 ### Added
 - **24h Rule-Bound Independent Linux Oncall Service (`server-ops-oncall.service`)**:
   - Dedicated low-privilege `User=server-ops-oncall` / `Group=server-ops-oncall` service using Node 22 native `fetch` (zero heavy deps), physically isolated from `/etc/server-ops-agent/vaults.d/` (`0700 root:root`), reading API keys exclusively from `/etc/server-ops-agent/llm.d/oncall.json` (`0600`) and outbound webhook config from `/etc/server-ops-agent/notifiers.d/channels.json` (`0600`).
+  - Added `--oncall-test` CLI probe to validate real LLM connectivity, latency, and JSON action parsing end-to-end without waiting for an incident.
   - Independent `/etc/server-ops-agent/rules.yaml` (`0644 root:root`, LLM read-only) enforcing Safe-by-Default L0–L3 policy matrix (factory default enables only L0 read-only evidence; all L1 auto-remediations off by default), target cooldown (`cooldownSec=1800`), 24h 2-failure circuit breaker escalating to L2, 6-step per-run cap, and Beijing natural-day run/token budget limits.
   - Seamless 100% pure-function fallback to V2 deterministic alerts & 07:00 report whenever API keys are absent, provider APIs fail/rate-limit, or daily budgets are exhausted.
   - Extended SQLite WAL ledger (`agent_runs`, `agent_proposals`, `action_cooldowns` with 30-day retention pruning and `schemaVersion: 1`) with full N-1 `v0.4.0-beta.5` live upgrade compatibility.
+- **L1 Security Hardening & Preset Cache Cleanup (`cache.prune`)**:
+  - Added root-side policy enforcement (`job-runner.py` directly validating `/etc/server-ops-agent/rules.yaml`, service allowlist, `cachePrune` kill-switch, and `observe` / `enforce` mode) alongside oncall-side double validation.
+  - Added fixed-preset `cache.prune` action (`docker_build_cache`, `apt_cache`) with strict path/age/size bounds and root-enforced `off` / `observe` / `enforce` mode.
+- **Interactive Monitoring Charts, Health Matrix Type Badges & Time Machine Subtree Rollup**:
+  - Added mouse-hover crosshair, active point highlight, gap-band notice, and floating Beijing-time tooltips to CPU/Memory trend charts and SSH 24h bar chart.
+  - Added dynamic type breakdown counts (`容器 / HTTP 探针 / 常驻进程组 / 业务探针`) and per-tile category tags to the Service & Business Health Matrix.
+  - Added Merkle `dir_hash`-accelerated subtree change rollup (`subtreeChanges` per folder) and `本层变动速览` quick-jump bar in Time Machine so nested additions/modifications/deletions are visible immediately from the root directory.
 - **Four-Lock Time Machine Atomic Restore (`restore.verify` + `restore.apply`)**:
   - Lock 1 isolated verification (`nginx -t` / structural checks) → Lock 2 automatic original backup to data-volume `rollback-orig/` preserving `uid`/`gid`/`mode` + 8 GiB space check + `O_NOFOLLOW` → Lock 3 sanitized Exact Diff human confirmation card (`confirmToken` + `expectedSha256`) → Lock 4 atomic `os.replace` + optional allowlisted `reloadUnit` + HTTP `probeUrl` check with automatic instant rollback on failure.
 - **Sanitized Bounded Deep Inspection & 22 Native Workspace Tools**:
@@ -17,11 +25,15 @@ All notable changes to `dsh-server-ops-agent` are documented in this file.
   - Expanded DSH workspace tools from 13 to 22 (`inspect_service_logs`, `inspect_runtime_state`, `read_sanitized_config`, `control_allowlisted_service`, `verify_and_diff_restore`, `apply_restored_file`, `read_oncall_status`, `decide_oncall_proposal`, `advise_backup_coverage`) plus `added`/`modified`/`deleted` support in `find_missing_workspace_items` preserving `metadataComplete=false => modified: null`.
 - **Smart Backup Governance, Trend Precursors & Route A Outbound Webhooks**:
   - Added `linux/probes/backup-advisor.py` (uncovered `/etc/*`, custom systemd units, `/var/www`/`/srv`, docker mounts & `node_modules`/cache bloat exclusions), single-snapshot ≥50% `mass_deletion` anomaly detection, disk/TLS trend precursors strictly guarded by `lowConfidence !== true`, and Route A one-way outbound sanitized Webhook notifier (Feishu/DingTalk/WeCom/Telegram/generic, zero public inbound listening ports).
+- **Illustrated Usage Guide & Public Docs**:
+  - Added sanitized architecture SVG, Retina UI screenshots (`docs/images/`), illustrated `README.md`, and standalone GitHub Pages guide (`guide.html`).
 - **Desktop Workbench V3 Enhancements & Gate A5/A6/A7 + Gate C10**:
   - Added Overview 24h AI oncall summary & pending L2 CTA, Time Machine Four-Lock Apply Modal (strictly ID-bound), Activity Tab `AI 值守与审批` L2 approval queue & "让 Agent 解读早报", and Settings Drawer 24h rules/budget/isolation panel.
   - Added `INV-redact`, `INV-apply-rollback`, `INV-oncall-rules`, `a5`/`a6`/`a7` test gates, Webhook leak scanning in `scripts/publish-beta.mjs`, and `C10-oncall-safety` in `scripts/verify-live.mjs`.
 
 ### Fixed & Optimized
+- **Derived Remote Backup Vault Filtering**: Fixed Time Machine filter selection for derived cloud vaults (e.g. Baidu Cloud / Google Drive) so clicking remote vault chips displays matching snapshots instead of throwing `Unknown backup vault`.
+- **Probe Timeout & Mount Hygiene**: Parallelized TLS certificate checks (with 6h per-UID file cache) and HTTP probes in `linux/probes/linux-probe.py`, filtered systemd private namespace bind mounts (`/tmp`, `/var/tmp`, `systemd-private-*`), added `sectionDurationsMs`, and raised sampler timeout from 20s to 45s with diagnostic stderr logging.
 - **1.14M-Row Full-Scale Catalog Search & Diff Performance**: Eliminated duplicate full-table scans and per-row `lower()` allocations in `src/server/backup/contract.ts`, bringing 1,140,000-row `FULL_SCALE=1` search (<800ms) and diff (<2s, RSS delta <120 MB) cleanly within budget.
 - **Linux Upgrade & Rollback Hardening**: Fixed `install-linux.sh` to create the `server-ops-oncall` system group prior to `llm.d/` provisioning, restart companion units (`server-ops-oncall.service`, `server-ops-jobs.path`, timers) on failed-upgrade rollback, and include `/usr/sbin` in `server-ops-jobs.service` `PATH` for native `nginx -t`.
 - **Cross-View L2 Approval Sync**: Triggered immediate Overview summary refresh after approving/rejecting an L2 proposal in `ActivityTab.tsx`.

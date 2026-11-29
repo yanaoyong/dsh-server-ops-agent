@@ -62,6 +62,23 @@ export class BackupCatalogManager {
     return adapter
   }
 
+  private resolveAdapterForRead(vaultId?: string): { adapter: BackupReadAdapter; derivedRemoteVaultId?: string } | null {
+    if (!vaultId) {
+      const primary = this.adapters.find((a) => a.vault.role === 'local') ?? this.adapters[0] ?? null
+      return primary ? { adapter: primary } : null
+    }
+    const direct = this.byId.get(vaultId)
+    if (direct) return { adapter: direct }
+    const nowTs = nowSec()
+    for (const adapter of this.adapters) {
+      const derived = adapter.getDerivedRemoteVaults?.(nowTs) ?? []
+      if (derived.some((rv) => rv.id === vaultId)) {
+        return { adapter, derivedRemoteVaultId: vaultId }
+      }
+    }
+    throw new Error(`Unknown backup vault: ${vaultId}`)
+  }
+
   private selectAdapter(vaultId?: string): BackupReadAdapter | null {
     if (vaultId) return this.assertVaultExists(vaultId)
     return this.adapters.find((a) => a.vault.role === 'local') ?? this.adapters[0] ?? null
@@ -203,14 +220,14 @@ export class BackupCatalogManager {
   }
 
   listSnapshots(req: SnapshotListRequest = {}): SnapshotListResponse {
-    const adapter = this.selectAdapter(req.vaultId)
-    if (!adapter) return { snapshots: [], nextCursor: null }
-    return adapter.listSnapshots(req)
+    const resolved = this.resolveAdapterForRead(req.vaultId)
+    if (!resolved) return { snapshots: [], nextCursor: null }
+    return resolved.adapter.listSnapshots(req)
   }
 
   browse(req: BrowseRequest): BrowseResponse {
-    const adapter = this.selectAdapter(req.vaultId)
-    if (!adapter) {
+    const resolved = this.resolveAdapterForRead(req.vaultId)
+    if (!resolved) {
       return {
         point: req.point ?? '',
         path: req.path ?? '',
@@ -220,12 +237,12 @@ export class BackupCatalogManager {
         metadataComplete: true
       }
     }
-    return adapter.browse(req)
+    return resolved.adapter.browse(req)
   }
 
   diff(req: DiffRequest): DiffResponse {
-    const adapter = this.selectAdapter(req.vaultId)
-    if (!adapter) {
+    const resolved = this.resolveAdapterForRead(req.vaultId)
+    if (!resolved) {
       return {
         fromPoint: '',
         toPoint: '',
@@ -237,7 +254,7 @@ export class BackupCatalogManager {
         metadataComplete: true
       }
     }
-    return adapter.diff(req)
+    return resolved.adapter.diff(req)
   }
 
   verifyRestoreTarget(req: {
@@ -245,11 +262,17 @@ export class BackupCatalogManager {
     paths: string[]
     vaultId?: string
   }): RestoreTargetVerification {
-    const adapter = this.selectAdapter(req.vaultId)
-    if (!adapter) {
+    const resolved = this.resolveAdapterForRead(req.vaultId)
+    if (!resolved) {
       throw new Error('No backup vaults configured on this server')
     }
-    return adapter.verifyRestoreTarget(req.point, req.paths)
+    if (resolved.derivedRemoteVaultId) {
+      const snaps = resolved.adapter.listSnapshots({ vaultId: resolved.derivedRemoteVaultId, limit: 200 }).snapshots
+      if (!snaps.some((s) => s.point === req.point || s.version === req.point)) {
+        throw new Error(`Snapshot "${req.point}" is not verified on remote copy "${resolved.derivedRemoteVaultId}"`)
+      }
+    }
+    return resolved.adapter.verifyRestoreTarget(req.point, req.paths)
   }
 
   private buildEmergencyGuide(primaryEngine: BackupEngine | 'none'): EmergencyRecoveryGuide {

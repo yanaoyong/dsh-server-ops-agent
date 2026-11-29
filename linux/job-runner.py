@@ -50,6 +50,7 @@ ACTION_TO_KIND = {
     'vault.unlock': 'vault-unlock',
     'service.control': 'service-control',
     'restore.purge_expired': 'purge-restores',
+    'cache.prune': 'cache-prune',
     'restic.init': 'verify',
     'catalog.materialize': 'browse',
 }
@@ -176,6 +177,8 @@ def infer_kind_from_job_id(job_id):
             return 'restore-apply'
         if job_id.startswith('job-svc-'):
             return 'service-control'
+        if job_id.startswith('job-cache-'):
+            return 'cache-prune'
         if job_id.startswith('job-purge-'):
             return 'purge-restores'
         if job_id.startswith('job-restore-'):
@@ -387,7 +390,7 @@ def read_untrusted_job(jobs_dir_fd: int, job_name: str, expected_uid: int):
     if not JOB_ID_RE.fullmatch(stem):
         raise ValueError(f'Invalid job filename: {job_name}')
 
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(job_name, flags, dir_fd=jobs_dir_fd)
     except OSError as err:
@@ -722,31 +725,22 @@ def execute_restic_init(payload, vaults_dir, expected_root_uid, dry_run):
     return {'vaultId': vault_id, 'initialized': True}
 
 
-def safe_dir_size_dirfd(parent_fd: int, name: str, expected_uid: int) -> int:
-    """Compute total regular-file bytes inside a verified child directory without following symlinks."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        dfd = os.open(name, flags, dir_fd=parent_fd)
-    except OSError:
-        return 0
+def restore_size_dirfd(parent_fd, name):
+    """Count regular files, including restored data that retains its original owner."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     total = 0
     try:
-        st = os.fstat(dfd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_uid:
-            return 0
-        for entry in os.listdir(dfd):
+        for entry in os.listdir(fd):
             try:
-                est = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
-            except OSError:
+                st = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    total += restore_size_dirfd(fd, entry)
+                elif stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except FileNotFoundError:
                 continue
-            if stat.S_ISLNK(est.st_mode):
-                continue
-            if stat.S_ISDIR(est.st_mode):
-                total += safe_dir_size_dirfd(dfd, entry, expected_uid)
-            elif stat.S_ISREG(est.st_mode):
-                total += est.st_size
     finally:
-        os.close(dfd)
+        os.close(fd)
     return total
 
 
@@ -784,52 +778,73 @@ def safe_rmtree_dirfd(parent_fd: int, name: str, expected_uid: int) -> bool:
         return False
 
 
-def purge_expired_restores(
-    restore_root_fd: int,
-    expected_root_uid: int,
-    ttl_hours: int = DEFAULT_RESTORE_TTL_HOURS,
-    max_total_mb: int = DEFAULT_RESTORE_MAX_TOTAL_MB,
-    now_ts: int = None,
-) -> int:
-    """Purge isolated restore directories older than TTL or exceeding total size budget via dir_fd."""
-    if now_ts is None:
-        now_ts = int(time.time())
-    ttl_sec = max(3600, int(ttl_hours) * 3600)
-    max_bytes = max(64, int(max_total_mb)) * 1024 * 1024
-    cutoff = now_ts - ttl_sec
-
-    removed = 0
-    retained = []
-    for entry in sorted(os.listdir(restore_root_fd)):
-        if not entry or entry.startswith('.') or not JOB_ID_RE.fullmatch(entry):
+def pending_restore_references(jobs_dir_fd, expected_uid):
+    references = set()
+    for name in os.listdir(jobs_dir_fd):
+        if name.startswith('.') or not name.endswith('.json'):
             continue
         try:
-            st = os.stat(entry, dir_fd=restore_root_fd, follow_symlinks=False)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            continue
-        if st.st_uid != expected_root_uid:
-            continue
-        mtime = int(st.st_mtime)
-        if mtime < cutoff:
-            if safe_rmtree_dirfd(restore_root_fd, entry, expected_root_uid):
-                removed += 1
-        else:
-            sz = safe_dir_size_dirfd(restore_root_fd, entry, expected_root_uid)
-            retained.append((mtime, sz, entry))
+            job = read_untrusted_job(jobs_dir_fd, name, expected_uid)
+        except ValueError:
+            continue  # Invalid queue entries cannot execute.
+        if job['action'] in ('restore.verify', 'restore.apply') and isinstance(job.get('restoreJobId'), str):
+            references.add(job['restoreJobId'])
+    return references
 
-    total_bytes = sum(item[1] for item in retained)
-    if total_bytes > max_bytes:
-        retained.sort(key=lambda item: item[0])
-        for _mtime, sz, entry in retained:
-            if total_bytes <= max_bytes:
-                break
-            if safe_rmtree_dirfd(restore_root_fd, entry, expected_root_uid):
-                removed += 1
-                total_bytes -= sz
 
-    return removed
+def purge_expired_restores(restore_root_fd, expected_root_uid, ttl_hours, max_total_mb, references, dry_run):
+    now = time.time()
+    cutoff = now - max(1, ttl_hours) * 3600
+    rollback_cutoff = now - max(24, ttl_hours) * 3600
+    removed = candidates = total_bytes = 0
+    for entry in sorted(os.listdir(restore_root_fd)):
+        if not JOB_ID_RE.fullmatch(entry):
+            continue
+        st = os.stat(entry, dir_fd=restore_root_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_root_uid:
+            continue
+        expired = st.st_mtime < cutoff and entry not in references
+        if expired:
+            fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=restore_root_fd)
+            try:
+                try:
+                    rb = os.stat('rollback-orig', dir_fd=fd, follow_symlinks=False)
+                    expired = stat.S_ISDIR(rb.st_mode) and rb.st_mtime < rollback_cutoff
+                except FileNotFoundError:
+                    pass
+            finally:
+                os.close(fd)
+        if expired:
+            candidates += 1
+            if not dry_run and safe_rmtree_dirfd(restore_root_fd, entry, expected_root_uid):
+                removed += 1
+                continue
+        total_bytes += restore_size_dirfd(restore_root_fd, entry)
+    return {'removedCount': removed, 'candidateCount': candidates, 'dryRun': dry_run,
+            'totalBytes': total_bytes, 'quotaExceeded': total_bytes > max_total_mb * 1024 * 1024}
+
+
+def recheck_l1_policy(job, expected_root_uid):
+    # Use the installed release's own v1 parser and allowlists, including unknown-key rejection.
+    try:
+        rules = env_path('SERVER_OPS_RULES', '/etc/server-ops-agent/rules.yaml')
+        fd = os.open(rules, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_root_uid or st.st_mode & 0o022:
+                raise ValueError('Untrusted rules file')
+            rules_text = fh.read().decode('utf-8')
+        node = os.environ.get('SERVER_OPS_NODE', '/opt/server-ops-agent/node/bin/node')
+        verifier = Path(__file__).resolve().with_name('server.js')
+        check = subprocess.run([node, str(verifier), '--check-l1-job'],
+                               input=json.dumps({'rulesText': rules_text, 'job': job}).encode(),
+                               env={'PATH': '/usr/bin:/bin'}, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=5, check=False)
+        if check.returncode == 0 and check.stdout.strip() == b'permitted':
+            return
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    raise ValueError('L1 policy revoked or disallowed before execution')
 
 
 def execute_catalog_materialize(payload, vaults_dir, catalog_root, expected_root_uid, dry_run):
@@ -1355,6 +1370,112 @@ def execute_service_control(payload, dry_run: bool):
     return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True}
 
 
+APT_ARCHIVES = Path('/var/cache/apt/archives')
+APT_LOCKS = (Path('/var/lib/dpkg/lock-frontend'), APT_ARCHIVES / 'lock')
+CACHE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+
+
+def cache_process_busy(preset):
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as fh:
+                argv = fh.read(8192).decode(errors='replace').split(chr(0))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        name = os.path.basename(argv[0])
+        if preset == 'apt_cache' and name in ('apt', 'apt-get', 'dpkg'):
+            return True
+        if preset == 'docker_build_cache' and (name in ('buildx', 'docker-buildx') or
+                (name == 'docker' and any(arg in ('build', 'buildx', 'builder') for arg in argv[1:]))):
+            return True
+    return False
+
+
+def apt_locks_available():
+    # APT uses POSIX record locks. Release both probes before apt-get takes its own locks.
+    fds = []
+    try:
+        for path in APT_LOCKS:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fds.append(fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def apt_archive_bytes():
+    fd = os.open(APT_ARCHIVES, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        total = 0
+        for name in os.listdir(fd):
+            if name.endswith('.deb'):
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+        return total
+    finally:
+        os.close(fd)
+
+
+def cache_command(args):
+    rc, stdout, stderr = run_monitored_command(args, CACHE_ENV, timeout_sec=120)
+    if rc != 0:
+        raise ValueError(f'{args[0]} failed (rc={rc}): {stderr.strip()[:200]}')
+    return stdout
+
+
+def docker_bytes(value):
+    match = re.fullmatch(r'([0-9]+(?:[.][0-9]+)?)\s*([kmgtp]?)(i?)B(?:\s*\([0-9.]+%\))?', value.strip(), re.I)
+    if not match:
+        raise ValueError(f'Unrecognized Docker size: {value}')
+    power = ' kmgtp'.index(match[2].lower() or ' ')
+    base = 1024 if match[3] else 1000
+    return int(float(match[1]) * base ** power)
+
+
+def execute_cache_prune(payload, dry_run):
+    keys = {'preset', 'mode', 'origin', 'jobId', 'action', 'kind', 'schemaVersion', 'createdAt', 'requestId'}
+    preset, mode = payload.get('preset'), payload.get('mode')
+    if set(payload) - keys or preset not in ('docker_build_cache', 'apt_cache') or mode not in ('observe', 'enforce'):
+        raise ValueError('Invalid cache.prune parameters')
+    observe = dry_run or mode == 'observe'
+    result = {'preset': preset, 'mode': 'observe' if observe else 'enforce', 'mount': '/', 'deletedBytes': 0}
+    if not observe and cache_process_busy(preset):
+        return {**result, 'skipped': True, 'note': '检测到活动构建或包管理进程，已跳过'}
+    if preset == 'apt_cache':
+        before = apt_archive_bytes()
+        result['reclaimableBytes'] = before
+        if observe:
+            return {**result, 'note': '已统计普通 .deb 文件'}
+        if not apt_locks_available():
+            return {**result, 'skipped': True, 'note': 'APT 锁忙或无法核实，已跳过'}
+        cache_command(['apt-get', 'clean'])
+        return {**result, 'deletedBytes': max(0, before - apt_archive_bytes()), 'note': '已清理 APT 缓存'}
+    if observe:
+        output = cache_command(['docker', 'system', 'df', '--format', '{{json .}}'])
+        for line in output.splitlines():
+            row = json.loads(line)
+            if row.get('Type') == 'Build Cache':
+                return {**result, 'reclaimableBytes': docker_bytes(row['Reclaimable']), 'note': 'Docker 构建缓存可回收估算'}
+        raise ValueError('Docker did not report Build Cache')
+    output = cache_command(['docker', 'builder', 'prune', '-f', '--filter', 'until=168h', '--keep-storage=512MB'])
+    match = re.search(r'^Total(?: reclaimed space)?:\s*(.+)$', output, re.M | re.I)
+    if not match:
+        return {**result, 'deletedBytes': None, 'note': 'Docker 已完成清理，未报告可解析的回收量'}
+    return {**result, 'deletedBytes': docker_bytes(match[1]), 'note': '已按 Docker 报告统计回收量'}
+
+
 def has_active_restic_process() -> bool:
     """Check /proc/<pid>/cmdline (never /proc/*/environ) for any active restic process."""
     if not os.path.isdir('/proc'):
@@ -1434,8 +1555,6 @@ def process_all_jobs():
         jobs_dir_fd = open_jobs_dir(jobs_dir, expected_uid, expected_root_uid)
 
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        # Always purge expired/oversized isolated restore directories (> 24h TTL by default)
-        purge_expired_restores(restore_root_fd, expected_root_uid, restore_ttl_hours, restore_max_total_mb)
 
         for job_name in sorted(os.listdir(jobs_dir_fd)):
             if not job_name.endswith('.json') or job_name.startswith('.'):
@@ -1467,6 +1586,9 @@ def process_all_jobs():
                     },
                     read_gid,
                 )
+
+                if payload.get('origin') == 'oncall-l1':
+                    recheck_l1_policy(payload, expected_root_uid)
 
                 if action == 'restore':
                     result = execute_restore(
@@ -1503,10 +1625,12 @@ def process_all_jobs():
                 elif action == 'service.control':
                     result = execute_service_control(payload, dry_run)
                 elif action == 'restore.purge_expired':
-                    removed = purge_expired_restores(
-                        restore_root_fd, expected_root_uid, restore_ttl_hours, restore_max_total_mb
+                    result = purge_expired_restores(
+                        restore_root_fd, expected_root_uid, restore_ttl_hours, restore_max_total_mb,
+                        pending_restore_references(jobs_dir_fd, expected_uid), dry_run,
                     )
-                    result = {'removedCount': removed}
+                elif action == 'cache.prune':
+                    result = execute_cache_prune(payload, dry_run)
                 elif action == 'restic.init':
                     result = execute_restic_init(payload, vaults_dir, expected_root_uid, dry_run)
                 elif action == 'catalog.materialize':

@@ -1,3 +1,4 @@
+import { validateCachePruneRequest } from '../shared/protocol.js'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, chownSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
@@ -58,7 +59,7 @@ import { JobManager } from './jobs.js'
 import { type HostIdentity, nowSec, ServerLedger } from './ledger.js'
 import { loadRulesFromDisk } from './oncall/runner.js'
 import { type LoadedProfile, loadProfile } from './profile-loader.js'
-import { OpsSampler, type ProbeRunner } from './sampler.js'
+import { hostUptimeSec, OpsSampler, type ProbeRunner } from './sampler.js'
 
 export interface DaemonOptions {
   stateDir?: string
@@ -195,7 +196,7 @@ export class ServerOpsDaemon {
       hostname: this.identity.hostname,
       platform: process.platform,
       arch: process.arch,
-      uptimeSec: Math.floor(os.uptime()),
+      uptimeSec: hostUptimeSec(),
       capabilities: this.sampler.getCapabilities(),
       profileHash: this.loadedProfile.profileHash,
       daemonStartedAt: this.startedAt
@@ -567,7 +568,7 @@ export class ServerOpsDaemon {
       }
 
       case 'oncall.config.status': {
-        const { rules, exists } = loadRulesFromDisk(this.rulesPath)
+        const { rules, exists, error } = loadRulesFromDisk(this.rulesPath)
         const nowTs = this.nowFn()
         const dayKey = formatCalendarDayKey(nowTs, rules.budget.timezone)
         const usage = this.ledger.getDailyBudgetUsage(host, dayKey)
@@ -577,6 +578,7 @@ export class ServerOpsDaemon {
           schemaVersion: 1,
           rulesPath: this.rulesPath,
           rulesExists: exists,
+          ...(error ? { rulesError: error } : {}),
           rules: rules as unknown as Record<string, unknown>,
           llmConfigured,
           llmModel: null,
@@ -622,8 +624,11 @@ export class ServerOpsDaemon {
       case 'restore.apply':
         return this.jobManager.submitRestoreApply(data as unknown as RestoreApplyRequest, req.requestId)
 
+      case 'cache.prune':
+        return this.jobManager.submitCachePrune(validateCachePruneRequest(data), req.requestId)
+
       case 'restore.purge_expired':
-        return this.jobManager.submitPurgeExpiredRestores(req.requestId)
+        return this.jobManager.submitPurgeExpiredRestores(req.requestId, data.origin === 'oncall-l1' ? data.origin : undefined)
 
       case 'snapshot.now':
         return this.jobManager.submitSnapshotNow(data as unknown as SnapshotNowRequest, req.requestId)
@@ -650,11 +655,14 @@ export class ServerOpsDaemon {
         let job: JobStatus | undefined
         if (decideReq.decision === 'approve') {
           if (existing.action === 'service.control') {
+            const { targetType, operation } = existing.params
+            if ((targetType !== 'container' && targetType !== 'systemd') ||
+                (operation !== 'restart' && operation !== 'reload')) throw new Error('Incomplete service proposal')
             job = this.jobManager.submitServiceControl(
               {
-                targetType: existing.params.targetType === 'container' ? 'container' : 'systemd',
+                targetType,
                 target: String(existing.params.target ?? existing.target),
-                operation: existing.params.operation === 'reload' ? 'reload' : 'restart',
+                operation,
                 reason: `L2 approved (${existing.id})`
               },
               req.requestId
@@ -680,6 +688,9 @@ export class ServerOpsDaemon {
               { vaultId: String(existing.params.vaultId ?? existing.target) },
               req.requestId
             )
+          } else if (existing.action === 'cache.prune') {
+            const { preset, mode } = validateCachePruneRequest(existing.params)
+            job = this.jobManager.submitCachePrune({ preset, mode }, req.requestId)
           } else if (existing.action === 'restore.purge_expired') {
             job = this.jobManager.submitPurgeExpiredRestores(req.requestId)
           }
@@ -739,11 +750,13 @@ export class ServerOpsDaemon {
           return { cooldown: this.ledger.getActionCooldown(host, act, tgt) }
         }
         const { rules } = loadRulesFromDisk(this.rulesPath)
+        const outcome = data.outcome ?? (typeof data.ok === 'boolean' ? (data.ok ? 'ok' : 'failed') : null)
+        if (outcome !== 'ok' && outcome !== 'failed' && outcome !== 'unknown') throw new Error('Invalid action outcome')
         const state = this.ledger.recordActionOutcome(
           host,
           act,
           tgt,
-          Boolean(data.ok),
+          outcome,
           typeof data.ts === 'number' ? data.ts : this.nowFn(),
           rules.guardrails.failureWindowSec
         )

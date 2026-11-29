@@ -14,6 +14,8 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import type {
+  CachePruneRequest,
+  OncallJobOrigin,
   JobKind,
   JobListRequest,
   JobListResponse,
@@ -34,6 +36,7 @@ import type {
 } from '../shared/protocol.js'
 import {
   validateAbsPath,
+  validateCachePruneRequest,
   validateConfirmToken,
   validateContainerName,
   validateJobId,
@@ -79,7 +82,9 @@ interface StoredApplyConfirmToken {
   expiresAt: number
 }
 
-export interface QueuedJobPayload {
+export interface QueuedJobPayload extends OncallJobOrigin {
+  preset?: CachePruneRequest['preset']
+  mode?: CachePruneRequest['mode']
   schemaVersion: 1
   jobId: string
   action:
@@ -91,6 +96,7 @@ export interface QueuedJobPayload {
     | 'vault.unlock'
     | 'service.control'
     | 'restore.purge_expired'
+    | 'cache.prune'
   kind: JobKind
   createdAt: number
   requestId?: string
@@ -341,6 +347,7 @@ export class JobManager {
       schemaVersion: 1,
       jobId,
       action: 'snapshot.now',
+      ...(req.origin === 'oncall-l1' ? { origin: req.origin } : {}),
       kind: 'snapshot',
       createdAt: now,
       ...(requestId ? { requestId } : {}),
@@ -574,6 +581,7 @@ export class JobManager {
       schemaVersion: 1,
       jobId,
       action: 'service.control',
+      ...(req.origin === 'oncall-l1' ? { origin: req.origin } : {}),
       kind: 'service-control',
       createdAt: now,
       ...(requestId ? { requestId } : {}),
@@ -598,6 +606,7 @@ export class JobManager {
       schemaVersion: 1,
       jobId,
       action: 'vault.unlock',
+      ...(req.origin === 'oncall-l1' ? { origin: req.origin } : {}),
       kind: 'vault-unlock',
       createdAt: now,
       ...(requestId ? { requestId } : {}),
@@ -611,7 +620,23 @@ export class JobManager {
     return this.toQueuedStatus(payload)
   }
 
-  submitPurgeExpiredRestores(requestId?: string): JobStatus {
+  submitCachePrune(req: CachePruneRequest, requestId?: string): JobStatus {
+    const params = validateCachePruneRequest({ ...req })
+    const now = this.nowFn()
+    const payload: QueuedJobPayload = {
+      schemaVersion: 1,
+      jobId: `job-cache-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`,
+      action: 'cache.prune',
+      kind: 'cache-prune',
+      createdAt: now,
+      ...(requestId ? { requestId } : {}),
+      ...params
+    }
+    this.writeJobAtomically(payload)
+    return this.toQueuedStatus(payload)
+  }
+
+  submitPurgeExpiredRestores(requestId?: string, origin?: OncallJobOrigin['origin']): JobStatus {
     const now = this.nowFn()
     const jobId = `job-purge-${formatCompactTs(now)}-${randomBytes(4).toString('hex')}`
     const payload: QueuedJobPayload = {
@@ -619,6 +644,7 @@ export class JobManager {
       jobId,
       action: 'restore.purge_expired',
       kind: 'purge-restores',
+      ...(origin === 'oncall-l1' ? { origin } : {}),
       createdAt: now,
       ...(requestId ? { requestId } : {})
     }
@@ -717,6 +743,7 @@ export class JobManager {
           kind === 'vault-unlock' ||
           kind === 'service-control' ||
           kind === 'purge-restores' ||
+          kind === 'cache-prune' ||
           kind === 'browse' ||
           kind === 'verify'
             ? kind

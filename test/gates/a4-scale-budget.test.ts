@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  truncateSync,
   utimesSync,
   writeFileSync
 } from 'node:fs'
@@ -381,7 +382,7 @@ storage:
     ).not.toThrow()
   })
 
-  it('Bug #3c / job-runner.py must purge expired restores/ directories older than 24h TTL', () => {
+  it('Bug #3c / only explicit live purge removes expired, unprotected restores', () => {
     const tmp = makeTempDir('dsh-gate-a4-ttl-')
     const rootState = path.join(tmp, 'root-state')
     const jobsDir = path.join(tmp, 'jobs')
@@ -406,25 +407,52 @@ storage:
 
     const uid = String(process.getuid?.() ?? 0)
     const runner = path.join(rootDir, 'linux/job-runner.py')
-    execFileSync('/usr/bin/python3', ['-I', runner], {
-      env: {
-        ...process.env,
-        SERVER_OPS_JOBS_DIR: jobsDir,
-        SERVER_OPS_RESULTS_DIR: resultsDir,
-        SERVER_OPS_RESTORE_ROOT: restoresDir,
-        SERVER_OPS_VAULTS_DIR: vaultsDir,
-        SERVER_OPS_LOCK_FILE: path.join(lockDir, 'job-runner.lock'),
-        SERVER_OPS_EXPECTED_UID: uid,
-        SERVER_OPS_ROOT_UID: uid,
-        SERVER_OPS_DRY_RUN: '1'
-      },
-      encoding: 'utf8',
-      timeout: 15_000
-    })
+    const fresh = path.join(restoresDir, 'job-restore-fresh')
+    mkdirSync(fresh)
+    const big = path.join(fresh, 'unexpired')
+    writeFileSync(big, '')
+    truncateSync(big, 2 * 1024 * 1024)
 
-    expect(
-      existsSync(expiredRestore),
-      'linux/job-runner.py must clean up restores/ directories older than 24h TTL'
-    ).toBe(false)
+    const rollback = path.join(restoresDir, 'job-restore-rollback')
+    mkdirSync(path.join(rollback, 'rollback-orig'), { recursive: true })
+    writeFileSync(path.join(rollback, 'rollback-orig', 'original'), 'rollback data')
+    utimesSync(rollback, fortyEightHoursAgo, fortyEightHoursAgo)
+    const env = {
+      ...process.env,
+      SERVER_OPS_JOBS_DIR: jobsDir, SERVER_OPS_RESULTS_DIR: resultsDir, SERVER_OPS_RESTORE_ROOT: restoresDir,
+      SERVER_OPS_VAULTS_DIR: vaultsDir, SERVER_OPS_LOCK_FILE: path.join(lockDir, 'job-runner.lock'),
+      SERVER_OPS_EXPECTED_UID: uid, SERVER_OPS_ROOT_UID: uid, SERVER_OPS_RESTORE_MAX_TOTAL_MB: '1'
+    }
+    const run = (dryRun: string) => execFileSync('/usr/bin/python3', ['-I', runner], {
+      env: { ...env, SERVER_OPS_DRY_RUN: dryRun }, timeout: 15_000
+    })
+    const queue = (jobId: string, action: string, extra = {}) => writeFileSync(
+      path.join(jobsDir, jobId + '.json'), JSON.stringify({ jobId, action, ...extra }), { mode: 0o600 })
+    const receipt = (id: string) => JSON.parse(readFileSync(path.join(resultsDir, id + '.json'), 'utf8'))
+    run('0')
+    expect(existsSync(expiredRestore)).toBe(true)
+    queue('job-purge-dry', 'restore.purge_expired')
+    run('1')
+    expect(receipt('job-purge-dry').result).toMatchObject({ candidateCount: 1, removedCount: 0, dryRun: true })
+    expect(readFileSync(path.join(expiredRestore, 'files', 'old.txt'), 'utf8')).toBe('expired restore payload')
+    for (const action of ['verify', 'apply']) {
+      const restoreJobId = 'job-restore-' + action
+      const dir = path.join(restoresDir, restoreJobId)
+      mkdirSync(dir)
+      writeFileSync(path.join(dir, 'saved'), action)
+      utimesSync(dir, fortyEightHoursAgo, fortyEightHoursAgo)
+      queue('job-z-' + action, 'restore.' + action, { restoreJobId })
+    }
+    queue('job-purge-real', 'restore.purge_expired')
+    run('0')
+    const result = receipt('job-purge-real').result
+    expect(result).toMatchObject({ candidateCount: 1, removedCount: 1, dryRun: false, quotaExceeded: true })
+    expect(result.totalBytes).toBe(2 * 1024 * 1024 + 'rollback dataapplyverify'.length)
+    expect(existsSync(expiredRestore)).toBe(false)
+    expect(statSync(big).size).toBe(2 * 1024 * 1024)
+    expect(readFileSync(path.join(rollback, 'rollback-orig', 'original'), 'utf8')).toBe('rollback data')
+    for (const action of ['verify', 'apply']) {
+      expect(readFileSync(path.join(restoresDir, 'job-restore-' + action, 'saved'), 'utf8')).toBe(action)
+    }
   })
 })

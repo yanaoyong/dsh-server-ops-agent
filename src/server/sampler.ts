@@ -45,6 +45,14 @@ export interface ProbeMountRaw {
   inodePct?: number
 }
 
+export function hostUptimeSec(): number | undefined {
+  try {
+    return Math.floor(os.uptime())
+  } catch {
+    return undefined
+  }
+}
+
 export interface ProbeResultRaw {
   identity?: string
   hostname?: string
@@ -127,6 +135,7 @@ export interface ProbeResultRaw {
     bytes: number
     stDev?: number
   }>
+  sectionDurationsMs?: Record<string, number>
 }
 
 export type ProbeRunner = (profile: OpsProfile, signal: AbortSignal) => Promise<ProbeResultRaw>
@@ -176,14 +185,25 @@ export function createDefaultProbeRunner(probeScriptPath?: string, probesDir?: s
       const chunks: Buffer[] = []
       const errChunks: Buffer[] = []
       let settled = false
+      const startedMs = Date.now()
+      const envTimeout = Number(process.env.SERVER_OPS_PROBE_TIMEOUT_MS)
+      const timeoutMs =
+        Number.isFinite(envTimeout) && envTimeout >= 5_000 && envTimeout <= 120_000
+          ? Math.trunc(envTimeout)
+          : 45_000
 
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true
           child.kill('SIGKILL')
-          reject(new Error('linux-probe.py timed out after 20s'))
+          const stderrPreview = Buffer.concat(errChunks).toString('utf8').trim().slice(0, 240)
+          const elapsedMs = Date.now() - startedMs
+          console.error(
+            `[server-ops-sampler] linux-probe.py timed out after ${elapsedMs}ms (limit ${timeoutMs}ms)${stderrPreview ? ` stderr=${stderrPreview}` : ''}`
+          )
+          reject(new Error(`linux-probe.py timed out after ${Math.round(timeoutMs / 1000)}s`))
         }
-      }, 20_000)
+      }, timeoutMs)
 
       const onAbort = () => {
         if (!settled) {
@@ -212,6 +232,10 @@ export function createDefaultProbeRunner(probeScriptPath?: string, probesDir?: s
         abortSignal.removeEventListener('abort', onAbort)
         if (code !== 0) {
           const stderr = Buffer.concat(errChunks).toString('utf8').trim()
+          const elapsedMs = Date.now() - startedMs
+          console.error(
+            `[server-ops-sampler] linux-probe.py exited with code ${code} after ${elapsedMs}ms${stderr ? `: ${stderr.slice(0, 240)}` : ''}`
+          )
           reject(new Error(`linux-probe.py exited with code ${code}: ${stderr}`))
           return
         }
@@ -237,7 +261,7 @@ function collectFallbackNodeProbe(profile: OpsProfile): ProbeResultRaw {
   const availPct = Number(((freeMem / Math.max(1, totalMem)) * 100).toFixed(1))
   return {
     hostname: os.hostname(),
-    uptimeSec: Math.floor(os.uptime()),
+    uptimeSec: hostUptimeSec(),
     collectedAt: nowSec(),
     cpu: {
       load1: Number(load1.toFixed(2)),

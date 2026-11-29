@@ -6,6 +6,7 @@ import {
   type ActivityListResponse,
   type AgentRunRecord,
   type JobListResponse,
+  type JobStatus,
   type OverviewResponse,
   PROTOCOL_VERSION,
   type RpcResponse,
@@ -21,17 +22,20 @@ import { OncallEngine, type OncallNotifierAdapter, type OncallRpcAdapter } from 
 import { FetchOncallLlmClient } from './llm-client.js'
 import { OutboundWebhookNotifier } from './notifier.js'
 
-export function loadRulesFromDisk(rulesPath: string): { rules: OncallRules; exists: boolean } {
+export function loadRulesFromDisk(rulesPath: string): { rules: OncallRules; exists: boolean; error?: string } {
   if (!existsSync(rulesPath)) {
     return { rules: createDefaultRules(), exists: false }
   }
   try {
     const raw = readFileSync(rulesPath, 'utf8')
     return { rules: parseAndValidateRules(raw), exists: true }
-  } catch {
-    return { rules: createDefaultRules(), exists: true }
+  } catch (err) {
+    return { rules: { ...createDefaultRules(), enabled: false }, exists: true,
+      error: err instanceof Error ? err.message : 'Invalid rules.yaml' }
   }
 }
+
+class RpcRejection extends Error {}
 
 export function callUnixSocketRpc<T = unknown>(
   socketPath: string,
@@ -44,15 +48,16 @@ export function callUnixSocketRpc<T = unknown>(
     const chunks: Buffer[] = []
     let settled = false
 
+    const deadline = setTimeout(() => finish(new Error(`RPC ${action} timed out`)), timeoutMs)
     const finish = (err?: Error, value?: T) => {
       if (settled) return
       settled = true
+      clearTimeout(deadline)
       conn.destroy()
       if (err) reject(err)
       else resolve(value as T)
     }
 
-    conn.setTimeout(timeoutMs, () => finish(new Error(`RPC ${action} timed out`)))
     conn.on('error', (err) => finish(err))
     conn.on('connect', () => {
       conn.write(`${JSON.stringify({ protocolVersion: PROTOCOL_VERSION, action, data })}\n`)
@@ -64,7 +69,7 @@ export function callUnixSocketRpc<T = unknown>(
         const line = Buffer.concat(chunks).toString('utf8').trim()
         const parsed = JSON.parse(line) as RpcResponse<T>
         if (!parsed.ok) {
-          finish(new Error(parsed.error ?? `RPC ${action} failed`))
+          finish(new RpcRejection(parsed.error ?? `RPC ${action} failed`))
           return
         }
         finish(undefined, parsed.data)
@@ -79,12 +84,18 @@ export interface OncallServiceOptions {
   runtimeDir?: string
   rulesPath?: string
   llmDir?: string
+  rpc?: typeof callUnixSocketRpc
+  jobTimeoutMs?: number
+  jobPollIntervalMs?: number
   pollIntervalMs?: number
   notifier?: OncallNotifierAdapter
   nowFn?: () => number
 }
 
 export class OncallServiceRunner {
+  private readonly callRpc: typeof callUnixSocketRpc
+  private readonly jobTimeoutMs: number
+  private readonly jobPollIntervalMs: number
   private readonly readSock: string
   private readonly adminSock: string
   private readonly rulesPath: string
@@ -102,6 +113,9 @@ export class OncallServiceRunner {
 
   constructor(options: OncallServiceOptions = {}) {
     const runtimeDir = options.runtimeDir ?? process.env.SERVER_OPS_RUNTIME ?? '/run/server-ops-agent'
+    this.callRpc = options.rpc ?? callUnixSocketRpc
+    this.jobTimeoutMs = Math.max(1, options.jobTimeoutMs ?? 25_000)
+    this.jobPollIntervalMs = Math.max(1, options.jobPollIntervalMs ?? 1000)
     this.readSock = path.join(runtimeDir, 'read.sock')
     this.adminSock = path.join(runtimeDir, 'admin.sock')
     this.rulesPath = options.rulesPath ?? process.env.SERVER_OPS_RULES ?? '/etc/server-ops-agent/rules.yaml'
@@ -111,46 +125,80 @@ export class OncallServiceRunner {
     this.nowFn = options.nowFn ?? (() => Math.floor(Date.now() / 1000))
   }
 
+  async executeL1(action: string, params: Record<string, unknown>): ReturnType<OncallRpcAdapter['executeL1']> {
+    let jobId: string | undefined
+    try {
+      const job = await this.callRpc<JobStatus>(this.adminSock, action, params)
+      jobId = job.jobId
+      if (!jobId) return { outcome: 'unknown', error: 'Missing jobId' }
+    } catch (err) {
+      // The request may already be queued when the connection breaks.
+      return { outcome: err instanceof RpcRejection ? 'failed' : 'unknown', error: String(err) }
+    }
+
+    const deadline = Date.now() + this.jobTimeoutMs
+    while (Date.now() < deadline) {
+      try {
+        const remaining = () => Math.max(1, deadline - Date.now())
+        const job: JobStatus = await this.callRpc<JobStatus>(this.readSock, 'job.status', { jobId }, remaining())
+        if (job.jobId === jobId && job.state === 'failed') return { jobId, outcome: 'failed', error: job.error }
+        if (job.jobId === jobId && job.state === 'done') {
+          if (action === 'service.control') {
+            const overview = await this.callRpc<OverviewResponse>(this.readSock, 'overview', {}, remaining()).catch(() => null)
+            if (!overview || overview.stale || overview.offlineCache) return { jobId, outcome: 'failed', error: '服务健康数据已过期' }
+            const healthy = params.targetType === 'systemd'
+              ? Array.isArray(overview.metrics?.security?.failedUnits) &&
+                !overview.metrics.security.failedUnits.some(u => u.unit === params.target ||
+                  (typeof params.target === 'string' && !params.target.includes('.') && u.unit === `${params.target}.service`))
+              : overview.services?.containers.some(c => c.name === params.target && (c.status === 'ok' || c.status === 'warn'))
+            if (!healthy) return { jobId, outcome: 'failed', error: '未确认目标服务恢复' }
+          }
+          const result = job.result
+          const note = result?.quotaExceeded ? `恢复区仍超过配额（${result.totalBytes} 字节）` :
+            typeof result?.note === 'string' ? result.note : undefined
+          return { jobId, outcome: 'ok', note }
+        }
+      } catch {
+        // Receipt reads can race daemon restarts. Keep the original deadline.
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(this.jobPollIntervalMs, Math.max(0, deadline - Date.now()))))
+    }
+    return { jobId, outcome: 'unknown' }
+  }
+
   private createRpcAdapter(): OncallRpcAdapter {
     return {
-      read: (action, data = {}) => callUnixSocketRpc<Record<string, unknown>>(this.readSock, action, data),
-      executeL1: async (action, params) => {
-        try {
-          const job = await callUnixSocketRpc<{ jobId?: string }>(this.adminSock, action, params)
-          return { ok: true, jobId: job?.jobId }
-        } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) }
-        }
-      },
+      read: (action, data = {}) => this.callRpc<Record<string, unknown>>(this.readSock, action, data),
+      executeL1: (action, params) => this.executeL1(action, params),
       recordRun: async (run: AgentRunRecord) => {
-        await callUnixSocketRpc(this.adminSock, 'agent.run.record', run as unknown as Record<string, unknown>)
+        await this.callRpc(this.adminSock, 'agent.run.record', run as unknown as Record<string, unknown>)
       },
       createProposal: async (proposal) => {
-        return callUnixSocketRpc<{ id: string }>(
+        return this.callRpc<{ id: string }>(
           this.adminSock,
           'agent.proposal.create',
           proposal as unknown as Record<string, unknown>
         )
       },
       getCooldown: async (action, target) => {
-        const res = await callUnixSocketRpc<{ cooldown: ActionCooldownState | null }>(
+        const res = await this.callRpc<{ cooldown: ActionCooldownState | null }>(
           this.adminSock,
           'agent.cooldown.record',
           { mode: 'get', action, target }
         )
         return res?.cooldown ?? null
       },
-      recordOutcome: async (action, target, ok, ts) => {
-        await callUnixSocketRpc(this.adminSock, 'agent.cooldown.record', {
+      recordOutcome: async (action, target, outcome, ts) => {
+        await this.callRpc(this.adminSock, 'agent.cooldown.record', {
           mode: 'record',
           action,
           target,
-          ok,
+          outcome,
           ts
         })
       },
       getDailyBudgetUsage: async (dayKey) => {
-        const res = await callUnixSocketRpc<{ budget: { runsToday: number; tokensToday: number } }>(
+        const res = await this.callRpc<{ budget: { runsToday: number; tokensToday: number } }>(
           this.readSock,
           'agent.runs',
           { limit: 1 }
@@ -167,7 +215,7 @@ export class OncallServiceRunner {
     if (this.ticking) return
     this.ticking = true
     try {
-      const info = await callUnixSocketRpc<ServiceInfo>(this.readSock, 'service-info', {})
+      const info = await this.callRpc<ServiceInfo>(this.readSock, 'service-info', {})
       const host = info.hostname ?? info.serverId ?? 'linux-host'
       const { rules } = loadRulesFromDisk(this.rulesPath)
       const engine = new OncallEngine({
@@ -180,9 +228,9 @@ export class OncallServiceRunner {
       })
 
       const [overview, alerts, jobs] = await Promise.all([
-        callUnixSocketRpc<OverviewResponse>(this.readSock, 'overview', {}),
-        callUnixSocketRpc<ActivityListResponse>(this.readSock, 'activity-list', { kind: 'alert', state: 'open', limit: 20 }),
-        callUnixSocketRpc<JobListResponse>(this.readSock, 'job.list', { limit: 20 })
+        this.callRpc<OverviewResponse>(this.readSock, 'overview', {}),
+        this.callRpc<ActivityListResponse>(this.readSock, 'activity-list', { kind: 'alert', state: 'open', limit: 20 }),
+        this.callRpc<JobListResponse>(this.readSock, 'job.list', { limit: 20 })
       ])
 
       // On first poll after boot, seed existing open reports/jobs so restarts don't spam historical events;
@@ -235,6 +283,26 @@ export class OncallServiceRunner {
     } finally {
       this.ticking = false
     }
+  }
+
+  async runManualSelfTest(): Promise<AgentRunRecord> {
+    const info = await this.callRpc<ServiceInfo>(this.readSock, 'service-info', {})
+    const host = info.hostname ?? info.serverId ?? 'linux-host'
+    const { rules } = loadRulesFromDisk(this.rulesPath)
+    const engine = new OncallEngine({
+      host,
+      rules,
+      rpc: this.createRpcAdapter(),
+      llm: this.llmClient,
+      notifier: this.notifier,
+      nowFn: this.nowFn
+    })
+    return engine.handleEvent({
+      kind: 'manual',
+      refId: `self-test-${this.nowFn()}`,
+      title: '服务端值守 LLM 连通性与 L0 只读巡检自测',
+      signal: 'oncall-self-test'
+    })
   }
 
   start(): void {

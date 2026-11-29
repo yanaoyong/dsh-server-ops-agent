@@ -7,6 +7,8 @@ import type {
 } from '../../shared/protocol.js'
 import {
   type ActionCooldownState,
+  type ActionOutcome,
+  cachePruneMode,
   evaluateActionPolicy,
   formatCalendarDayKey,
   type OncallRules
@@ -26,7 +28,7 @@ export interface OncallRpcAdapter {
   executeL1(
     action: string,
     params: Record<string, unknown>
-  ): Promise<{ ok: boolean; jobId?: string; error?: string }>
+  ): Promise<{ outcome: ActionOutcome; note?: string; jobId?: string; error?: string }>
   recordRun(run: AgentRunRecord): Promise<void>
   createProposal(proposal: {
     runId: string
@@ -38,7 +40,7 @@ export interface OncallRpcAdapter {
     createdAt: number
   }): Promise<{ id: string }>
   getCooldown(action: string, target: string): Promise<ActionCooldownState | null>
-  recordOutcome(action: string, target: string, ok: boolean, ts: number): Promise<void>
+  recordOutcome(action: string, target: string, outcome: ActionOutcome, ts: number): Promise<void>
   getDailyBudgetUsage(dayKey: string): Promise<{ runs: number; tokens: number }>
 }
 
@@ -62,7 +64,8 @@ export interface OncallEngineOptions {
 }
 
 const ONCALL_SYSTEM_PROMPT = [
-  '你是 Linux 服务端 24 小时值守运维 Agent，仅输出严格 JSON：{"summary":"简短中文脱敏根因结论","proposedAction":null | {"action":"service.control|vault.unlock|snapshot.now|restore.purge_expired","targetType":"systemd|container","target":"目标名","operation":"restart|reload","rationale":"原因"}}。',
+  '你是 Linux 服务端 24 小时值守运维 Agent，仅输出严格 JSON：{"summary":"简短中文脱敏根因结论","proposedAction":null | {"action":"service.control|vault.unlock|snapshot.now|restore.purge_expired|cache.prune","targetType":"systemd|container","target":"目标名","operation":"restart|reload","rationale":"原因"}}。',
+  'cache.prune 的 target 只能取 docker_build_cache 或 apt_cache，均限根挂载点磁盘告警，执行模式由规则文件决定。备份动作的 target 为 vaultId。手动自测及日报只取证。',
   '严禁输出任意 shell 命令，严禁操作 sshd/防火墙/vaults.d/llm.d/rules.yaml 等 L3 禁区；证据不足或高风险改动仅输出清晰摘要与建议。'
 ].join('\n')
 
@@ -132,6 +135,7 @@ export class OncallEngine {
         event,
         budgetExhausted
           ? `已达当日预算上限（${usage.runs}/${this.rules.budget.maxDailyRuns} 次，${usage.tokens}/${this.rules.budget.maxDailyTokens} tokens），自动退化至纯函数兜底。`
+          : !this.rules.enabled ? '值守规则已停用，请在设置中查看规则状态。'
           : '未配置服务端值守 LLM API Key，保持 V2 纯函数确定性兜底运行。'
       )
       return this.finishAndPersist({
@@ -180,28 +184,43 @@ export class OncallEngine {
     let createdProposalId: string | undefined
     if (mode === 'llm' && proposed) {
       const nowAction = this.nowFn()
-      const cooldown = await this.rpc.getCooldown(proposed.action, proposed.target)
-      const decision = evaluateActionPolicy(this.rules, proposed.action, proposed.target, cooldown, nowAction)
+      const { action } = proposed
+      const target = action === 'restore.purge_expired' ? 'host' : proposed.target
+      const key = action === 'service.control' ? `${proposed.targetType ?? 'unspecified'}:${target}` : target
+      const ctx = {
+        targetType: proposed.targetType, operation: proposed.operation, triggerKind: event.kind,
+        signal: event.signal, mount: typeof event.detail?.mount === 'string' ? event.detail.mount : null
+      }
+      const readOnly = event.kind === 'manual' || event.kind === 'daily_report'
+      const vaultConflict = (action === 'snapshot.now' || action === 'vault.unlock') &&
+        proposed.vaultId !== undefined && proposed.vaultId !== target
+      const cooldown = readOnly || vaultConflict ? null : await this.rpc.getCooldown(action, key)
+      const decision = evaluateActionPolicy(this.rules, action, target, cooldown, nowAction, ctx)
+      const params = buildActionParams(proposed, target, this.rules)
 
-      if (decision.level === 'L3') {
+      if (readOnly) {
+        actionNote = ` [仅 L0 取证，已记录建议 ${action}]`
+      } else if (vaultConflict) {
+        actionNote = ' [已拒绝备份建议，vaultId 与 target 不一致]'
+      } else if (decision.level === 'L3') {
         actionNote = ` [已拦截 L3 禁区动作：${decision.reason}]`
       } else if (decision.level === 'L1' && decision.allowed && stepsUsed < maxSteps) {
         stepsUsed += 1
-        const params = buildActionParams(proposed)
-        const execRes = await this.rpc.executeL1(proposed.action, params)
-        await this.rpc.recordOutcome(proposed.action, proposed.target, execRes.ok, this.nowFn())
-        actionNote = execRes.ok
-          ? ` [已按 L1 规则自动执行 ${proposed.action} -> ${proposed.target}，任务 ${execRes.jobId ?? 'ok'}]`
-          : ` [L1 自动执行 ${proposed.action} -> ${proposed.target} 未恢复：${execRes.error ?? 'failed'}]`
+        const execRes = await this.rpc.executeL1(action, { ...params, origin: 'oncall-l1' })
+        await this.rpc.recordOutcome(action, key, execRes.outcome, this.nowFn())
+        const receipt = execRes.jobId ? `，任务 ${execRes.jobId}` : ''
+        const result = execRes.outcome === 'ok' ? (execRes.note ?? '已完成') :
+          execRes.outcome === 'unknown' ? '执行中/结果待核实' : `未恢复：${execRes.error ?? 'failed'}`
+        actionNote = ` [L1 ${action} -> ${key}${receipt}，${result}]`
       } else if (decision.level === 'L1' && !decision.allowed) {
         actionNote = ` [L1 冷却期拦截：${decision.reason}]`
       } else if (decision.level === 'L2' || decision.escalatedToL2) {
         const created = await this.rpc.createProposal({
           runId,
           action: proposed.action,
-          target: proposed.target,
-          params: buildActionParams(proposed),
-          title: `建议执行 ${proposed.action}（${proposed.target}）`,
+          target,
+          params,
+          title: `建议执行 ${action}（${key}）`,
           rationale: `${proposed.rationale}（策略判定：${decision.reason}）`,
           createdAt: nowAction
         })
@@ -263,26 +282,29 @@ export class OncallEngine {
   }
 }
 
-function buildActionParams(proposed: OncallProposedAction): Record<string, unknown> {
+function buildActionParams(proposed: OncallProposedAction, target: string, rules: OncallRules): Record<string, unknown> {
   if (proposed.action === 'service.control') {
     return {
-      targetType: proposed.targetType ?? 'systemd',
-      target: proposed.target,
-      operation: proposed.operation ?? 'restart',
+      targetType: proposed.targetType,
+      target,
+      operation: proposed.operation,
       reason: proposed.rationale
     }
   }
   if (proposed.action === 'vault.unlock') {
     return {
-      vaultId: proposed.vaultId ?? proposed.target,
+      vaultId: target,
       retryAfterUnlock: true
     }
   }
   if (proposed.action === 'snapshot.now') {
     return {
-      vaultId: proposed.vaultId ?? proposed.target,
+      vaultId: target,
       label: 'oncall-precursor'
     }
   }
-  return { target: proposed.target }
+  if (proposed.action === 'cache.prune') {
+    return { preset: target, mode: cachePruneMode(rules, target) === 'enforce' ? 'enforce' : 'observe' }
+  }
+  return { target }
 }
