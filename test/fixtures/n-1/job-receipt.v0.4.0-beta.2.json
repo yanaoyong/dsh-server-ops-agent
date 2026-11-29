@@ -1,0 +1,21 @@
+{
+  "jobId": "job-restore-20261129-01",
+  "kind": "restore",
+  "state": "done",
+  "createdAt": 1764374100,
+  "startedAt": 1764374102,
+  "finishedAt": 1764374115,
+  "progress": {
+    "phase": "done",
+    "percent": 100,
+    "message": "Completed"
+  },
+  "result": {
+    "vaultId": "workspace-local",
+    "point": "20261128T220000Z",
+    "directory": "/var/lib/server-ops-agent-root/restores/job-restore-20261129-01/files",
+    "paths": ["projects/handbook/design.md"],
+    "count": 1,
+    "overwriteOriginal": false
+  }
+}

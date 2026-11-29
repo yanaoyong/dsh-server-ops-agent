@@ -1,0 +1,143 @@
+{
+  "cached": true,
+  "serverId": "srv-demo-01",
+  "cachedAt": 1764374400,
+  "overview": {
+    "serverId": "srv-demo-01",
+    "hostname": "demo-host",
+    "collectedAt": 1764374400,
+    "stale": true,
+    "offlineCache": true,
+    "cachedAt": 1764374400,
+    "health": {
+      "status": "ok",
+      "headline": "全部核心指标与服务运行正常",
+      "activeIncidents": 0,
+      "unreadAlerts": 0
+    },
+    "todayReport": {
+      "id": "rep-2026-11-29",
+      "date": "2026-11-29",
+      "generatedAt": 1764370810,
+      "status": "ok",
+      "summaryLines": [
+        "24h 资源概况：CPU 15m 峰值 0.25/核，内存当前可用 72.4%（24h 最低 64.1%），采样完整率 99%。",
+        "磁盘容量变化：/ 61.2%（+0.1 GiB/24h），/data 74.0%（+0.3 GiB/24h）。",
+        "告警与备份：无告警事件；3/3 个备份副本状态正常（窗口内 4 次快照）。"
+      ]
+    },
+    "metrics": {
+      "cpu": {
+        "load1": 0.35,
+        "load5": 0.29,
+        "load15": 0.24,
+        "cores": 4,
+        "loadPerCpu": 0.06,
+        "status": "ok",
+        "sparkline": [0.05, 0.06, 0.08, 0.06]
+      },
+      "memory": {
+        "totalBytes": 8589934592,
+        "availableBytes": 6219317248,
+        "usedPct": 27.6,
+        "availPct": 72.4,
+        "status": "ok",
+        "sparkline": [71.2, 72.0, 72.5, 72.4]
+      },
+      "mounts": [
+        {
+          "mount": "/",
+          "device": "/dev/vda1",
+          "totalBytes": 85899345920,
+          "usedBytes": 52570398720,
+          "availBytes": 33328947200,
+          "usedPct": 61.2,
+          "inodePct": 8.4,
+          "thresholdPct": 85,
+          "delta24hBytes": 107374182,
+          "estimatedDaysLeft": 310.4,
+          "status": "ok",
+          "sparkline": [61.0, 61.1, 61.2]
+        },
+        {
+          "mount": "/data",
+          "device": "/dev/vdb1",
+          "totalBytes": 107374182400,
+          "usedBytes": 79456894976,
+          "availBytes": 27917287424,
+          "usedPct": 74.0,
+          "inodePct": 24.5,
+          "thresholdPct": 85,
+          "delta24hBytes": 322122547,
+          "estimatedDaysLeft": 86.7,
+          "status": "ok",
+          "sparkline": [73.7, 73.9, 74.0]
+        }
+      ],
+      "security": {
+        "sshFailures24h": 14,
+        "sshFailures5m": 0,
+        "sshHourly24h": [0, 1, 0, 2, 0, 0, 1, 0, 0, 3, 1, 0, 0, 1, 0, 0, 2, 0, 1, 0, 1, 0, 1, 0],
+        "failedUnits": [],
+        "certs": [
+          {
+            "host": "app.example.test",
+            "port": 443,
+            "expiresAt": 1769558400,
+            "daysLeft": 60,
+            "issuer": "Example CA",
+            "status": "ok"
+          }
+        ],
+        "status": "ok"
+      }
+    },
+    "services": {
+      "containers": [
+        {
+          "name": "app-api",
+          "label": "App API",
+          "image": "example/app-api:1.2.0",
+          "state": "running",
+          "health": "healthy",
+          "uptimeSec": 864000,
+          "restartCount": 0,
+          "restartDelta24h": 0,
+          "status": "ok"
+        }
+      ],
+      "httpProbes": [
+        {
+          "id": "edge-health",
+          "label": "Edge Health",
+          "url": "https://app.example.test/healthz",
+          "statusCode": 200,
+          "latencyMs": 18,
+          "checkedAt": 1764374400,
+          "status": "ok"
+        }
+      ],
+      "supervisors": [],
+      "externalProbes": []
+    },
+    "backupSummary": {
+      "enabled": true,
+      "status": "ok",
+      "engine": "duplicity-legacy",
+      "lastSnapshotAt": 1764370800,
+      "lastSnapshotId": "20261128T220000Z",
+      "copyStates": [
+        {
+          "vaultId": "workspace-local",
+          "code": "L",
+          "label": "Local Archive",
+          "provider": "local",
+          "status": "ok",
+          "lastSuccessAt": 1764370800
+        }
+      ],
+      "headline": "1/1 个备份副本状态正常"
+    },
+    "capabilities": ["samples", "reports", "events", "workspace", "admin-jobs", "backup", "backup-duplicity-legacy"]
+  }
+}

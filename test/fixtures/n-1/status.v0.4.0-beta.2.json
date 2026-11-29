@@ -1,0 +1,11 @@
+{
+  "vaultId": "workspace-local",
+  "engine": "duplicity-legacy",
+  "status": "ok",
+  "lastSuccessAt": 1764370800,
+  "lastAttemptAt": 1764370800,
+  "snapshotCount": 27,
+  "locatorHint": "/data/workspace-backup/volumes",
+  "encrypted": true,
+  "exportedAt": 1764371000
+}

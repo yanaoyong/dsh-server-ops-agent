@@ -58,9 +58,12 @@
     "build": "tsdown && node scripts/strip-dist-paths.mjs && node scripts/generate-ssh-licenses.mjs",
     "pack:linux": "node scripts/pack-linux.mjs",
     "verify:release": "node scripts/publish-beta.mjs --check",
+    "verify:live": "node scripts/verify-live.mjs",
     "prepack": "npm run build && npm run pack:linux",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:unit": "vitest run --exclude 'test/gates/**'",
+    "test:gates": "vitest run test/gates",
     "test:watch": "vitest"
   },
   "dsh": {
@@ -103,6 +106,7 @@
     }
   },
   "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
     "@types/node": "^22.15.0",
     "@types/react": "^18.3.20",
     "@types/react-dom": "^18.3.6",

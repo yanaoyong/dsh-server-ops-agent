@@ -1,0 +1,50 @@
+# Sanitized v0.4.0-beta.2 N-1 profile fixture
+schemaVersion: 1
+hostId: srv-demo-01
+timezone: Asia/Shanghai
+dailyReportHour: 7
+sampleIntervalSec: 60
+
+thresholds:
+  defaultMountPct: 85
+  mounts:
+    /:
+      warnPct: 80
+      badPct: 90
+    /data:
+      warnPct: 80
+      badPct: 90
+    /srv/app:
+      warnPct: 80
+      badPct: 85
+  memAvailPct: 15
+  loadPerCpu: 2.0
+  inodePct: 85
+  certReportDays: 30
+  certAlertDays: 14
+  sshFailures5m: 20
+
+containers:
+  - name: app-api
+    label: App API
+    required: true
+    restartWarnDelta: 2
+
+httpProbes:
+  - id: edge-health
+    label: Edge Health
+    url: https://app.example.test/healthz
+    expectStatus: [200]
+    timeoutMs: 5000
+
+externalSampleDbs: []
+supervisorChecks: []
+
+vaults:
+  - id: workspace-local
+    label: Local Archive
+    engine: duplicity-legacy
+    role: local
+    provider: local
+    staleAfterSec: 43200
+    readOnly: false
