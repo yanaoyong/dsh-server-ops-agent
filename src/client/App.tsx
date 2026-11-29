@@ -408,6 +408,7 @@ export function OpsApp({
                         : undefined
                     }
                     onOpenAgent={(topic) => void handleOpenAgent(topic)}
+                    onOncallMutated={() => void loadOverviewDualStage(activeServer.serverId)}
                   />
                 )}
               </main>

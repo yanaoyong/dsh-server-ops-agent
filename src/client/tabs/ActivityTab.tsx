@@ -25,6 +25,7 @@ export interface ActivityTabProps {
   initialData?: ActivityInitialData
   initialExpandedId?: string | null
   onOpenAgent: (topic?: string) => void
+  onOncallMutated?: () => void
 }
 
 type ActivityFilter = 'all' | 'alert' | 'report' | 'ai'
@@ -45,7 +46,7 @@ function extractReportDateKey(item: ActivityFeedItem): string {
   return fromTitle ? fromTitle[1] : ''
 }
 
-export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAgent }: ActivityTabProps) {
+export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAgent, onOncallMutated }: ActivityTabProps) {
   const api = useApi()
   const [filter, setFilter] = useState<ActivityFilter>('all')
   const [keyword, setKeyword] = useState('')
@@ -119,6 +120,7 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
       invalidateBridgeQuery(`agent-runs:${serverId}`)
       void proposalsQuery.refetch()
       if (filter === 'ai') void runsQuery.refetch()
+      onOncallMutated?.()
     } catch (err) {
       setDecideNotice({
         tone: 'bad',
