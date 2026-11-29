@@ -117,6 +117,7 @@ export class ResticAdapter implements BackupReadAdapter {
       const hasDb = hasDbFlags[idx]
       const isOldest = idx === sorted.length - 1
       const prevHasDb = !isOldest && hasDbFlags[idx + 1]
+      const prevSnap = !isOldest ? sorted[idx + 1] : undefined
       return {
         ...snap,
         indexed: hasDb,
@@ -124,7 +125,9 @@ export class ResticAdapter implements BackupReadAdapter {
         changeSummary: normalizeSnapshotChangeSummary(snap.changeSummary, {
           hasDb,
           prevHasDb,
-          isOldest
+          isOldest,
+          metadataComplete: snap.metadataComplete,
+          prevMetadataComplete: prevSnap?.metadataComplete
         })
       }
     })

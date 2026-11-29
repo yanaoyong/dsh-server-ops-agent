@@ -2,6 +2,17 @@
 
 All notable changes to `dsh-server-ops-agent` are documented in this file.
 
+## [0.4.0-beta.5] - 2026-11-29
+
+### Fixed
+- **P1-H1b Honest `modified: null` When Repository Metadata Is Incomplete (`INV-change-summary`)**:
+  - Updated `linux/catalog-export.py` (`compute_sqlite_diff_summary` & `populate_change_summaries`) so that whenever either side of an adjacent materialized snapshot pair has `metadataComplete: false` (e.g. `duplicity-legacy` without `size`/`mtime`) or any same-name regular file pair has `NULL` `size`/`mtime`, `changeSummary.modified` is emitted as `null` with `reason: 'metadata_incomplete'` instead of fabricating `0`, while `added` and `deleted` continue reporting real non-negative integers.
+  - Updated `src/shared/protocol.ts` (`DiffResponse['summary']` allows `modified: number | null` and optional `reason?: string`), `src/server/backup/{contract,duplicity-legacy,restic}.ts` (`diffCatalogSnapshots` / `executeSqlAttachedDiff` & `normalizeSnapshotChangeSummary`), and `src/plugin/tools/backup.ts` to consistently output and pass through `modified: null` + `reason: 'metadata_incomplete'` without coercing to `0`.
+  - Updated `src/client/tabs/TimeMachineTab.tsx` to render `+N ~— -M` (`~—` with tooltip instead of `~0`) when `modified === null`, and to display `此仓库无法识别修改，只显示新增和删除` in `onlyChanged` mode when `metadataComplete === false`.
+
+### Added
+- **P1-H1b Gate A2 & Gate C C9 Enforcement**: Extended `assertChangeSummaryHonesty` (`test/invariants/index.ts`), `test/gates/a2-semantic-invariants.test.ts`, `test/client/ui.test.ts`, and `scripts/verify-live.mjs` (`C9-change-summary-honesty`) to enforce `modified: null` + `reason: 'metadata_incomplete'` on incomplete-metadata adjacent snapshots.
+
 ## [0.4.0-beta.4] - 2026-11-29
 
 ### Fixed

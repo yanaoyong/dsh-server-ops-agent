@@ -189,11 +189,14 @@ def sql_norm_kind(col_expr: str) -> str:
     )
 
 
-def compute_sqlite_diff_summary(prev_db: Path, cur_db: Path) -> dict:
+def compute_sqlite_diff_summary(prev_db: Path, cur_db: Path, metadata_complete: bool = True) -> dict:
     """Compute exact {added, modified, deleted} between two exported dict-schema SQLites.
 
     Uses ATTACH DATABASE + parents.dir_hash Merkle fast path (matching contract.ts
     executeSqlAttachedDiff semantics exactly) so 1.14M-row pairs finish in < 1s with low RAM.
+    When either side has `metadataComplete == False` or any same-name regular file pair is
+    missing `size` or `mtime`, emits `modified: None` with `reason: 'metadata_incomplete'`
+    while keeping exact integer `added` and `deleted` counts.
     """
     conn = sqlite3.connect(':memory:', uri=True)
     try:
@@ -279,6 +282,39 @@ def compute_sqlite_diff_summary(prev_db: Path, cur_db: Path) -> dict:
                 'WHERE b.name IS NULL'
             ).fetchone()[0]
 
+        is_metadata_incomplete = not metadata_complete
+        if not is_metadata_incomplete:
+            has_null_meta = bool(
+                conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM before_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL))"
+                ).fetchone()[0]
+            ) or bool(
+                conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM after_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL))"
+                ).fetchone()[0]
+            )
+            if has_null_meta:
+                is_metadata_incomplete = bool(
+                    conn.execute(
+                        'SELECT EXISTS('
+                        '  SELECT 1 FROM before_db.files b '
+                        '  JOIN before_db.parents bp ON bp.id = b.parent_id '
+                        '  JOIN after_db.parents ap ON ap.path = bp.path '
+                        '  JOIN after_db.files a ON a.parent_id = ap.id AND a.name = b.name '
+                        f"  WHERE {b_kind} = 'file' AND {a_kind} = 'file' "
+                        '    AND (b.size IS NULL OR a.size IS NULL OR b.mtime IS NULL OR a.mtime IS NULL)'
+                        ')'
+                    ).fetchone()[0]
+                )
+
+        if is_metadata_incomplete:
+            return {
+                'added': int(add_cnt),
+                'modified': None,
+                'deleted': int(del_cnt),
+                'reason': 'metadata_incomplete',
+            }
+
         return {
             'added': int(add_cnt),
             'modified': int(mod_cnt),
@@ -294,7 +330,9 @@ def populate_change_summaries(snapshots: list, snaps_out: Path, snaps_fd: int) -
     - Unindexed snapshot -> added/modified/deleted/totalFiles are all None with reason='unindexed'.
     - Oldest snapshot (indexed) -> added/modified/deleted are None with reason='oldest_snapshot'.
     - Indexed snapshot whose chronological predecessor is unindexed -> None with reason='prev_unindexed'.
-    - Adjacent materialized pair -> exact SQLite diff counts {added, modified, deleted}.
+    - Adjacent materialized pair with incomplete metadata (metadataComplete=False or NULL size/mtime
+      on same-name regular files) -> real integer added/deleted, modified=None, reason='metadata_incomplete'.
+    - Adjacent materialized pair with complete metadata -> exact SQLite diff counts {added, modified, deleted}.
     """
     ordered = sorted(snapshots, key=lambda s: (int(s.get('ts') or 0), str(s.get('point') or '')))
     on_disk = {}
@@ -348,13 +386,21 @@ def populate_change_summaries(snapshots: list, snaps_out: Path, snaps_fd: int) -
             }
             continue
 
-        diff_counts = compute_sqlite_diff_summary(snaps_out / f'{prev_pt}.sqlite', snaps_out / dest_name)
-        cur['changeSummary'] = {
+        pair_metadata_complete = bool(prev.get('metadataComplete')) and bool(cur.get('metadataComplete'))
+        diff_counts = compute_sqlite_diff_summary(
+            snaps_out / f'{prev_pt}.sqlite',
+            snaps_out / dest_name,
+            metadata_complete=pair_metadata_complete,
+        )
+        summary = {
             'added': diff_counts['added'],
             'modified': diff_counts['modified'],
             'deleted': diff_counts['deleted'],
             'totalFiles': total_files,
         }
+        if diff_counts.get('reason'):
+            summary['reason'] = diff_counts['reason']
+        cur['changeSummary'] = summary
 
 
 def create_normalized_sqlite_dirfd(dir_fd: int, filename: str, rows_iter, read_gid: int) -> int:

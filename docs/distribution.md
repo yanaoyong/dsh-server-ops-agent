@@ -1,4 +1,4 @@
-# DSH 服务器运维插件公开分发方案（`v0.4.0-beta.4`）
+# DSH 服务器运维插件公开分发方案（`v0.4.0-beta.5`）
 
 本插件采用 **单 npm 包分发 DSH 插件、GitHub Releases 分发同版本离线包与 Linux 服务端包、公开 `index.json` 用于 DSH 发现**。两端产物严格绑定同一版本号与 `protocolVersion: 1`，零公网端口，完全复用已有 SSH 通道。
 
@@ -45,7 +45,7 @@
 ## 四、发布渠道与版本流程
 
 1. **源码与索引仓库**：维护公开源码、兼容矩阵、安装文档与 DSH 公开插件索引 [index.json](https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json)。 [DSH 打包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [DSH 插件索引规范](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)
-2. **单标签双产物发布**：从版本标签（如 `v0.4.0-beta.4`）一次构建：
+2. **单标签双产物发布**：从版本标签（如 `v0.4.0-beta.5`）一次构建：
    - DSH 插件包：`dsh-server-ops-agent-<version>.tgz`
    - Linux 服务端包：`linux-release.tgz`（与插件内嵌 `generated/linux-release.tgz` 逐字节一致）
    - 校验文件：`SHA256SUMS`
@@ -54,7 +54,7 @@
    ```sh
    npm login
    node scripts/publish-beta.mjs
-   git add index.json && git commit -m "chore: advertise 0.4.0-beta.4 in index.json" && git push
+   git add index.json && git commit -m "chore: advertise 0.4.0-beta.5 in index.json" && git push
    ```
    （若已手动运行 `npm publish --tag beta --access public`，可执行 `node scripts/publish-beta.mjs --sync-index` 校验并更新 `index.json`。）
 

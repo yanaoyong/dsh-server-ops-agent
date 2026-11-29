@@ -37,6 +37,7 @@ export interface TimeMachineTabProps {
   capabilities: Capability[]
   initialData?: TimeMachineInitialData
   initialQuery?: string
+  initialOnlyChanged?: boolean
   onOpenAgent: (topic?: string) => void
 }
 
@@ -80,6 +81,8 @@ export function formatChangeSummaryReason(reason?: string | null): string {
       return '前一个相邻快照未建立索引，暂无法计算相对变更数量'
     case 'oldest_snapshot':
       return '当前为最早快照，无更早基线可对比'
+    case 'metadata_incomplete':
+      return '此仓库缺少文件大小与修改时间元数据，无法识别修改数量，仅统计新增和删除'
     default:
       return '变更数量暂未计算'
   }
@@ -109,6 +112,7 @@ export function TimeMachineTab({
   capabilities,
   initialData,
   initialQuery = '',
+  initialOnlyChanged = false,
   onOpenAgent
 }: TimeMachineTabProps) {
   const api = useApi()
@@ -120,7 +124,7 @@ export function TimeMachineTab({
   const [currentPath, setCurrentPath] = useState<string>(() => initialData?.browse?.path ?? '')
   const [searchText, setSearchText] = useState(initialQuery)
   const debouncedQuery = useDebouncedValue(searchText.trim(), 300)
-  const [onlyChanged, setOnlyChanged] = useState(false)
+  const [onlyChanged, setOnlyChanged] = useState(initialOnlyChanged)
   const [cursor, setCursor] = useState<string | undefined>(undefined)
 
   const [selectedPaths, setSelectedPaths] = useState<string[]>([])
@@ -341,9 +345,14 @@ export function TimeMachineTab({
     reason: isDiffUnindexed ? diffQuery.data?.reason : browseQuery.data?.reason
   })
 
+  const isDiffMetadataIncomplete =
+    currentSnap?.metadataComplete === false ||
+    diffQuery.data?.metadataComplete === false ||
+    diffQuery.data?.summary.modified === null ||
+    diffQuery.data?.summary.reason === 'metadata_incomplete'
   const metadataComplete = onlyChanged
-    ? diffQuery.data?.metadataComplete ?? true
-    : browseQuery.data?.metadataComplete ?? true
+    ? !isDiffMetadataIncomplete
+    : currentSnap?.metadataComplete !== false && (browseQuery.data?.metadataComplete ?? true)
   const isApproximate = browseQuery.data?.approximate ?? false
 
   const breadcrumbs = currentPath ? currentPath.split('/') : []
@@ -655,11 +664,21 @@ export function TimeMachineTab({
                           {snap.changeSummary && (
                             <div className="ops-snap-changes ops-tabular">
                               {typeof snap.changeSummary.added === 'number' &&
-                              typeof snap.changeSummary.modified === 'number' &&
                               typeof snap.changeSummary.deleted === 'number' ? (
                                 <>
                                   <span className="is-chg-added">+{snap.changeSummary.added}</span>
-                                  <span className="is-chg-modified">~{snap.changeSummary.modified}</span>
+                                  {typeof snap.changeSummary.modified === 'number' ? (
+                                    <span className="is-chg-modified">~{snap.changeSummary.modified}</span>
+                                  ) : (
+                                    <span
+                                      className="is-chg-modified"
+                                      title={formatChangeSummaryReason(
+                                        snap.changeSummary.reason ?? 'metadata_incomplete'
+                                      )}
+                                    >
+                                      ~—
+                                    </span>
+                                  )}
                                   <span className="is-chg-deleted">-{snap.changeSummary.deleted}</span>
                                 </>
                               ) : (
@@ -757,10 +776,12 @@ export function TimeMachineTab({
 
           {/* Metadata Notice */}
           {(!metadataComplete || isApproximate) && (
-            <div className="ops-tm-meta-note">
-              {!metadataComplete
-                ? '部分历史快照索引未包含完整文件大小与修改时间，已以「—」优雅占位。'
-                : '当前列表来自增量索引目录，大小与修改时间为近似值。'}
+            <div className="ops-tm-meta-note" role="status">
+              {onlyChanged && !metadataComplete
+                ? '此仓库无法识别修改，只显示新增和删除'
+                : !metadataComplete
+                  ? '部分历史快照索引未包含完整文件大小与修改时间，已以「—」优雅占位。'
+                  : '当前列表来自增量索引目录，大小与修改时间为近似值。'}
             </div>
           )}
 
@@ -782,7 +803,11 @@ export function TimeMachineTab({
               </div>
             ) : displayEntries.length === 0 ? (
               <div className="ops-empty-inline">
-                {onlyChanged ? '较上一快照无新增、变更或删除文件' : '该目录下暂无匹配文件'}
+                {onlyChanged
+                  ? !metadataComplete
+                    ? '较上一快照无新增或删除文件（此仓库无法识别修改）'
+                    : '较上一快照无新增、变更或删除文件'
+                  : '该目录下暂无匹配文件'}
               </div>
             ) : (
               displayEntries.map((entry) => {

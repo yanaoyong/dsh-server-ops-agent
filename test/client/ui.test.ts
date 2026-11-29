@@ -367,6 +367,95 @@ describe('P2 Client UI · Chart Gap Splitting, Formatting & Sidebar Icon', () =>
     expect(html).not.toContain('is not indexed on disk')
   })
 
+  it('P1-H1b: TimeMachineTab renders +5512 ~— -0 when modified is null and shows Chinese metadata_incomplete notice in onlyChanged mode', () => {
+    const metadataIncompleteSnaps = {
+      snapshots: [
+        {
+          point: '20261129T041511Z',
+          version: '20261129T041511Z',
+          ts: 1795925711,
+          labels: ['duplicity-legacy'],
+          copies: [{ vaultId: 'workspace-local', code: 'L' as const, provider: 'local' as const, state: 'ok' as const }],
+          changeSummary: {
+            added: 5512,
+            modified: null,
+            deleted: 0,
+            totalFiles: 1149556,
+            reason: 'metadata_incomplete'
+          },
+          metadataComplete: false,
+          indexed: true,
+          state: 'indexed' as const
+        },
+        {
+          point: '20261128T221231Z',
+          version: '20261128T221231Z',
+          ts: 1795903951,
+          labels: ['duplicity-legacy'],
+          copies: [{ vaultId: 'workspace-local', code: 'L' as const, provider: 'local' as const, state: 'ok' as const }],
+          changeSummary: {
+            added: null,
+            modified: null,
+            deleted: null,
+            totalFiles: 1144044,
+            reason: 'prev_unindexed'
+          },
+          metadataComplete: false,
+          indexed: true,
+          state: 'indexed' as const
+        }
+      ],
+      nextCursor: null
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(TimeMachineTab, {
+        serverId: 'srv-prod-01',
+        capabilities: ['backup', 'backup-duplicity-legacy'],
+        initialOnlyChanged: true,
+        initialData: {
+          vaultStatus: fixtureDualCloudTimeMachine.vaultStatus,
+          snapshotList: metadataIncompleteSnaps,
+          diff: {
+            fromPoint: '20261128T221231Z',
+            toPoint: '20261129T041511Z',
+            fromTs: 1795903951,
+            toTs: 1795925711,
+            entries: [
+              {
+                path: 'workspace/new.md',
+                name: 'new.md',
+                kind: 'file',
+                change: 'added'
+              }
+            ],
+            summary: {
+              added: 5512,
+              modified: null,
+              deleted: 0,
+              reason: 'metadata_incomplete'
+            },
+            nextCursor: null,
+            metadataComplete: false,
+            indexed: true,
+            state: 'indexed'
+          },
+          jobs: []
+        },
+        onOpenAgent: () => {}
+      })
+    )
+
+    // Snapshot card renders +5512 ~— -0 (never ~0 and never ~null)
+    expect(html).toContain('>+' + '5512</span>')
+    expect(html).toContain('>~—</span>')
+    expect(html).toContain('>-0</span>')
+    expect(html).not.toContain('>~0</span>')
+    expect(html).not.toContain('~null')
+    // onlyChanged mode under metadataComplete === false renders clear Chinese explanation
+    expect(html).toContain('此仓库无法识别修改，只显示新增和删除')
+  })
+
   it('UI-3: ActivityTab never flashes stale report detail when detail.id !== expandedId', () => {
     const activityList = {
       items: [

@@ -115,12 +115,18 @@ function isNonNegativeInt(val: unknown): val is number {
 }
 
 /**
- * Normalizes a snapshot's changeSummary honestly against on-disk catalog availability.
- * Preserves `null` and `reason` verbatim — never coerces `null` into `0`.
+ * Normalizes a snapshot's changeSummary honestly against on-disk catalog availability
+ * and metadata completeness. Preserves `null` and `reason` verbatim — never coerces `null` into `0`.
  */
 export function normalizeSnapshotChangeSummary(
   raw: SnapshotChangeSummary | undefined,
-  ctx: { hasDb: boolean; prevHasDb: boolean; isOldest: boolean }
+  ctx: {
+    hasDb: boolean
+    prevHasDb: boolean
+    isOldest: boolean
+    metadataComplete?: boolean
+    prevMetadataComplete?: boolean
+  }
 ): SnapshotChangeSummary {
   const existingReason =
     typeof raw?.reason === 'string' && raw.reason.trim().length > 0 ? raw.reason.trim() : undefined
@@ -147,12 +153,29 @@ export function normalizeSnapshotChangeSummary(
     }
   }
 
-  if (isNonNegativeInt(raw?.added) && isNonNegativeInt(raw?.modified) && isNonNegativeInt(raw?.deleted)) {
-    return {
-      added: raw.added,
-      modified: raw.modified,
-      deleted: raw.deleted,
-      totalFiles
+  const pairMetadataIncomplete =
+    ctx.metadataComplete === false ||
+    ctx.prevMetadataComplete === false ||
+    existingReason === 'metadata_incomplete' ||
+    raw?.modified === null
+
+  if (isNonNegativeInt(raw?.added) && isNonNegativeInt(raw?.deleted)) {
+    if (pairMetadataIncomplete) {
+      return {
+        added: raw.added,
+        modified: null,
+        deleted: raw.deleted,
+        totalFiles,
+        reason: 'metadata_incomplete'
+      }
+    }
+    if (isNonNegativeInt(raw?.modified)) {
+      return {
+        added: raw.added,
+        modified: raw.modified,
+        deleted: raw.deleted,
+        totalFiles
+      }
     }
   }
 
@@ -1243,15 +1266,114 @@ function executeSqlAttachedDiff(params: {
     }
 
     // Aggregate summary counts across all changes
-    const summary = { added: 0, modified: 0, deleted: 0 }
+    const rawSummary = { added: 0, modified: 0, deleted: 0 }
     const countRows = db
       .prepare('SELECT change, COUNT(*) AS cnt FROM diff_results GROUP BY change')
       .all() as Array<{ change: string; cnt: number }>
     for (const r of countRows) {
-      if (r.change === 'added') summary.added = r.cnt
-      else if (r.change === 'modified') summary.modified = r.cnt
-      else if (r.change === 'deleted') summary.deleted = r.cnt
+      if (r.change === 'added') rawSummary.added = r.cnt
+      else if (r.change === 'modified') rawSummary.modified = r.cnt
+      else if (r.change === 'deleted') rawSummary.deleted = r.cnt
     }
+
+    // P1-H1b: Never fabricate modified: 0 when either side has metadataComplete === false
+    // or any same-name regular file pair lacks size or mtime metadata.
+    let pairMetadataIncomplete =
+      !fromSnap.metadataComplete ||
+      !toSnap.metadataComplete ||
+      beforeSchema === 'legacy-blob' ||
+      afterSchema === 'legacy-blob'
+
+    if (!pairMetadataIncomplete) {
+      const beforeHasNull = Boolean(
+        (
+          db
+            .prepare(
+              `SELECT EXISTS(SELECT 1 FROM before_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL)) AS hit`
+            )
+            .get() as { hit: number }
+        ).hit
+      )
+      const eitherHasNull =
+        beforeHasNull ||
+        Boolean(
+          (
+            db
+              .prepare(
+                `SELECT EXISTS(SELECT 1 FROM after_db.files WHERE lower(kind) IN ('file','reg') AND (size IS NULL OR mtime IS NULL)) AS hit`
+              )
+              .get() as { hit: number }
+          ).hit
+        )
+      if (eitherHasNull) {
+        const bKindExpr = sqlNormKind('b.kind')
+        const aKindExpr = sqlNormKind('a.kind')
+        if (beforeSchema === 'dict' && afterSchema === 'dict') {
+          pairMetadataIncomplete = Boolean(
+            (
+              db
+                .prepare(
+                  `SELECT EXISTS(
+                     SELECT 1
+                     FROM before_db.files b
+                     JOIN before_db.parents bp ON bp.id = b.parent_id
+                     JOIN after_db.parents ap ON ap.path = bp.path
+                     JOIN after_db.files a ON a.parent_id = ap.id AND a.name = b.name
+                     WHERE ${bKindExpr} = 'file' AND ${aKindExpr} = 'file'
+                       AND (b.size IS NULL OR a.size IS NULL OR b.mtime IS NULL OR a.mtime IS NULL)
+                   ) AS hit`
+                )
+                .get() as { hit: number }
+            ).hit
+          )
+        } else if (beforeSchema === 'normalized' && afterSchema === 'normalized') {
+          pairMetadataIncomplete = Boolean(
+            (
+              db
+                .prepare(
+                  `SELECT EXISTS(
+                     SELECT 1
+                     FROM before_db.files b
+                     JOIN after_db.files a ON a.parent = b.parent AND a.name = b.name
+                     WHERE ${bKindExpr} = 'file' AND ${aKindExpr} = 'file'
+                       AND (b.size IS NULL OR a.size IS NULL OR b.mtime IS NULL OR a.mtime IS NULL)
+                   ) AS hit`
+                )
+                .get() as { hit: number }
+            ).hit
+          )
+        } else {
+          pairMetadataIncomplete = Boolean(
+            (
+              db
+                .prepare(
+                  `SELECT EXISTS(
+                     SELECT 1
+                     FROM norm_before b
+                     JOIN norm_after a ON a.parent = b.parent AND a.name = b.name
+                     WHERE b.kind = 'file' AND a.kind = 'file'
+                       AND (b.size IS NULL OR a.size IS NULL OR b.mtime IS NULL OR a.mtime IS NULL)
+                   ) AS hit`
+                )
+                .get() as { hit: number }
+            ).hit
+          )
+        }
+      }
+    }
+
+    const summary: DiffResponse['summary'] = pairMetadataIncomplete
+      ? {
+          added: rawSummary.added,
+          modified: null,
+          deleted: rawSummary.deleted,
+          reason: 'metadata_incomplete'
+        }
+      : {
+          added: rawSummary.added,
+          modified: rawSummary.modified,
+          deleted: rawSummary.deleted
+        }
 
     const kindFilter = kinds && kinds.length > 0 ? kinds : null
     const whereClause = kindFilter
@@ -1309,7 +1431,7 @@ function executeSqlAttachedDiff(params: {
       entries,
       summary,
       nextCursor,
-      metadataComplete: Boolean(fromSnap.metadataComplete && toSnap.metadataComplete),
+      metadataComplete: !pairMetadataIncomplete,
       indexed: true,
       state: 'indexed'
     }

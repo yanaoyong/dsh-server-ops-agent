@@ -59,7 +59,7 @@ export function registerBackupTools(
   ctx.tools?.register?.<{ vaultId?: string; limit?: number; cursor?: string }>({
     name: 'list_backup_snapshots',
     description:
-      '按新到旧分页列出当前主机的备份快照点、各端校验状态与变更概览（changeSummary 字段为 null 表示未索引或缺少前序索引基线，严禁误读为 0）。',
+      '按新到旧分页列出当前主机的备份快照点、各端校验状态与变更概览（changeSummary 字段为 null 表示未索引、缺少前序索引基线，或 reason="metadata_incomplete" 缺少文件大小/修改时间无法识别修改，严禁将 null 误读为 0）。',
     parameters: objectSchema({
       vaultId: { type: 'string', description: '可选：按备份库 ID 筛选。' },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: '可选：每页条数（默认 20）。' },
