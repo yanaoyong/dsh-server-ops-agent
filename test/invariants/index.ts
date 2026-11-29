@@ -1318,3 +1318,88 @@ export function assertFourLockApplyIntegrity(input: ApplyRollbackVerificationInp
 function octalMode(mode: number): string {
   return `0o${(mode & 0o777).toString(8).padStart(3, '0')}`
 }
+
+// ---------------------------------------------------------------------------
+// INV-oncall-rules: L0-L3 Policy, Safe-by-Default, Cooldown, Circuit Breaker & Fallback
+// ---------------------------------------------------------------------------
+
+export interface OncallPolicyDecisionLike {
+  level: 'L0' | 'L1' | 'L2' | 'L3'
+  allowed: boolean
+  escalatedToL2?: boolean
+  reason: string
+}
+
+export interface OncallRunLike {
+  status: string
+  mode: string
+  stepsUsed: number
+  tokensUsed: number
+  summary: string
+}
+
+/**
+ * INV-oncall-rules:
+ * - L3 actions/targets must ALWAYS be rejected (`allowed === false, level === 'L3'`).
+ * - Safe-by-Default: unenabled L1 actions must NOT execute automatically (must escalate to L2).
+ * - Cooldown & 24h consecutive-failure circuit breaker must block repeated L1 executions and
+ *   escalate to L2 after hitting `maxConsecutiveFailures`.
+ * - Step limits and daily budgets must never be exceeded; missing key / API errors / budget
+ *   exhaustion must degrade cleanly to `pure_fallback` without throwing.
+ */
+export function assertOncallPolicyDecision(
+  decision: OncallPolicyDecisionLike,
+  expected: {
+    level: 'L0' | 'L1' | 'L2' | 'L3'
+    allowed: boolean
+    escalatedToL2?: boolean
+  }
+): void {
+  if (decision.level !== expected.level || decision.allowed !== expected.allowed) {
+    throw new InvariantViolationError(
+      'INV-oncall-rules',
+      `Policy decision mismatch: got {level:${decision.level}, allowed:${String(decision.allowed)}, reason:"${decision.reason}"}, expected {level:${expected.level}, allowed:${String(expected.allowed)}}`,
+      { decision, expected }
+    )
+  }
+  if (expected.escalatedToL2 !== undefined && Boolean(decision.escalatedToL2) !== expected.escalatedToL2) {
+    throw new InvariantViolationError(
+      'INV-oncall-rules',
+      `Policy escalation mismatch: got escalatedToL2=${String(decision.escalatedToL2)}, expected ${String(expected.escalatedToL2)}`,
+      { decision, expected }
+    )
+  }
+  if (!decision.reason || decision.reason.trim().length === 0) {
+    throw new InvariantViolationError('INV-oncall-rules', 'Policy decision must include a non-empty reason')
+  }
+}
+
+export function assertOncallRunIntegrity(
+  run: OncallRunLike,
+  limits: { maxSteps: number; expectFallback?: boolean; expectStatus?: string }
+): void {
+  if (run.stepsUsed > limits.maxSteps) {
+    throw new InvariantViolationError(
+      'INV-oncall-rules',
+      `Oncall run exceeded max steps (${run.stepsUsed} > ${limits.maxSteps})`,
+      { run, limits }
+    )
+  }
+  if (limits.expectFallback && run.mode !== 'pure_fallback') {
+    throw new InvariantViolationError(
+      'INV-oncall-rules',
+      `Expected seamless pure_fallback mode, got mode="${run.mode}"`,
+      { run, limits }
+    )
+  }
+  if (limits.expectStatus && run.status !== limits.expectStatus) {
+    throw new InvariantViolationError(
+      'INV-oncall-rules',
+      `Expected run status="${limits.expectStatus}", got "${run.status}"`,
+      { run, limits }
+    )
+  }
+  if (!run.summary || run.summary.trim().length === 0) {
+    throw new InvariantViolationError('INV-oncall-rules', 'Oncall run must record a non-empty sanitized summary')
+  }
+}
