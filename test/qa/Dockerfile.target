@@ -1,0 +1,65 @@
+ARG BASE_IMAGE=node:22-bookworm
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV container=docker
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    systemd \
+    systemd-sysv \
+    dbus \
+    openssh-server \
+    sudo \
+    python3 \
+    restic \
+    duplicity \
+    gnupg \
+    netcat-openbsd \
+    curl \
+    ca-certificates \
+    procps \
+    iproute2 \
+    util-linux \
+    && rm -rf /var/lib/apt/lists/*
+
+# Keep systemd clean inside privileged containers
+RUN rm -f /lib/systemd/system/multi-user.target.wants/getty.target \
+    /lib/systemd/system/systemd*udev* \
+    /lib/systemd/system/getty.target \
+    /etc/systemd/system/*.wants/* \
+    /lib/systemd/system/local-fs.target.wants/* \
+    /lib/systemd/system/sockets.target.wants/*udev* \
+    /lib/systemd/system/sockets.target.wants/*initctl* \
+    && systemctl mask systemd-udevd.service systemd-udevd-kernel.socket systemd-udevd-control.socket \
+       getty@tty1.service console-getty.service systemd-remount-fs.service \
+       dev-hugepages.mount sys-fs-fuse-connections.mount || true
+
+# Empty machine-id so every container instance gets a unique identity on boot
+RUN rm -f /etc/machine-id /var/lib/dbus/machine-id && touch /etc/machine-id
+
+# Configure OpenSSH (standard MaxSessions 10, key-only auth)
+RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
+    && printf '%s\n' \
+      'PubkeyAuthentication yes' \
+      'PasswordAuthentication no' \
+      'KbdInteractiveAuthentication no' \
+      'PermitRootLogin prohibit-password' \
+      'MaxSessions 10' \
+      'ClientAliveInterval 30' \
+      > /etc/ssh/sshd_config.d/90-qa-target.conf \
+    && sed -i 's/session\s*required\s*pam_loginuid.so/session optional pam_loginuid.so/g' /etc/pam.d/sshd \
+    && rm -f /etc/ssh/ssh_host_* \
+    && ssh-keygen -A \
+    && systemctl enable ssh.service
+
+# Create non-root passwordless sudo QA user (no /opt/server-ops-agent/node preinstalled)
+RUN useradd -m -s /bin/bash opsqa \
+    && echo 'opsqa ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-opsqa \
+    && chmod 0440 /etc/sudoers.d/90-opsqa \
+    && install -d -o opsqa -g opsqa -m 0700 /home/opsqa/.ssh \
+    && install -d -o root -g root -m 0700 /root/.ssh \
+    && rm -rf /opt/server-ops-agent
+
+EXPOSE 22
+STOPSIGNAL SIGRTMIN+3
+ENTRYPOINT ["/sbin/init"]
