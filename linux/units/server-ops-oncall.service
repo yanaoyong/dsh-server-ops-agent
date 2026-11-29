@@ -1,0 +1,31 @@
+[Unit]
+Description=DSH Server Operations 24h Rule-Bound Oncall Agent
+After=local-fs.target network-online.target server-ops-agent.service
+Wants=server-ops-agent.service
+
+[Service]
+Type=simple
+User=server-ops-oncall
+Group=server-ops-read
+SupplementaryGroups=server-ops-admin
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=SERVER_OPS_RUNTIME=/run/server-ops-agent
+Environment=SERVER_OPS_RULES=/etc/server-ops-agent/rules.yaml
+Environment=SERVER_OPS_LLM_DIR=/etc/server-ops-agent/llm.d
+Environment=SERVER_OPS_NOTIFIERS_DIR=/etc/server-ops-agent/notifiers.d
+ReadWritePaths=/run/server-ops-agent
+ReadOnlyPaths=-/etc/server-ops-agent/llm.d -/etc/server-ops-agent/notifiers.d -/etc/server-ops-agent/rules.yaml -/etc/server-ops-agent/profile.yaml
+InaccessiblePaths=-/etc/server-ops-agent/vaults.d
+UMask=0077
+ExecStart=/opt/server-ops-agent/node/bin/node /opt/server-ops-agent/current/server.js --oncall
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

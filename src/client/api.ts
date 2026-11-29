@@ -1,6 +1,12 @@
 import type {
   ActivityListRequest,
   ActivityListResponse,
+  AgentDecideRequest,
+  AgentDecideResponse,
+  AgentProposalsRequest,
+  AgentProposalsResponse,
+  AgentRunsRequest,
+  AgentRunsResponse,
   BrowseRequest,
   BrowseResponse,
   ConfigReadRequest,
@@ -14,6 +20,7 @@ import type {
   JobStatus,
   LogsTailRequest,
   LogsTailResponse,
+  OncallConfigStatusResponse,
   OverviewResponse,
   ReportDetailResponse,
   ResourceHistoryRequest,
@@ -148,6 +155,10 @@ export interface OpsApiClient {
   readSanitizedConfig(req: ConfigReadRequest, serverId?: string): Promise<ConfigReadResponse>
   controlService(req: ServiceControlRequest, serverId?: string): Promise<JobStatus>
   unlockVault(req: VaultUnlockRequest, serverId?: string): Promise<JobStatus>
+  getAgentRuns(req?: AgentRunsRequest, serverId?: string): Promise<AgentRunsResponse>
+  getAgentProposals(req?: AgentProposalsRequest, serverId?: string): Promise<AgentProposalsResponse>
+  decideAgentProposal(req: AgentDecideRequest, serverId?: string): Promise<AgentDecideResponse>
+  getOncallConfigStatus(serverId?: string): Promise<OncallConfigStatusResponse>
   triggerSnapshotNow(req?: SnapshotNowRequest, serverId?: string): Promise<JobStatus>
   retryVault(req: VaultRetryRequest, serverId?: string): Promise<JobStatus>
   getJobStatus(jobId: string, serverId?: string): Promise<JobStatus>
@@ -394,6 +405,18 @@ export function createHttpOpsApi(endpoint = '/server-operations/api'): OpsApiCli
     },
     unlockVault(req, serverId) {
       return request<JobStatus>('vault.unlock', req as unknown as Record<string, unknown>, serverId)
+    },
+    getAgentRuns(req = {}, serverId) {
+      return request<AgentRunsResponse>('agent.runs', req as unknown as Record<string, unknown>, serverId)
+    },
+    getAgentProposals(req = {}, serverId) {
+      return request<AgentProposalsResponse>('agent.proposals', req as unknown as Record<string, unknown>, serverId)
+    },
+    decideAgentProposal(req, serverId) {
+      return request<AgentDecideResponse>('agent.decide', req as unknown as Record<string, unknown>, serverId)
+    },
+    getOncallConfigStatus(serverId) {
+      return request<OncallConfigStatusResponse>('oncall.config.status', {}, serverId)
     },
     triggerSnapshotNow(req = {}, serverId) {
       return request<JobStatus>('snapshot.now', req as unknown as Record<string, unknown>, serverId)
@@ -649,6 +672,75 @@ export function createFixtureOpsApi(fixture: UiScenarioFixture): OpsApiClient {
         state: 'done',
         createdAt: Math.floor(Date.now() / 1000),
         result: { unlocked: true }
+      }
+    },
+    async getAgentRuns() {
+      return {
+        runs: [],
+        budget: {
+          dayKey: '2026-11-29',
+          runsToday: 0,
+          maxDailyRuns: 30,
+          tokensToday: 0,
+          maxDailyTokens: 200000,
+          exhausted: false
+        },
+        pendingProposals: 0
+      }
+    },
+    async getAgentProposals() {
+      return { proposals: [], pendingCount: 0 }
+    },
+    async decideAgentProposal(req) {
+      return {
+        proposal: {
+          id: req.proposalId,
+          host: serverRecord.host,
+          level: 'L2',
+          action: 'service.control',
+          target: 'nginx.service',
+          params: {},
+          title: 'L2 提案',
+          rationale: 'fixture',
+          status: req.decision === 'approve' ? 'approved' : 'rejected',
+          createdAt: Math.floor(Date.now() / 1000),
+          decidedAt: Math.floor(Date.now() / 1000),
+          decidedBy: 'admin',
+          decisionNote: req.note ?? null,
+          schemaVersion: 1
+        }
+      }
+    },
+    async getOncallConfigStatus() {
+      return {
+        schemaVersion: 1,
+        rulesPath: '/etc/server-ops-agent/rules.yaml',
+        rulesExists: true,
+        rules: {
+          enabled: true,
+          l0: { enabled: true, maxStepsPerRun: 6 },
+          l1: {
+            restorePurgeExpired: false,
+            vaultUnlockStaleAndRetry: { enabled: false, minLockAgeSec: 7200, allowVaults: [] },
+            serviceRestartAllowlisted: { enabled: false, allowUnits: [], allowContainers: [] },
+            backupSnapshotNow: { enabled: false, allowVaults: [] }
+          },
+          guardrails: { cooldownSec: 1800, maxConsecutiveFailures: 2, failureWindowSec: 86400 },
+          budget: { timezone: 'Asia/Shanghai', maxDailyRuns: 30, maxDailyTokens: 200000 },
+          morningReportEnhancement: true
+        },
+        llmConfigured: false,
+        llmModel: null,
+        llmBaseUrl: null,
+        notifierConfigured: false,
+        budget: {
+          dayKey: '2026-11-29',
+          runsToday: 0,
+          maxDailyRuns: 30,
+          tokensToday: 0,
+          maxDailyTokens: 200000,
+          exhausted: false
+        }
       }
     },
     async triggerSnapshotNow() {

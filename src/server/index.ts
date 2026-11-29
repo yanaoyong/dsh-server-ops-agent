@@ -11,11 +11,13 @@ import {
   validateRpcRequest
 } from '../shared/protocol.js'
 import { ServerOpsDaemon } from './daemon.js'
+import { OncallServiceRunner } from './oncall/index.js'
 
 export * from './backup/index.js'
 export * from './daemon.js'
 export * from './jobs.js'
 export * from './ledger.js'
+export * from './oncall/index.js'
 export * from './profile-loader.js'
 export * from './report.js'
 export * from './sampler.js'
@@ -83,9 +85,28 @@ export async function runDaemon(): Promise<void> {
   })
 }
 
+export async function runOncall(): Promise<void> {
+  const runner = new OncallServiceRunner()
+  runner.start()
+
+  const shutdown = () => {
+    runner.stop()
+    process.exit(0)
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+}
+
 export function main(argv: string[] = process.argv.slice(2)): number {
   if (argv.includes('--version') || argv.includes('--check')) {
     process.stdout.write(`${JSON.stringify(getServiceInfo())}\n`)
+    return 0
+  }
+  if (argv.includes('--oncall') || process.env.SERVER_OPS_RUN_ONCALL === '1') {
+    void runOncall().catch((error) => {
+      process.stderr.write(`server-ops-oncall failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
+      process.exit(1)
+    })
     return 0
   }
   if (argv.includes('--serve') || argv.includes('--daemon') || process.env.SERVER_OPS_RUN_DAEMON === '1') {

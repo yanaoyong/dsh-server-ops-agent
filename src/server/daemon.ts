@@ -7,16 +7,26 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import {
   type ActivityListRequest,
+  type AgentDecideRequest,
+  type AgentDecideResponse,
   type AgentObservationsResponse,
+  type AgentProposalsRequest,
+  type AgentProposalsResponse,
+  type AgentRunRecord,
+  type AgentRunsRequest,
+  type AgentRunsResponse,
   type BrowseRequest,
   type ConfigReadRequest,
   type DiffRequest,
   type IncidentDetailRequest,
   type JobListRequest,
+  type JobStatus,
   type JobStatusRequest,
   type LogsTailRequest,
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
+  type OncallBudgetStatus,
+  type OncallConfigStatusResponse,
   PACKAGE_NAME,
   PACKAGE_VERSION,
   PROTOCOL_VERSION,
@@ -42,9 +52,11 @@ import {
   type VaultRetryRequest,
   type VaultUnlockRequest
 } from '../shared/protocol.js'
+import { formatCalendarDayKey } from '../shared/rules.js'
 import { BackupCatalogManager } from './backup/index.js'
 import { JobManager } from './jobs.js'
 import { type HostIdentity, nowSec, ServerLedger } from './ledger.js'
+import { loadRulesFromDisk } from './oncall/runner.js'
 import { type LoadedProfile, loadProfile } from './profile-loader.js'
 import { OpsSampler, type ProbeRunner } from './sampler.js'
 
@@ -53,6 +65,7 @@ export interface DaemonOptions {
   rootStateDir?: string
   runtimeDir?: string
   profilePath?: string
+  rulesPath?: string
   catalogRoot?: string
   jobsDir?: string
   resultsDir?: string
@@ -100,6 +113,7 @@ export class ServerOpsDaemon {
   private readonly readGroupName: string
   private readonly adminGroupName: string
   private readonly restoreRoot: string
+  private readonly rulesPath: string
   private readonly inspectScriptPath?: string
   private readServer: net.Server | null = null
   private adminServer: net.Server | null = null
@@ -139,6 +153,7 @@ export class ServerOpsDaemon {
     const restoreRoot =
       options.restoreRoot ?? process.env.SERVER_OPS_RESTORES ?? path.join(dataRoot, 'restores')
     this.restoreRoot = restoreRoot
+    this.rulesPath = options.rulesPath ?? process.env.SERVER_OPS_RULES ?? '/etc/server-ops-agent/rules.yaml'
     this.inspectScriptPath = options.inspectScriptPath
     const probesDir =
       options.probesDir ?? process.env.SERVER_OPS_PROBES_DIR ?? path.join(rootStateDir, 'probes')
@@ -426,8 +441,17 @@ export class ServerOpsDaemon {
       case 'service-info':
         return this.getServiceInfo()
 
-      case 'overview':
-        return this.sampler.getLatestOverview()
+      case 'overview': {
+        const base = this.sampler.getLatestOverview()
+        const { rules } = loadRulesFromDisk(this.rulesPath)
+        const llmRuns = this.ledger.queryAgentRuns(host, { limit: 1 })
+        const inferredLlmActive = llmRuns.length > 0 && llmRuns[0].mode === 'llm'
+        const oncallSummary = this.ledger.getOncallOverviewSummary(host, rules, inferredLlmActive, this.nowFn())
+        return {
+          ...base,
+          oncallSummary
+        }
+      }
 
       case 'resource-history':
         return this.ledger.queryResourceHistory(
@@ -508,6 +532,67 @@ export class ServerOpsDaemon {
       case 'restore.diff':
         return this.runReadonlyInspect('restore.diff', data as unknown as RestoreDiffRequest)
 
+      case 'agent.runs': {
+        const reqData = data as unknown as AgentRunsRequest
+        const { rules } = loadRulesFromDisk(this.rulesPath)
+        const nowTs = this.nowFn()
+        const dayKey = formatCalendarDayKey(nowTs, rules.budget.timezone)
+        const usage = this.ledger.getDailyBudgetUsage(host, dayKey)
+        const budget: OncallBudgetStatus = {
+          dayKey,
+          runsToday: usage.runs,
+          maxDailyRuns: rules.budget.maxDailyRuns,
+          tokensToday: usage.tokens,
+          maxDailyTokens: rules.budget.maxDailyTokens,
+          exhausted: usage.runs >= rules.budget.maxDailyRuns || usage.tokens >= rules.budget.maxDailyTokens
+        }
+        const runs = this.ledger.queryAgentRuns(host, {
+          limit: reqData.limit,
+          status: reqData.status
+        })
+        const { pendingCount } = this.ledger.queryAgentProposals(host, { status: 'pending', limit: 1 })
+        return {
+          runs,
+          budget,
+          pendingProposals: pendingCount
+        } satisfies AgentRunsResponse
+      }
+
+      case 'agent.proposals': {
+        const reqData = data as unknown as AgentProposalsRequest
+        return this.ledger.queryAgentProposals(host, {
+          status: reqData.status,
+          limit: reqData.limit
+        }) satisfies AgentProposalsResponse
+      }
+
+      case 'oncall.config.status': {
+        const { rules, exists } = loadRulesFromDisk(this.rulesPath)
+        const nowTs = this.nowFn()
+        const dayKey = formatCalendarDayKey(nowTs, rules.budget.timezone)
+        const usage = this.ledger.getDailyBudgetUsage(host, dayKey)
+        const latestRun = this.ledger.queryAgentRuns(host, { limit: 1 })[0]
+        const llmConfigured = Boolean(latestRun && latestRun.mode === 'llm')
+        return {
+          schemaVersion: 1,
+          rulesPath: this.rulesPath,
+          rulesExists: exists,
+          rules: rules as unknown as Record<string, unknown>,
+          llmConfigured,
+          llmModel: null,
+          llmBaseUrl: null,
+          notifierConfigured: false,
+          budget: {
+            dayKey,
+            runsToday: usage.runs,
+            maxDailyRuns: rules.budget.maxDailyRuns,
+            tokensToday: usage.tokens,
+            maxDailyTokens: rules.budget.maxDailyTokens,
+            exhausted: usage.runs >= rules.budget.maxDailyRuns || usage.tokens >= rules.budget.maxDailyTokens
+          }
+        } satisfies OncallConfigStatusResponse
+      }
+
       // Admin verbs (only reachable via admin.sock)
       case 'restore.preview':
         return this.jobManager.createRestorePreview(
@@ -534,6 +619,9 @@ export class ServerOpsDaemon {
       case 'restore.apply':
         return this.jobManager.submitRestoreApply(data as unknown as RestoreApplyRequest, req.requestId)
 
+      case 'restore.purge_expired':
+        return this.jobManager.submitPurgeExpiredRestores(req.requestId)
+
       case 'snapshot.now':
         return this.jobManager.submitSnapshotNow(data as unknown as SnapshotNowRequest, req.requestId)
 
@@ -545,6 +633,119 @@ export class ServerOpsDaemon {
 
       case 'service.control':
         return this.jobManager.submitServiceControl(data as unknown as ServiceControlRequest, req.requestId)
+
+      case 'agent.decide': {
+        const decideReq = data as unknown as AgentDecideRequest
+        const existing = this.ledger.getAgentProposal(host, decideReq.proposalId)
+        if (!existing) {
+          throw new Error(`Proposal not found: ${decideReq.proposalId}`)
+        }
+        if (existing.status !== 'pending') {
+          throw new Error(`Proposal ${decideReq.proposalId} is already ${existing.status}`)
+        }
+
+        let job: JobStatus | undefined
+        if (decideReq.decision === 'approve') {
+          if (existing.action === 'service.control') {
+            job = this.jobManager.submitServiceControl(
+              {
+                targetType: existing.params.targetType === 'container' ? 'container' : 'systemd',
+                target: String(existing.params.target ?? existing.target),
+                operation: existing.params.operation === 'reload' ? 'reload' : 'restart',
+                reason: `L2 approved (${existing.id})`
+              },
+              req.requestId
+            )
+          } else if (existing.action === 'vault.unlock') {
+            job = this.jobManager.submitVaultUnlock(
+              {
+                vaultId: String(existing.params.vaultId ?? existing.target),
+                retryAfterUnlock: Boolean(existing.params.retryAfterUnlock ?? true)
+              },
+              req.requestId
+            )
+          } else if (existing.action === 'snapshot.now') {
+            job = this.jobManager.submitSnapshotNow(
+              {
+                vaultId: typeof existing.params.vaultId === 'string' ? existing.params.vaultId : undefined,
+                label: 'l2-approved'
+              },
+              req.requestId
+            )
+          } else if (existing.action === 'vault.retry') {
+            job = this.jobManager.submitVaultRetry(
+              { vaultId: String(existing.params.vaultId ?? existing.target) },
+              req.requestId
+            )
+          } else if (existing.action === 'restore.purge_expired') {
+            job = this.jobManager.submitPurgeExpiredRestores(req.requestId)
+          }
+        }
+
+        const updated = this.ledger.decideAgentProposal(host, {
+          id: decideReq.proposalId,
+          decision: decideReq.decision,
+          actor: decideReq.actor ?? 'admin',
+          note: decideReq.note,
+          jobId: job?.jobId ?? null,
+          nowTs: this.nowFn()
+        })
+        return {
+          proposal: updated,
+          ...(job ? { job } : {})
+        } satisfies AgentDecideResponse
+      }
+
+      case 'agent.run.record': {
+        const rec = data as unknown as AgentRunRecord
+        return this.ledger.recordAgentRun({
+          id: String(rec.id),
+          host,
+          triggerKind: rec.triggerKind,
+          triggerRef: rec.triggerRef ?? null,
+          status: rec.status,
+          mode: rec.mode,
+          startedAt: Number(rec.startedAt ?? this.nowFn()),
+          finishedAt: rec.finishedAt != null ? Number(rec.finishedAt) : this.nowFn(),
+          stepsUsed: Number(rec.stepsUsed ?? 0),
+          tokensUsed: Number(rec.tokensUsed ?? 0),
+          summary: String(rec.summary ?? ''),
+          evidence: rec.evidence ?? null,
+          dayKey: String(rec.dayKey ?? formatCalendarDayKey(this.nowFn()))
+        })
+      }
+
+      case 'agent.proposal.create': {
+        return this.ledger.createAgentProposal({
+          runId: typeof data.runId === 'string' ? data.runId : null,
+          host,
+          action: String(data.action ?? ''),
+          target: String(data.target ?? ''),
+          params: (data.params && typeof data.params === 'object' ? (data.params as Record<string, unknown>) : {}),
+          title: String(data.title ?? ''),
+          rationale: String(data.rationale ?? ''),
+          createdAt: typeof data.createdAt === 'number' ? data.createdAt : this.nowFn()
+        })
+      }
+
+      case 'agent.cooldown.record': {
+        const mode = data.mode === 'get' ? 'get' : 'record'
+        const act = String(data.action ?? '')
+        const tgt = String(data.target ?? '')
+        if (mode === 'get') {
+          return { cooldown: this.ledger.getActionCooldown(host, act, tgt) }
+        }
+        const { rules } = loadRulesFromDisk(this.rulesPath)
+        const state = this.ledger.recordActionOutcome(
+          host,
+          act,
+          tgt,
+          Boolean(data.ok),
+          typeof data.ts === 'number' ? data.ts : this.nowFn(),
+          rules.guardrails.failureWindowSec
+        )
+        return { cooldown: state }
+      }
     }
   }
 

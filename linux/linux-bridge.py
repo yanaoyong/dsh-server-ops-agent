@@ -29,6 +29,9 @@ READ_VERBS = frozenset((
     'runtime.inspect',
     'config.read',
     'restore.diff',
+    'agent.runs',
+    'agent.proposals',
+    'oncall.config.status',
 ))
 
 ADMIN_VERBS = frozenset((
@@ -37,10 +40,15 @@ ADMIN_VERBS = frozenset((
     'restore.verify',
     'restore.apply.preview',
     'restore.apply',
+    'restore.purge_expired',
     'snapshot.now',
     'vault.retry',
     'vault.unlock',
     'service.control',
+    'agent.decide',
+    'agent.run.record',
+    'agent.proposal.create',
+    'agent.cooldown.record',
 ))
 
 

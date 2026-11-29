@@ -83,7 +83,7 @@ export function OverviewTab({
     }
   )
 
-  const { health, metrics, services, backupSummary, todayReport } = overview
+  const { health, metrics, services, backupSummary, todayReport, oncallSummary } = overview
   const isOffline = Boolean(offlineError || overview.offlineCache || overview.stale)
   const hasActiveAlerts = health.status === 'bad' || health.activeIncidents > 0
   const hasServices =
@@ -301,8 +301,61 @@ export function OverviewTab({
                   <li key={i}>{line}</li>
                 ))}
               </ul>
+              {oncallSummary?.morningAiComment && (
+                <div className="ops-caption ops-mt-sm">
+                  <strong>✨ 07:00 AI 点评：</strong>
+                  {oncallSummary.morningAiComment}
+                </div>
+              )}
             </div>
           )}
+        </section>
+      )}
+
+      {/* 24h Server-Side Oncall AI Summary Strip */}
+      {oncallSummary && (
+        <section className="ops-backup-strip" aria-label="24h 服务端值守摘要">
+          <div className="ops-backup-strip-left">
+            <span
+              className={`ops-dot is-${
+                oncallSummary.pendingProposals > 0
+                  ? 'warn'
+                  : oncallSummary.mode === 'llm'
+                    ? 'ok'
+                    : 'idle'
+              }`}
+            />
+            <div className="ops-backup-strip-info">
+              <div className="ops-backup-strip-title">
+                <strong>24h 服务端值守</strong>
+                <span className={`ops-pill is-${oncallSummary.mode === 'llm' ? 'ok' : 'idle'}`}>
+                  {oncallSummary.mode === 'llm'
+                    ? '规则受控 AI 值守'
+                    : oncallSummary.mode === 'pure_fallback'
+                      ? 'V2 纯函数兜底'
+                      : '已暂停'}
+                </span>
+                <span className="ops-caption ops-tabular">
+                  今日预算 {oncallSummary.budget.runsToday}/{oncallSummary.budget.maxDailyRuns} 次
+                  · 近 24h 值守 {oncallSummary.runsLast24h} 次
+                </span>
+              </div>
+              <div className="ops-caption ops-truncate" title={oncallSummary.lastRunSummary ?? ''}>
+                {oncallSummary.lastRunSummary ??
+                  '服务器独立值守中：未配 API Key 或超额时自动退化回纯函数巡检与 07:00 早报。'}
+              </div>
+            </div>
+          </div>
+          <div className="ops-banner-actions">
+            {oncallSummary.pendingProposals > 0 && (
+              <button type="button" className="ops-btn ops-btn-primary ops-btn-sm" onClick={onGoActivity}>
+                待审批 L2 提案 ({oncallSummary.pendingProposals}) →
+              </button>
+            )}
+            <button type="button" className="ops-btn ops-btn-secondary ops-btn-sm" onClick={onGoActivity}>
+              值守轨迹
+            </button>
+          </div>
         </section>
       )}
 

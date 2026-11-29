@@ -8,12 +8,20 @@ import type {
   ActivityKind,
   ActivityListRequest,
   ActivityListResponse,
+  AgentProposalRecord,
+  AgentProposalStatus,
   AgentRecordResponse,
+  AgentRunMode,
+  AgentRunRecord,
+  AgentRunStatus,
+  AgentRunTriggerKind,
   DirectoryUsageItem,
   HealthState,
   HistoryRange,
   IncidentDetailResponse,
   IncidentSampleEvidence,
+  OncallBudgetStatus,
+  OncallOverviewSummary,
   ReportDetailRequest,
   ReportDetailResponse,
   ResourceHistoryRequest,
@@ -21,6 +29,7 @@ import type {
   ResourceSamplePoint
 } from '../shared/protocol.js'
 import { validateServerId } from '../shared/protocol.js'
+import { type ActionCooldownState, formatCalendarDayKey, type OncallRules } from '../shared/rules.js'
 
 export const COLLECTOR_SIGNAL = '本机采集'
 export const LEGACY_SSH_SIGNAL = 'SSH 连接'
@@ -245,6 +254,58 @@ export class ServerLedger {
         action TEXT NOT NULL,
         job_id TEXT NOT NULL,
         created_at INT NOT NULL
+      );
+
+      -- V3 Phase 2: 24h Oncall Agent runs, L2 approval proposals & action cooldowns
+      CREATE TABLE IF NOT EXISTS agent_runs(
+        id TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL,
+        trigger_ref TEXT,
+        status TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        started_at INT NOT NULL,
+        finished_at INT,
+        steps_used INT NOT NULL DEFAULT 0,
+        tokens_used INT NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL,
+        evidence_json TEXT,
+        day_key TEXT NOT NULL,
+        schema_version INT NOT NULL DEFAULT 1
+      );
+      CREATE INDEX IF NOT EXISTS agent_runs_host_started ON agent_runs(host, started_at DESC);
+      CREATE INDEX IF NOT EXISTS agent_runs_host_day ON agent_runs(host, day_key);
+
+      CREATE TABLE IF NOT EXISTS agent_proposals(
+        id TEXT PRIMARY KEY,
+        run_id TEXT,
+        host TEXT NOT NULL,
+        level TEXT NOT NULL DEFAULT 'L2',
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INT NOT NULL,
+        decided_at INT,
+        decided_by TEXT,
+        decision_note TEXT,
+        job_id TEXT,
+        schema_version INT NOT NULL DEFAULT 1
+      );
+      CREATE INDEX IF NOT EXISTS agent_proposals_host_status ON agent_proposals(host, status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS action_cooldowns(
+        host TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        last_attempt_at INT NOT NULL,
+        last_result TEXT NOT NULL,
+        consecutive_failures INT NOT NULL DEFAULT 0,
+        first_failure_at INT,
+        locked_until INT,
+        PRIMARY KEY(host, action, target)
       );
     `)
 
@@ -1158,6 +1219,11 @@ export class ServerLedger {
       const ik = this.db
         .prepare('DELETE FROM idempotency_keys WHERE created_at < ?')
         .run(cutoff)
+      this.db.prepare('DELETE FROM agent_runs WHERE started_at < ?').run(cutoff)
+      this.db
+        .prepare("DELETE FROM agent_proposals WHERE created_at < ? AND status != 'pending'")
+        .run(cutoff)
+      this.db.prepare('DELETE FROM action_cooldowns WHERE last_attempt_at < ?').run(cutoff)
       return {
         samplesDeleted: Number(s.changes),
         journalMinutesDeleted: Number(jm.changes),
@@ -1166,6 +1232,415 @@ export class ServerLedger {
       }
     }
     return this.db.isTransaction ? run() : this.atomic(run)
+  }
+
+  // -------------------------------------------------------------------------
+  // V3 Phase 2: Oncall Agent Runs, L2 Proposals & Cooldowns
+  // -------------------------------------------------------------------------
+
+  recordAgentRun(input: {
+    id: string
+    host: string
+    triggerKind: AgentRunTriggerKind
+    triggerRef?: string | null
+    status: AgentRunStatus
+    mode: AgentRunMode
+    startedAt: number
+    finishedAt?: number | null
+    stepsUsed: number
+    tokensUsed: number
+    summary: string
+    evidence?: Record<string, unknown> | null
+    dayKey: string
+  }): AgentRunRecord {
+    // Strictly cap summary & structured evidence so raw large logs never bloat SQLite WAL
+    const safeSummary = String(input.summary ?? '').slice(0, 2000)
+    let safeEvidenceJson: string | null = null
+    if (input.evidence && typeof input.evidence === 'object') {
+      const encoded = JSON.stringify(input.evidence)
+      safeEvidenceJson =
+        encoded.length <= 8192 ? encoded : JSON.stringify({ truncated: true, bytes: encoded.length })
+    }
+    const work = () => {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO agent_runs(
+            id, host, trigger_kind, trigger_ref, status, mode, started_at, finished_at,
+            steps_used, tokens_used, summary, evidence_json, day_key, schema_version
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          input.id,
+          input.host,
+          input.triggerKind,
+          input.triggerRef ?? null,
+          input.status,
+          input.mode,
+          input.startedAt,
+          input.finishedAt ?? null,
+          Math.max(0, Math.trunc(input.stepsUsed)),
+          Math.max(0, Math.trunc(input.tokensUsed)),
+          safeSummary,
+          safeEvidenceJson,
+          input.dayKey
+        )
+    }
+    if (this.db.isTransaction) work()
+    else this.atomic(work)
+
+    return {
+      id: input.id,
+      host: input.host,
+      triggerKind: input.triggerKind,
+      triggerRef: input.triggerRef ?? null,
+      status: input.status,
+      mode: input.mode,
+      startedAt: input.startedAt,
+      finishedAt: input.finishedAt ?? null,
+      stepsUsed: Math.max(0, Math.trunc(input.stepsUsed)),
+      tokensUsed: Math.max(0, Math.trunc(input.tokensUsed)),
+      summary: safeSummary,
+      evidence: safeEvidenceJson ? (JSON.parse(safeEvidenceJson) as Record<string, unknown>) : null,
+      dayKey: input.dayKey,
+      schemaVersion: 1
+    }
+  }
+
+  queryAgentRuns(
+    host: string,
+    options: { limit?: number; status?: AgentRunStatus | 'all' } = {}
+  ): AgentRunRecord[] {
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const rows =
+      options.status && options.status !== 'all'
+        ? (this.db
+            .prepare(
+              `SELECT * FROM agent_runs WHERE host=? AND status=? ORDER BY started_at DESC, id DESC LIMIT ?`
+            )
+            .all(host, options.status, limit) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(`SELECT * FROM agent_runs WHERE host=? ORDER BY started_at DESC, id DESC LIMIT ?`)
+            .all(host, limit) as Array<Record<string, unknown>>)
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      host: String(r.host),
+      triggerKind: String(r.trigger_kind) as AgentRunTriggerKind,
+      triggerRef: r.trigger_ref ? String(r.trigger_ref) : null,
+      status: String(r.status) as AgentRunStatus,
+      mode: String(r.mode) as AgentRunMode,
+      startedAt: Number(r.started_at),
+      finishedAt: r.finished_at != null ? Number(r.finished_at) : null,
+      stepsUsed: Number(r.steps_used ?? 0),
+      tokensUsed: Number(r.tokens_used ?? 0),
+      summary: String(r.summary ?? ''),
+      evidence:
+        typeof r.evidence_json === 'string' && r.evidence_json
+          ? (JSON.parse(r.evidence_json) as Record<string, unknown>)
+          : null,
+      dayKey: String(r.day_key),
+      schemaVersion: 1
+    }))
+  }
+
+  getDailyBudgetUsage(host: string, dayKey: string): { runs: number; tokens: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS runs, COALESCE(SUM(tokens_used), 0) AS tokens
+         FROM agent_runs
+         WHERE host=? AND day_key=? AND mode='llm'`
+      )
+      .get(host, dayKey) as { runs: number; tokens: number } | undefined
+    return {
+      runs: Number(row?.runs ?? 0),
+      tokens: Number(row?.tokens ?? 0)
+    }
+  }
+
+  createAgentProposal(input: {
+    id?: string
+    runId?: string | null
+    host: string
+    action: string
+    target: string
+    params: Record<string, unknown>
+    title: string
+    rationale: string
+    createdAt?: number
+  }): AgentProposalRecord {
+    const id = input.id ?? `prop-${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const createdAt = input.createdAt ?? nowSec()
+    const safeTitle = String(input.title ?? '').slice(0, 200)
+    const safeRationale = String(input.rationale ?? '').slice(0, 2000)
+    const paramsJson = JSON.stringify(input.params ?? {}).slice(0, 8192)
+
+    const work = () => {
+      this.db
+        .prepare(
+          `INSERT INTO agent_proposals(
+            id, run_id, host, level, action, target, params_json, title, rationale, status, created_at, schema_version
+          ) VALUES(?, ?, ?, 'L2', ?, ?, ?, ?, ?, 'pending', ?, 1)`
+        )
+        .run(
+          id,
+          input.runId ?? null,
+          input.host,
+          input.action,
+          input.target,
+          paramsJson,
+          safeTitle,
+          safeRationale,
+          createdAt
+        )
+      this.audit(
+        null,
+        'oncall',
+        'L2提案',
+        { proposalId: id, action: input.action, target: input.target },
+        createdAt
+      )
+    }
+    if (this.db.isTransaction) work()
+    else this.atomic(work)
+
+    return {
+      id,
+      runId: input.runId ?? null,
+      host: input.host,
+      level: 'L2',
+      action: input.action,
+      target: input.target,
+      params: JSON.parse(paramsJson) as Record<string, unknown>,
+      title: safeTitle,
+      rationale: safeRationale,
+      status: 'pending',
+      createdAt,
+      decidedAt: null,
+      decidedBy: null,
+      decisionNote: null,
+      jobId: null,
+      schemaVersion: 1
+    }
+  }
+
+  queryAgentProposals(
+    host: string,
+    options: { status?: AgentProposalStatus | 'all'; limit?: number } = {}
+  ): { proposals: AgentProposalRecord[]; pendingCount: number } {
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const rows =
+      options.status && options.status !== 'all'
+        ? (this.db
+            .prepare(
+              `SELECT * FROM agent_proposals WHERE host=? AND status=? ORDER BY created_at DESC, id DESC LIMIT ?`
+            )
+            .all(host, options.status, limit) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(`SELECT * FROM agent_proposals WHERE host=? ORDER BY created_at DESC, id DESC LIMIT ?`)
+            .all(host, limit) as Array<Record<string, unknown>>)
+
+    const pendingRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM agent_proposals WHERE host=? AND status='pending'`)
+      .get(host) as { cnt: number } | undefined
+
+    return {
+      proposals: rows.map(mapProposalRow),
+      pendingCount: Number(pendingRow?.cnt ?? 0)
+    }
+  }
+
+  getAgentProposal(host: string, id: string): AgentProposalRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM agent_proposals WHERE host=? AND id=?')
+      .get(host, id) as Record<string, unknown> | undefined
+    return row ? mapProposalRow(row) : null
+  }
+
+  decideAgentProposal(
+    host: string,
+    input: {
+      id: string
+      decision: 'approve' | 'reject'
+      actor?: string
+      note?: string
+      jobId?: string | null
+      nowTs?: number
+    }
+  ): AgentProposalRecord {
+    const now = input.nowTs ?? nowSec()
+    const actor = (input.actor ?? 'admin').slice(0, 64)
+    const note = input.note ? input.note.slice(0, 500) : null
+    const nextStatus: AgentProposalStatus = input.decision === 'approve' ? 'approved' : 'rejected'
+
+    const work = (): AgentProposalRecord => {
+      const existing = this.getAgentProposal(host, input.id)
+      if (!existing) {
+        throw new Error(`Proposal not found: ${input.id}`)
+      }
+      if (existing.status !== 'pending') {
+        throw new Error(`Proposal ${input.id} is already ${existing.status}`)
+      }
+      this.db
+        .prepare(
+          `UPDATE agent_proposals
+           SET status=?, decided_at=?, decided_by=?, decision_note=?, job_id=?
+           WHERE host=? AND id=?`
+        )
+        .run(nextStatus, now, actor, note, input.jobId ?? null, host, input.id)
+      this.audit(
+        null,
+        actor,
+        input.decision === 'approve' ? 'L2批准' : 'L2驳回',
+        {
+          proposalId: input.id,
+          action: existing.action,
+          target: existing.target,
+          jobId: input.jobId ?? null,
+          note
+        },
+        now
+      )
+      return {
+        ...existing,
+        status: nextStatus,
+        decidedAt: now,
+        decidedBy: actor,
+        decisionNote: note,
+        jobId: input.jobId ?? null
+      }
+    }
+
+    return this.db.isTransaction ? work() : this.atomic(work)
+  }
+
+  getActionCooldown(host: string, action: string, target: string): ActionCooldownState | null {
+    const row = this.db
+      .prepare('SELECT * FROM action_cooldowns WHERE host=? AND action=? AND target=?')
+      .get(host, action, target) as Record<string, unknown> | undefined
+    if (!row) return null
+    return {
+      lastAttemptAt: Number(row.last_attempt_at),
+      lastResult: row.last_result === 'ok' ? 'ok' : 'failed',
+      consecutiveFailures: Number(row.consecutive_failures ?? 0),
+      firstFailureAt: row.first_failure_at != null ? Number(row.first_failure_at) : null,
+      lockedUntil: row.locked_until != null ? Number(row.locked_until) : null
+    }
+  }
+
+  recordActionOutcome(
+    host: string,
+    action: string,
+    target: string,
+    ok: boolean,
+    nowTs = nowSec(),
+    failureWindowSec = 86400
+  ): ActionCooldownState {
+    const work = (): ActionCooldownState => {
+      const prev = this.getActionCooldown(host, action, target)
+      let nextFails = 0
+      let firstFail: number | null = null
+      if (!ok) {
+        const withinWindow =
+          prev !== null && prev.firstFailureAt !== null && nowTs - prev.firstFailureAt <= failureWindowSec
+        nextFails = withinWindow ? prev.consecutiveFailures + 1 : 1
+        firstFail = withinWindow ? prev.firstFailureAt : nowTs
+      }
+      this.db
+        .prepare(
+          `INSERT INTO action_cooldowns(host, action, target, last_attempt_at, last_result, consecutive_failures, first_failure_at, locked_until)
+           VALUES(?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT(host, action, target) DO UPDATE SET
+             last_attempt_at=excluded.last_attempt_at,
+             last_result=excluded.last_result,
+             consecutive_failures=excluded.consecutive_failures,
+             first_failure_at=excluded.first_failure_at`
+        )
+        .run(host, action, target, nowTs, ok ? 'ok' : 'failed', nextFails, firstFail)
+      return {
+        lastAttemptAt: nowTs,
+        lastResult: ok ? 'ok' : 'failed',
+        consecutiveFailures: nextFails,
+        firstFailureAt: firstFail,
+        lockedUntil: null
+      }
+    }
+    return this.db.isTransaction ? work() : this.atomic(work)
+  }
+
+  getOncallOverviewSummary(
+    host: string,
+    rules: OncallRules,
+    llmConfigured: boolean,
+    nowTs = nowSec()
+  ): OncallOverviewSummary {
+    const dayKey = formatCalendarDayKey(nowTs, rules.budget.timezone)
+    const usage = this.getDailyBudgetUsage(host, dayKey)
+    const budget: OncallBudgetStatus = {
+      dayKey,
+      runsToday: usage.runs,
+      maxDailyRuns: rules.budget.maxDailyRuns,
+      tokensToday: usage.tokens,
+      maxDailyTokens: rules.budget.maxDailyTokens,
+      exhausted: usage.runs >= rules.budget.maxDailyRuns || usage.tokens >= rules.budget.maxDailyTokens
+    }
+
+    const since24h = nowTs - 86400
+    const cntRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM agent_runs WHERE host=? AND started_at>=?')
+      .get(host, since24h) as { cnt: number } | undefined
+    const latestRun = this.queryAgentRuns(host, { limit: 1 })[0]
+    const morningRow = this.db
+      .prepare(
+        `SELECT summary FROM agent_runs
+         WHERE host=? AND trigger_kind='daily_report' AND started_at>=?
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(host, since24h) as { summary: string } | undefined
+    const { pendingCount } = this.queryAgentProposals(host, { status: 'pending', limit: 1 })
+
+    const mode: OncallOverviewSummary['mode'] = !rules.enabled
+      ? 'disabled'
+      : llmConfigured && !budget.exhausted
+        ? 'llm'
+        : 'pure_fallback'
+
+    return {
+      enabled: rules.enabled,
+      mode,
+      pendingProposals: pendingCount,
+      runsLast24h: Number(cntRow?.cnt ?? 0),
+      lastRunAt: latestRun?.startedAt ?? null,
+      ...(latestRun?.summary ? { lastRunSummary: latestRun.summary } : {}),
+      ...(morningRow?.summary ? { morningAiComment: morningRow.summary } : {}),
+      budget
+    }
+  }
+}
+
+function mapProposalRow(r: Record<string, unknown>): AgentProposalRecord {
+  let params: Record<string, unknown> = {}
+  try {
+    params = typeof r.params_json === 'string' ? (JSON.parse(r.params_json) as Record<string, unknown>) : {}
+  } catch {
+    params = {}
+  }
+  return {
+    id: String(r.id),
+    runId: r.run_id ? String(r.run_id) : null,
+    host: String(r.host),
+    level: 'L2',
+    action: String(r.action),
+    target: String(r.target),
+    params,
+    title: String(r.title ?? ''),
+    rationale: String(r.rationale ?? ''),
+    status: String(r.status ?? 'pending') as AgentProposalStatus,
+    createdAt: Number(r.created_at),
+    decidedAt: r.decided_at != null ? Number(r.decided_at) : null,
+    decidedBy: r.decided_by ? String(r.decided_by) : null,
+    decisionNote: r.decision_note ? String(r.decision_note) : null,
+    jobId: r.job_id ? String(r.job_id) : null,
+    schemaVersion: 1
   }
 }
 

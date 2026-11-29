@@ -1,0 +1,35 @@
+# DSH Server Operations Agent V3 - 24h Oncall Rules (root:root 0644, LLM read-only)
+# Safe-by-Default: L0 read-only evidence is enabled; all L1 auto-remediations are OFF by default.
+# Never put API keys, passwords, webhook URLs, or shell commands in this file.
+schemaVersion: 1
+enabled: true
+
+l0:
+  enabled: true
+  maxStepsPerRun: 6
+
+l1:
+  restorePurgeExpired: false
+  vaultUnlockStaleAndRetry:
+    enabled: false
+    minLockAgeSec: 7200
+    allowVaults: []
+  serviceRestartAllowlisted:
+    enabled: false
+    allowUnits: []
+    allowContainers: []
+  backupSnapshotNow:
+    enabled: false
+    allowVaults: []
+
+guardrails:
+  cooldownSec: 1800
+  maxConsecutiveFailures: 2
+  failureWindowSec: 86400
+
+budget:
+  timezone: Asia/Shanghai
+  maxDailyRuns: 30
+  maxDailyTokens: 200000
+
+morningReportEnhancement: true

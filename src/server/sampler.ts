@@ -305,7 +305,8 @@ export class OpsSampler {
       'workspace',
       'admin-jobs',
       'readonly-inspect',
-      'restore-apply'
+      'restore-apply',
+      'oncall-24h'
     ])
     if (this.profile.containers.length > 0) caps.add('containers')
     if (this.profile.httpProbes.length > 0) caps.add('probes')

@@ -29,7 +29,10 @@ export const READ_VERBS = [
   'logs.tail',
   'runtime.inspect',
   'config.read',
-  'restore.diff'
+  'restore.diff',
+  'agent.runs',
+  'agent.proposals',
+  'oncall.config.status'
 ] as const
 
 export const ADMIN_VERBS = [
@@ -38,10 +41,15 @@ export const ADMIN_VERBS = [
   'restore.verify',
   'restore.apply.preview',
   'restore.apply',
+  'restore.purge_expired',
   'snapshot.now',
   'vault.retry',
   'vault.unlock',
-  'service.control'
+  'service.control',
+  'agent.decide',
+  'agent.run.record',
+  'agent.proposal.create',
+  'agent.cooldown.record'
 ] as const
 
 export type ReadVerb = (typeof READ_VERBS)[number]
@@ -62,7 +70,8 @@ export const CAPABILITIES = [
   'backup-duplicity-legacy',
   'admin-jobs',
   'readonly-inspect',
-  'restore-apply'
+  'restore-apply',
+  'oncall-24h'
 ] as const
 
 export type Capability = (typeof CAPABILITIES)[number]
@@ -305,6 +314,7 @@ export interface OverviewResponse {
     externalProbes: ExternalProbeStatus[]
   }
   backupSummary: BackupOverviewSummary
+  oncallSummary?: OncallOverviewSummary
   capabilities: Capability[]
 }
 
@@ -880,6 +890,116 @@ export interface VaultUnlockRequest {
 }
 
 // ---------------------------------------------------------------------------
+// V3 Phase 2: 24h Server-Side Oncall Agent, Runs, L2 Proposals & Budget
+// ---------------------------------------------------------------------------
+
+export type AgentRunTriggerKind = 'incident' | 'job_failed' | 'daily_report' | 'trend_precursor' | 'manual'
+export type AgentRunStatus = 'completed' | 'degraded' | 'budget_exhausted' | 'failed'
+export type AgentRunMode = 'llm' | 'pure_fallback'
+export type AgentProposalStatus = 'pending' | 'approved' | 'rejected' | 'executed' | 'failed' | 'expired'
+
+export interface AgentRunRecord {
+  id: string
+  host: string
+  triggerKind: AgentRunTriggerKind
+  triggerRef?: string | null
+  status: AgentRunStatus
+  mode: AgentRunMode
+  startedAt: number
+  finishedAt?: number | null
+  stepsUsed: number
+  tokensUsed: number
+  summary: string
+  evidence?: Record<string, unknown> | null
+  dayKey: string
+  schemaVersion: 1
+}
+
+export interface AgentProposalRecord {
+  id: string
+  runId?: string | null
+  host: string
+  level: 'L2'
+  action: string
+  target: string
+  params: Record<string, unknown>
+  title: string
+  rationale: string
+  status: AgentProposalStatus
+  createdAt: number
+  decidedAt?: number | null
+  decidedBy?: string | null
+  decisionNote?: string | null
+  jobId?: string | null
+  schemaVersion: 1
+}
+
+export interface OncallBudgetStatus {
+  dayKey: string
+  runsToday: number
+  maxDailyRuns: number
+  tokensToday: number
+  maxDailyTokens: number
+  exhausted: boolean
+}
+
+export interface OncallOverviewSummary {
+  enabled: boolean
+  mode: 'llm' | 'pure_fallback' | 'disabled'
+  pendingProposals: number
+  runsLast24h: number
+  lastRunAt: number | null
+  lastRunSummary?: string
+  morningAiComment?: string
+  budget: OncallBudgetStatus
+}
+
+export interface AgentRunsRequest {
+  limit?: number
+  status?: AgentRunStatus | 'all'
+}
+
+export interface AgentRunsResponse {
+  runs: AgentRunRecord[]
+  budget: OncallBudgetStatus
+  pendingProposals: number
+}
+
+export interface AgentProposalsRequest {
+  status?: AgentProposalStatus | 'all'
+  limit?: number
+}
+
+export interface AgentProposalsResponse {
+  proposals: AgentProposalRecord[]
+  pendingCount: number
+}
+
+export interface AgentDecideRequest {
+  proposalId: string
+  decision: 'approve' | 'reject'
+  note?: string
+  actor?: string
+}
+
+export interface AgentDecideResponse {
+  proposal: AgentProposalRecord
+  job?: JobStatus
+}
+
+export interface OncallConfigStatusResponse {
+  schemaVersion: 1
+  rulesPath: string
+  rulesExists: boolean
+  rules: Record<string, unknown>
+  llmConfigured: boolean
+  llmModel?: string | null
+  llmBaseUrl?: string | null
+  notifierConfigured: boolean
+  budget: OncallBudgetStatus
+}
+
+// ---------------------------------------------------------------------------
 // Deploy Tools Contract (P1 / P4)
 // ---------------------------------------------------------------------------
 
@@ -1236,6 +1356,15 @@ function validateVerbPayload(action: RpcVerb, data: Record<string, unknown>): vo
       else validateContainerName(data.target)
       if (data.operation !== 'restart' && data.operation !== 'reload') {
         throw new Error('service.control operation must be "restart" or "reload"')
+      }
+      break
+    }
+    case 'agent.decide': {
+      if (typeof data.proposalId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{3,63}$/.test(data.proposalId)) {
+        throw new Error('agent.decide requires a valid proposalId')
+      }
+      if (data.decision !== 'approve' && data.decision !== 'reject') {
+        throw new Error('agent.decide decision must be "approve" or "reject"')
       }
       break
     }

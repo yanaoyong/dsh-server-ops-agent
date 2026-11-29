@@ -51,7 +51,10 @@ describe('protocol constants and verb routing', () => {
       'logs.tail',
       'runtime.inspect',
       'config.read',
-      'restore.diff'
+      'restore.diff',
+      'agent.runs',
+      'agent.proposals',
+      'oncall.config.status'
     ])
     expect(ADMIN_VERBS).toEqual([
       'restore.preview',
@@ -59,10 +62,15 @@ describe('protocol constants and verb routing', () => {
       'restore.verify',
       'restore.apply.preview',
       'restore.apply',
+      'restore.purge_expired',
       'snapshot.now',
       'vault.retry',
       'vault.unlock',
-      'service.control'
+      'service.control',
+      'agent.decide',
+      'agent.run.record',
+      'agent.proposal.create',
+      'agent.cooldown.record'
     ])
 
     const readSet = new Set<string>(READ_VERBS)

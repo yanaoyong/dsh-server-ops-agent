@@ -156,6 +156,22 @@ const TOOL_MANIFEST: Record<string, ToolManifestEntry> = {
       reason: 'gate-a1 check'
     })
   },
+  read_oncall_status: {
+    writes: false,
+    requiresConfirmation: false,
+    sampleArgs: () => ({ limit: 10 })
+  },
+  decide_oncall_proposal: {
+    writes: true,
+    requiresConfirmation: true,
+    acceptLabel: '确认批准',
+    rejectLabel: '取消操作',
+    sampleArgs: () => ({
+      proposalId: 'prop-gate-0001',
+      decision: 'approve',
+      note: 'gate-a1 approval'
+    })
+  },
   read_backup_status: {
     writes: false,
     requiresConfirmation: false,
@@ -275,11 +291,50 @@ function createGateBridge(): {
         action === 'restore' ||
         action === 'restore.apply' ||
         action === 'service.control' ||
+        action === 'agent.decide' ||
         action === 'snapshot.now' ||
         action === 'vault.retry' ||
         action === 'vault.unlock'
       ) {
         writeCalls.push({ op: action, payload: data })
+      }
+      if (action === 'agent.runs') {
+        return {
+          runs: [],
+          budget: { dayKey: '2026-11-29', runsToday: 0, maxDailyRuns: 30, tokensToday: 0, maxDailyTokens: 200000, exhausted: false },
+          pendingProposals: 0
+        } as T
+      }
+      if (action === 'agent.proposals') {
+        return { proposals: [], pendingCount: 0 } as T
+      }
+      if (action === 'oncall.config.status') {
+        return {
+          schemaVersion: 1,
+          rulesPath: '/etc/server-ops-agent/rules.yaml',
+          rulesExists: true,
+          rules: {},
+          llmConfigured: false,
+          notifierConfigured: false,
+          budget: { dayKey: '2026-11-29', runsToday: 0, maxDailyRuns: 30, tokensToday: 0, maxDailyTokens: 200000, exhausted: false }
+        } as T
+      }
+      if (action === 'agent.decide') {
+        return {
+          proposal: {
+            id: String(data.proposalId),
+            host: 'srv-gate-01',
+            level: 'L2',
+            action: 'service.control',
+            target: 'nginx.service',
+            params: {},
+            title: 'L2',
+            rationale: 'gate',
+            status: data.decision === 'approve' ? 'approved' : 'rejected',
+            createdAt: 1764374400,
+            schemaVersion: 1
+          }
+        } as T
       }
       if (action === 'logs.tail') {
         return {

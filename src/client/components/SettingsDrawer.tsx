@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import type { OncallConfigStatusResponse } from '../../shared/protocol.js'
 import { useApi } from '../hooks.js'
 import type {
   AgentModelsResponse,
@@ -45,6 +46,10 @@ export function SettingsDrawer({
   const [modelDraft, setModelDraft] = useState<ModelSelection>({ provider: '', model: '' })
   const [modelSaving, setModelSaving] = useState(false)
 
+  // 24h Server Oncall Rules & Budget status (read-only snapshot; keys live strictly in /etc/server-ops-agent/llm.d/)
+  const [oncallCfg, setOncallCfg] = useState<OncallConfigStatusResponse | null>(null)
+  const [copiedOncallGuide, setCopiedOncallGuide] = useState(false)
+
   useEffect(() => {
     if (!open) return
     let active = true
@@ -58,10 +63,23 @@ export function SettingsDrawer({
       .catch(() => {
         // Non-blocking when offline or in static preview
       })
+    if (activeServerId) {
+      api
+        .getOncallConfigStatus(activeServerId)
+        .then((res) => {
+          if (!active) return
+          setOncallCfg(res)
+        })
+        .catch(() => {
+          if (active) setOncallCfg(null)
+        })
+    } else {
+      setOncallCfg(null)
+    }
     return () => {
       active = false
     }
-  }, [open, api])
+  }, [open, api, activeServerId])
 
   if (!open) return null
 
@@ -377,6 +395,68 @@ export function SettingsDrawer({
                 {modelSaving ? '保存中…' : '保存模型偏好'}
               </button>
             </div>
+          </section>
+
+          <section className="ops-drawer-section">
+            <h3>24h 服务端值守规则与预算（V3）</h3>
+            <p className="ops-muted">
+              值守模型 API Key 仅隔离存放于目标服务器 <code className="ops-mono">/etc/server-ops-agent/llm.d/oncall.json</code>（0600），规则文件 <code className="ops-mono">rules.yaml</code>（root:root 0644）出厂默认仅开 L0 只读取证。
+            </p>
+            {oncallCfg ? (
+              <div className="ops-server-list">
+                <div className="ops-server-item">
+                  <div className="ops-server-meta">
+                    <strong className="ops-truncate">运行姿态与预算</strong>
+                    <span className="ops-caption ops-tabular ops-truncate">
+                      当日 {oncallCfg.budget.runsToday}/{oncallCfg.budget.maxDailyRuns} 次 · {oncallCfg.budget.tokensToday}/{oncallCfg.budget.maxDailyTokens} tokens
+                    </span>
+                  </div>
+                  <span className={`ops-pill is-${oncallCfg.llmConfigured ? 'ok' : 'idle'}`}>
+                    {oncallCfg.llmConfigured ? 'AI 值守已激活' : '纯函数兜底'}
+                  </span>
+                </div>
+                <div className="ops-server-item">
+                  <div className="ops-server-meta">
+                    <strong className="ops-truncate">L1 自动动作出厂开关（Safe-by-Default）</strong>
+                    <span className="ops-caption ops-truncate">
+                      {(() => {
+                        const l1 = (oncallCfg.rules?.l1 ?? {}) as Record<string, any>
+                        const enabledList = [
+                          l1.restorePurgeExpired ? '过期隔离清理' : null,
+                          l1.vaultUnlockStaleAndRetry?.enabled ? '陈旧锁解锁重试' : null,
+                          l1.serviceRestartAllowlisted?.enabled ? '白名单服务重启' : null,
+                          l1.backupSnapshotNow?.enabled ? '前兆补打快照' : null
+                        ].filter(Boolean)
+                        return enabledList.length > 0
+                          ? `已开启：${enabledList.join('、')}`
+                          : '全部关闭（仅 L0 取证，所有变更自动升 L2 人工审批）'
+                      })()}
+                    </span>
+                  </div>
+                  <span className="ops-pill is-info">只读</span>
+                </div>
+              </div>
+            ) : (
+              <p className="ops-caption">连接支持 V3 的服务器后自动显示当前规则与预算状态。</p>
+            )}
+            <button
+              type="button"
+              className="ops-btn ops-btn-ghost ops-btn-xs ops-mt-sm"
+              onClick={() => {
+                const snippet = [
+                  'sudo install -o server-ops-oncall -g server-ops-oncall -m 0600 /dev/stdin /etc/server-ops-agent/llm.d/oncall.json <<\'EOF\'',
+                  '{"baseUrl":"https://api.deepseek.com/v1","model":"deepseek-chat","apiKey":"<YOUR_API_KEY>"}',
+                  'EOF',
+                  'sudo systemctl restart server-ops-oncall.service'
+                ].join('\n')
+                void navigator.clipboard?.writeText(snippet).then(() => {
+                  setCopiedOncallGuide(true)
+                  setTimeout(() => setCopiedOncallGuide(false), 2000)
+                })
+              }}
+            >
+              {copiedOncallGuide ? '已复制服务端 llm.d 配置命令' : '复制服务端 llm.d 配置命令'}
+            </button>
           </section>
         </div>
       </aside>

@@ -7,13 +7,14 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 unit=server-ops-agent.service
+oncall_unit=server-ops-oncall.service
 jobs_path_unit=server-ops-jobs.path
 jobs_svc_unit=server-ops-jobs.service
 export_timer_unit=server-ops-catalog-export.timer
 export_svc_unit=server-ops-catalog-export.service
 probe_timer_unit=server-ops-container-probe.timer
 probe_svc_unit=server-ops-container-probe.service
-all_units="$unit $jobs_path_unit $jobs_svc_unit $export_timer_unit $export_svc_unit $probe_timer_unit $probe_svc_unit"
+all_units="$unit $oncall_unit $jobs_path_unit $jobs_svc_unit $export_timer_unit $export_svc_unit $probe_timer_unit $probe_svc_unit"
 
 systemd_dir=/etc/systemd/system
 entry=/usr/local/bin/dsh-server-ops
@@ -22,6 +23,7 @@ state_dir=/var/lib/server-ops-agent
 root_state_dir=/var/lib/server-ops-agent-root
 etc_dir=/etc/server-ops-agent
 profile_path=$etc_dir/profile.yaml
+rules_path=$etc_dir/rules.yaml
 
 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -33,11 +35,11 @@ flock -x 9
 action="${1:-}"
 case "$action" in
   start)
-    systemctl enable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
+    systemctl enable --now "$unit" "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
     exit 0
     ;;
   stop)
-    systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
+    systemctl disable --now "$unit" "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
     exit 0
     ;;
   install|upgrade|rollback|uninstall)
@@ -49,7 +51,7 @@ case "$action" in
 esac
 
 if [ "$action" = uninstall ]; then
-  systemctl disable --now "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
+  systemctl disable --now "$unit" "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   systemctl stop "$jobs_svc_unit" "$export_svc_unit" "$probe_svc_unit" 2>/dev/null || true
   for u in $all_units; do
     rm -f "$systemd_dir/$u"
@@ -158,7 +160,7 @@ if [ "$action" = rollback ]; then
   done
   systemctl daemon-reload
   systemctl restart "$unit"
-  systemctl restart "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" || true
+  systemctl restart "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   prev_ver=$(version_of "$prev")
   if ready "$prev_ver"; then
     echo "Rolled back server-ops-agent to $prev_ver ($prev)"
@@ -174,7 +176,7 @@ if [ "$action" = upgrade ] && [ -z "$old" ]; then
   exit 1
 fi
 
-# Create groups and least-privilege service user (privilege tri-partition; NEVER grant docker group)
+# Create groups and least-privilege service users (privilege tri-partition; NEVER grant docker group)
 getent group server-ops-read >/dev/null || groupadd --system server-ops-read
 getent group server-ops-admin >/dev/null || groupadd --system server-ops-admin
 id server-ops >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir "$state_dir" --shell /usr/sbin/nologin server-ops
@@ -182,14 +184,22 @@ usermod -a -G server-ops-admin server-ops
 if getent group systemd-journal >/dev/null; then
   usermod -a -G systemd-journal server-ops
 fi
+# V3: dedicated low-privilege 24h oncall user physically isolated from vaults.d/ and docker
+id server-ops-oncall >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir /nonexistent --shell /usr/sbin/nologin server-ops-oncall
+usermod -a -G server-ops-admin server-ops-oncall
 # B1 remediation: explicitly revoke docker group membership if previously granted
 if getent group docker >/dev/null && id -nG server-ops 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
   gpasswd -d server-ops docker >/dev/null 2>&1 || true
+fi
+if getent group docker >/dev/null && id -nG server-ops-oncall 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  gpasswd -d server-ops-oncall docker >/dev/null 2>&1 || true
 fi
 
 # Provision directory permissions (root-written dirs live strictly under root-owned parent)
 install -d -o root -g root -m 0755 "$etc_dir"
 install -d -o root -g root -m 0700 "$etc_dir/vaults.d"
+install -d -o server-ops-oncall -g server-ops-oncall -m 0700 "$etc_dir/llm.d"
+install -d -o server-ops-oncall -g server-ops-oncall -m 0700 "$etc_dir/notifiers.d"
 install -d -o server-ops -g server-ops-read -m 0750 "$state_dir"
 install -d -o server-ops -g server-ops-read -m 0700 "$state_dir/jobs"
 
@@ -425,9 +435,9 @@ if systemctl is-active --quiet "$unit"; then was_active=true; fi
 if systemctl is-enabled --quiet "$unit" 2>/dev/null; then was_enabled=true; fi
 
 rollback_tx() {
-  systemctl stop "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
+  systemctl stop "$unit" "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   if "$enable_attempted"; then
-    systemctl disable "$unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
+    systemctl disable "$unit" "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit" 2>/dev/null || true
   fi
   if [ -n "$old" ]; then
     switch_symlink "$old" "$base/current" || return 1
@@ -490,9 +500,9 @@ for u in $all_units; do
 done
 
 # Pin resolved absolute Node 22 path and off-root dataDir inside installed systemd units (never inject docker group)
-python3 - "$release/units/$unit" "$release/units/$export_svc_unit" "$release/units/$jobs_svc_unit" "$node_bin" "$data_dir" "$root_state_dir" <<'PY'
+python3 - "$release/units/$unit" "$release/units/$oncall_unit" "$release/units/$export_svc_unit" "$release/units/$jobs_svc_unit" "$node_bin" "$data_dir" "$root_state_dir" <<'PY'
 import sys
-agent_unit, export_unit, jobs_unit, node_bin, data_dir, root_state_dir = sys.argv[1:7]
+agent_unit, oncall_unit, export_unit, jobs_unit, node_bin, data_dir, root_state_dir = sys.argv[1:8]
 
 text = open(agent_unit, 'r', encoding='utf-8').read()
 text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
@@ -511,6 +521,11 @@ if data_dir and data_dir != root_state_dir:
     )
 with open(agent_unit, 'w', encoding='utf-8') as fh:
     fh.write(text)
+
+oncall_text = open(oncall_unit, 'r', encoding='utf-8').read()
+oncall_text = oncall_text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
+with open(oncall_unit, 'w', encoding='utf-8') as fh:
+    fh.write(oncall_text)
 
 if data_dir and data_dir != root_state_dir:
     exp_text = open(export_unit, 'r', encoding='utf-8').read()
@@ -532,6 +547,9 @@ PY
 
 chmod 0755 "$release"
 generate_default_profile
+if [ ! -f "$rules_path" ] && [ -f "$source_dir/rules.example.yaml" ]; then
+  install -o root -g root -m 0644 "$source_dir/rules.example.yaml" "$rules_path"
+fi
 
 old_version=''
 if "$was_active" && [ -n "$old" ]; then old_version=$(version_of "$old"); fi
@@ -586,6 +604,7 @@ systemctl restart "$unit"
 ready "$expected_version"
 enable_attempted=true
 systemctl enable "$unit"
-systemctl enable --now "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
+systemctl enable --now "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
+systemctl restart "$oncall_unit" 2>/dev/null || true
 committed=true
 echo "server-ops-agent $expected_version is active (node: $node_bin)"

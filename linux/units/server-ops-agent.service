@@ -17,12 +17,14 @@ Environment=SERVER_OPS_RESTORES=/var/lib/server-ops-agent-root/restores
 Environment=SERVER_OPS_PROBES_DIR=/var/lib/server-ops-agent-root/probes
 Environment=SERVER_OPS_RUNTIME=/run/server-ops-agent
 Environment=SERVER_OPS_PROFILE=/etc/server-ops-agent/profile.yaml
+Environment=SERVER_OPS_RULES=/etc/server-ops-agent/rules.yaml
 StateDirectory=server-ops-agent
 StateDirectoryMode=0750
 RuntimeDirectory=server-ops-agent
 RuntimeDirectoryMode=0750
 ReadWritePaths=/var/lib/server-ops-agent /run/server-ops-agent
 ReadOnlyPaths=-/var/lib/server-ops-agent-root
+InaccessiblePaths=-/etc/server-ops-agent/vaults.d -/etc/server-ops-agent/llm.d -/etc/server-ops-agent/notifiers.d
 UMask=0077
 ExecStart=/usr/bin/flock --no-fork /var/lib/server-ops-agent/service.lock /opt/server-ops-agent/node/bin/node /opt/server-ops-agent/current/server.js --serve
 Restart=on-failure

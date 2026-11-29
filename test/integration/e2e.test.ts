@@ -512,7 +512,7 @@ describe('End-to-End Integration: dist/server.js <-> linux/dsh-server-ops <-> jo
 
     const toolMod = await import(pathToFileURL(path.join(rootDir, 'dist/workspace-tool.js')).href)
     expect(toolMod.name).toBe('server-ops-readonly')
-    expect(toolMod.ALL_OPS_TOOL_NAMES).toHaveLength(19)
+    expect(toolMod.ALL_OPS_TOOL_NAMES).toHaveLength(21)
     expect(typeof toolMod.apply).toBe('function')
 
     // 2. Real dist/client.js loaded in VM sandbox and rendered via ReactDOMServer

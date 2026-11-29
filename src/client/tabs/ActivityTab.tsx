@@ -3,16 +3,21 @@ import type {
   ActivityFeedItem,
   ActivityKind,
   ActivityListResponse,
+  AgentProposalRecord,
+  AgentProposalsResponse,
+  AgentRunsResponse,
   IncidentDetailResponse,
   ReportDetailResponse
 } from '../../shared/protocol.js'
-import { useApi, useBridgeQuery } from '../hooks.js'
+import { invalidateBridgeQuery, useApi, useBridgeQuery } from '../hooks.js'
 import { formatBeijingDateTime, formatBeijingFull, healthLabel } from '../format.js'
 
 export interface ActivityInitialData {
   activityList?: ActivityListResponse
   incidentDetail?: IncidentDetailResponse
   reportDetail?: ReportDetailResponse
+  agentRuns?: AgentRunsResponse
+  agentProposals?: AgentProposalsResponse
 }
 
 export interface ActivityTabProps {
@@ -22,12 +27,13 @@ export interface ActivityTabProps {
   onOpenAgent: (topic?: string) => void
 }
 
-type ActivityFilter = 'all' | 'alert' | 'report'
+type ActivityFilter = 'all' | 'alert' | 'report' | 'ai'
 
 const FILTER_LABELS: Record<ActivityFilter, string> = {
   all: '全部',
   alert: '告警与故障',
-  report: '每日早报'
+  report: '每日早报',
+  ai: 'AI 值守与审批'
 }
 
 const REPORT_DATE_RE = /\b(\d{4}-\d{2}-\d{2})\b/
@@ -50,19 +56,78 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
         : (initialData?.incidentDetail?.id ?? initialData?.reportDetail?.id ?? null)
   )
   const [rawOpenIds, setRawOpenIds] = useState<Record<string, boolean>>({})
+  const [decidingId, setDecidingId] = useState<string | null>(null)
+  const [decideNotice, setDecideNotice] = useState<{ tone: 'ok' | 'bad'; text: string } | null>(null)
 
   const listQuery = useBridgeQuery<ActivityListResponse>(
-    `activity:${serverId}:${filter}`,
+    filter !== 'ai' ? `activity:${serverId}:${filter}` : null,
     () =>
       api.getActivityList(
         { kind: filter === 'all' ? 'all' : (filter as ActivityKind), limit: 50 },
         serverId
       ),
     {
+      enabled: filter !== 'ai',
       initialData: filter === 'all' ? initialData?.activityList : undefined,
       staleTimeMs: 15_000
     }
   )
+
+  const proposalsQuery = useBridgeQuery<AgentProposalsResponse>(
+    `agent-proposals:${serverId}`,
+    () => api.getAgentProposals({ status: 'all', limit: 30 }, serverId),
+    {
+      initialData: initialData?.agentProposals,
+      staleTimeMs: 15_000
+    }
+  )
+
+  const runsQuery = useBridgeQuery<AgentRunsResponse>(
+    filter === 'ai' ? `agent-runs:${serverId}` : null,
+    () => api.getAgentRuns({ limit: 30 }, serverId),
+    {
+      enabled: filter === 'ai',
+      initialData: initialData?.agentRuns,
+      staleTimeMs: 15_000
+    }
+  )
+
+  const proposals = proposalsQuery.data?.proposals ?? []
+  const pendingProposals = proposals.filter((p) => p.status === 'pending')
+  const agentRuns = runsQuery.data?.runs ?? []
+
+  async function handleProposalDecision(proposal: AgentProposalRecord, decision: 'approve' | 'reject') {
+    setDecidingId(proposal.id)
+    setDecideNotice(null)
+    try {
+      const res = await api.decideAgentProposal(
+        {
+          proposalId: proposal.id,
+          decision,
+          note: decision === 'approve' ? 'DSH 动态与日报页批准执行' : 'DSH 动态与日报页人工驳回'
+        },
+        serverId
+      )
+      setDecideNotice({
+        tone: 'ok',
+        text:
+          decision === 'approve'
+            ? `已批准 L2 提案 ${proposal.id}${res.job ? `，后台任务 ${res.job.jobId} 已入队` : ''}。`
+            : `已驳回 L2 提案 ${proposal.id}（未执行任何变更）。`
+      })
+      invalidateBridgeQuery(`agent-proposals:${serverId}`)
+      invalidateBridgeQuery(`agent-runs:${serverId}`)
+      void proposalsQuery.refetch()
+      if (filter === 'ai') void runsQuery.refetch()
+    } catch (err) {
+      setDecideNotice({
+        tone: 'bad',
+        text: err instanceof Error ? err.message : '提交 L2 审批决定失败'
+      })
+    } finally {
+      setDecidingId(null)
+    }
+  }
 
   const items = listQuery.data?.items ?? []
 
@@ -254,6 +319,9 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
               onClick={() => setFilter(key)}
             >
               {FILTER_LABELS[key]}
+              {key === 'ai' && pendingProposals.length > 0 && (
+                <span className="ops-tab-badge ops-tabular ops-ml-xs">{pendingProposals.length}</span>
+              )}
             </button>
           ))}
         </div>
@@ -268,8 +336,141 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
         />
       </div>
 
-      {/* Feed List */}
-      {listQuery.loading ? (
+      {decideNotice && (
+        <div className={`ops-inline-alert ${decideNotice.tone === 'ok' ? 'is-ok' : 'is-bad'}`} role="status">
+          {decideNotice.text}
+        </div>
+      )}
+
+      {/* L2 Pending Proposals Queue (shown on 'all' and 'ai' tabs whenever pending > 0) */}
+      {(filter === 'all' || filter === 'ai') && pendingProposals.length > 0 && (
+        <section className="ops-card" aria-label="L2 待审批提案队列">
+          <div className="ops-card-head">
+            <div>
+              <span className="ops-card-label">L2 待审批提案队列（需真人确认）</span>
+              <div className="ops-caption">所有审批闭环收敛于 DSH 内，批准后由 root 白名单执行器无 Shell 执行</div>
+            </div>
+            <span className="ops-pill is-warn ops-tabular">{pendingProposals.length} 项待批</span>
+          </div>
+          <div className="ops-activity-list">
+            {pendingProposals.map((prop) => {
+              const busy = decidingId === prop.id
+              return (
+                <article key={prop.id} className="ops-server-item">
+                  <div className="ops-server-meta">
+                    <div className="ops-activity-meta">
+                      <span className="ops-pill is-warn">L2 待审批</span>
+                      <span className="ops-caption ops-mono">{prop.id}</span>
+                      <span className="ops-caption ops-mono">{prop.action} → {prop.target}</span>
+                      <span className="ops-caption ops-tabular">{formatBeijingDateTime(prop.createdAt)}</span>
+                    </div>
+                    <strong>{prop.title}</strong>
+                    <p className="ops-muted">{prop.rationale}</p>
+                  </div>
+                  <div className="ops-server-actions">
+                    <button
+                      type="button"
+                      className="ops-btn ops-btn-primary ops-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleProposalDecision(prop, 'approve')}
+                    >
+                      {busy ? '处理中…' : '批准执行'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ops-btn ops-btn-danger-ghost ops-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleProposalDecision(prop, 'reject')}
+                    >
+                      驳回
+                    </button>
+                  </div>
+                </article>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* AI Oncall Trajectory View */}
+      {filter === 'ai' ? (
+        <div className="ops-tab-stack">
+          {runsQuery.data?.budget && (
+            <section className="ops-card">
+              <div className="ops-card-head">
+                <div>
+                  <span className="ops-card-label">24h 值守当日预算（北京时间自然日重置）</span>
+                  <div className="ops-caption ops-tabular">
+                    日期 {runsQuery.data.budget.dayKey} · 调用 {runsQuery.data.budget.runsToday}/
+                    {runsQuery.data.budget.maxDailyRuns} 次 · Token {runsQuery.data.budget.tokensToday}/
+                    {runsQuery.data.budget.maxDailyTokens}
+                  </div>
+                </div>
+                <span className={`ops-pill is-${runsQuery.data.budget.exhausted ? 'warn' : 'ok'}`}>
+                  {runsQuery.data.budget.exhausted ? '已熔断（纯函数兜底）' : '预算正常'}
+                </span>
+              </div>
+            </section>
+          )}
+
+          {runsQuery.loading ? (
+            <div className="ops-card ops-empty-inline">正在加载 24h 值守轨迹…</div>
+          ) : agentRuns.length === 0 ? (
+            <section className="ops-empty-card">
+              <div className="ops-empty-icon" aria-hidden="true">🤖</div>
+              <h2>暂无 24h 值守触发记录</h2>
+              <p className="ops-muted">
+                发生告警跃迁、后台任务失败、趋势前兆或每日 07:00 早报时，服务端值守服务将按 rules.yaml 自动取证并记录轨迹。
+              </p>
+            </section>
+          ) : (
+            <div className="ops-activity-list">
+              {agentRuns.map((run) => (
+                <article key={run.id} className="ops-card ops-activity-card">
+                  <div className="ops-activity-meta">
+                    <span className={`ops-pill is-${run.mode === 'llm' ? 'ok' : 'idle'}`}>
+                      {run.mode === 'llm' ? 'AI 值守' : '纯函数兜底'}
+                    </span>
+                    <span className="ops-pill is-idle">{run.triggerKind}</span>
+                    <span className="ops-caption ops-mono">{run.id}</span>
+                    <span className="ops-caption ops-tabular">{formatBeijingDateTime(run.startedAt)}</span>
+                    <span className="ops-caption ops-tabular">
+                      {run.stepsUsed} 步 · {run.tokensUsed} tokens
+                    </span>
+                  </div>
+                  <p className="ops-incident-summary">{run.summary}</p>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {proposals.filter((p) => p.status !== 'pending').length > 0 && (
+            <section className="ops-card">
+              <div className="ops-card-head">
+                <span className="ops-card-label">历史 L2 审批记录</span>
+              </div>
+              <div className="ops-jobs-list">
+                {proposals
+                  .filter((p) => p.status !== 'pending')
+                  .map((p) => (
+                    <div key={p.id} className="ops-job-row">
+                      <div className="ops-job-row-main">
+                        <span className={`ops-pill is-${p.status === 'approved' ? 'ok' : 'idle'}`}>
+                          {p.status === 'approved' ? '已批准' : p.status === 'rejected' ? '已驳回' : p.status}
+                        </span>
+                        <span className="ops-mono">{p.action} → {p.target}</span>
+                        <span className="ops-caption">{p.title}</span>
+                      </div>
+                      <span className="ops-caption ops-tabular">
+                        {p.decidedAt ? formatBeijingDateTime(p.decidedAt) : formatBeijingDateTime(p.createdAt)}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </section>
+          )}
+        </div>
+      ) : listQuery.loading ? (
         <div className="ops-card ops-empty-inline">正在加载动态与每日早报…</div>
       ) : filteredItems.length === 0 ? (
         <section className="ops-empty-card">
