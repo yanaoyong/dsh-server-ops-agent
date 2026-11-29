@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DSH 服务器运维 Agent · 图文使用指南 (v0.5.0-beta.1)</title>
+  <meta name="description" content="面向 DeepSeek Harness (DSH) 的 Linux 24h 规则受控 AI 运维、四重锁原子时间机器与原生运维会话插件图文使用指南。">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --shadow: 0 10px 30px -12px rgba(15, 23, 42, 0.12);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-soft: #1e293b;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #263348;
+        --accent: #60a5fa;
+        --accent-soft: rgba(59, 130, 246, 0.14);
+        --green: #34d399;
+        --green-soft: rgba(16, 185, 129, 0.14);
+        --amber: #fbbf24;
+        --amber-soft: rgba(245, 158, 11, 0.14);
+        --red: #f87171;
+        --red-soft: rgba(239, 68, 68, 0.14);
+        --code-bg: #020617;
+        --code-text: #e2e8f0;
+        --shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.55);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-weight: 700;
+      font-size: 1rem;
+      color: var(--text);
+    }
+    .brand-badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      font-size: 0.9rem;
+    }
+    .nav-links a { color: var(--muted); font-weight: 500; }
+    .nav-links a:hover { color: var(--accent); text-decoration: none; }
+
+    /* Container */
+    .wrap {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 2.25rem 1.25rem 4rem;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: clamp(1.5rem, 4vw, 2.75rem);
+      box-shadow: var(--shadow);
+      margin-bottom: 2.5rem;
+    }
+    .hero h1 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.7rem, 3.2vw, 2.4rem);
+      line-height: 1.22;
+      letter-spacing: -0.025em;
+    }
+    .hero-sub {
+      margin: 0 0 1.4rem;
+      color: var(--muted);
+      font-size: 1.04rem;
+      max-width: 52rem;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      margin-bottom: 1.5rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.28rem 0.72rem;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      background: var(--surface-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .pill.green { background: var(--green-soft); color: var(--green); border-color: color-mix(in srgb, var(--green) 25%, transparent); }
+    .pill.blue { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 25%, transparent); }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.62rem 1.15rem;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text);
+      transition: transform 0.12s ease, border-color 0.15s ease;
+    }
+    .btn:hover { text-decoration: none; border-color: var(--accent); transform: translateY(-1px); }
+    .btn.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    .btn.primary:hover { filter: brightness(1.06); }
+
+    /* Sections */
+    section {
+      margin-bottom: 3rem;
+      scroll-margin-top: 4.5rem;
+    }
+    h2 {
+      font-size: 1.5rem;
+      line-height: 1.3;
+      margin: 0 0 0.55rem;
+      letter-spacing: -0.02em;
+    }
+    h3 {
+      font-size: 1.12rem;
+      margin: 1.3rem 0 0.5rem;
+    }
+    .sec-lead {
+      margin: 0 0 1.25rem;
+      color: var(--muted);
+    }
+
+    /* Figures & Screenshots */
+    figure {
+      margin: 1.1rem 0 1.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 0.85rem;
+      box-shadow: var(--shadow);
+    }
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      cursor: zoom-in;
+      background: #ffffff;
+    }
+    figcaption {
+      margin-top: 0.7rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    /* Cards & Grids */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.2rem 1.25rem;
+    }
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 0.9rem;
+      margin-bottom: 0.6rem;
+    }
+    .card h3 { margin-top: 0.1rem; }
+    .card p, .card li { color: var(--muted); font-size: 0.94rem; }
+    .card ul { margin: 0.5rem 0 0; padding-left: 1.15rem; }
+    .card li { margin-bottom: 0.35rem; }
+
+    /* Highlight feature list */
+    .feature-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.35rem 1.5rem;
+      margin-bottom: 1.75rem;
+    }
+    .feature-box ul {
+      margin: 0.6rem 0 0;
+      padding-left: 1.2rem;
+    }
+    .feature-box li {
+      margin-bottom: 0.45rem;
+      color: var(--muted);
+    }
+    .feature-box strong { color: var(--text); }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      margin: 1rem 0 1.4rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.78rem 0.95rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    th {
+      background: var(--surface-soft);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .tag {
+      display: inline-block;
+      padding: 0.12rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .tag-l0 { background: var(--green-soft); color: var(--green); }
+    .tag-l1 { background: var(--accent-soft); color: var(--accent); }
+    .tag-l2 { background: var(--amber-soft); color: var(--amber); }
+    .tag-l3 { background: var(--red-soft); color: var(--red); }
+
+    /* Code blocks */
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      padding: 0.14rem 0.38rem;
+      border-radius: 6px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      word-break: break-word;
+    }
+    pre {
+      position: relative;
+      margin: 0.85rem 0 1.35rem;
+      padding: 1rem 1.15rem;
+      border-radius: 12px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      overflow-x: auto;
+      font-size: 0.86rem;
+      line-height: 1.55;
+      border: 1px solid var(--border);
+    }
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+      word-break: normal;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 0.6rem;
+      right: 0.65rem;
+      font-size: 0.78rem;
+      padding: 0.25rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.85);
+      color: #e2e8f0;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(51, 65, 85, 0.95); }
+
+    /* Callout */
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      padding: 0.9rem 1.1rem;
+      border-radius: 0 10px 10px 0;
+      margin: 1rem 0 1.4rem;
+      font-size: 0.93rem;
+    }
+    .callout strong { color: var(--text); }
+
+    /* Lightbox */
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(2, 6, 23, 0.86);
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: 96vw;
+      max-height: 92vh;
+      border-radius: 12px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+      background: #ffffff;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span>DSH 服务器运维 Agent</span>
+        <span class="brand-badge">v0.5.0-beta.1</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#quickstart">3 步上手</a>
+        <a href="#architecture">安全架构</a>
+        <a href="#overview">总览界面</a>
+        <a href="#timemachine">时间机器</a>
+        <a href="#activity">动态与审批</a>
+        <a href="#oncall">24h AI 值守</a>
+        <a href="#tools">22 个工具</a>
+        <a href="https://github.com/yanaoyong/dsh-server-ops-agent" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>DSH 服务器运维 Agent 图文使用指南</h1>
+      <p class="hero-sub">
+        面向 <strong>DeepSeek Harness（DSH）</strong> 的 Linux 24h 规则受控 AI 运维、四重锁原子时间机器与原生运维会话插件。直接复用既有 SSH 连接与服务器低权限守护进程通信，实现<strong>零公网入站监听端口、桌面端零常驻后台</strong>。
+      </p>
+      <div class="pill-row">
+        <span class="pill green">零公网入站端口</span>
+        <span class="pill blue">权限四分 + L0–L3 规则隔离</span>
+        <span class="pill">四重锁原子回填 + 秒级回滚</span>
+        <span class="pill">ARM64 / x86_64 Linux 通用</span>
+      </div>
+      <div class="cta-row">
+        <a class="btn primary" href="#quickstart">立即开始 3 步接入</a>
+        <a class="btn" href="https://github.com/yanaoyong/dsh-server-ops-agent/releases/tag/v0.5.0-beta.1" target="_blank" rel="noopener">下载 Release 离线包</a>
+        <a class="btn" href="https://github.com/yanaoyong/dsh-server-ops-agent" target="_blank" rel="noopener">查看 GitHub 源码</a>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>一、快速上手（3 步完成安装与连接）</h2>
+      <p class="sec-lead">支持 DSH <code>&gt;=0.2.0-rc.2 || &gt;=0.2.1-rc.2 || &gt;=0.2.2-rc.1</code>（已验证 <code>0.2.2-rc.5</code>），服务端支持任意带 <code>systemd</code>、OpenSSH 与 Python 3 的 Linux 主机。</p>
+
+      <div class="grid-3">
+        <div class="card">
+          <div class="step-num">1</div>
+          <h3>安装 DSH 插件</h3>
+          <p>任选一种公开渠道安装：</p>
+          <ul>
+            <li><strong>公开自定义索引</strong>：在 DSH 添加索引 URL <code>https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json</code></li>
+            <li><strong>npm 公开源</strong>：安装 <code>dsh-server-ops-agent@beta</code></li>
+            <li><strong>离线包导入</strong>：从 <a href="https://github.com/yanaoyong/dsh-server-ops-agent/releases" target="_blank" rel="noopener">GitHub Releases</a> 下载 <code>dsh-server-ops-agent-0.5.0-beta.1.tgz</code> 并核对 <code>SHA256SUMS</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="step-num">2</div>
+          <h3>添加主机并锁定指纹</h3>
+          <p>打开 DSH 左侧「服务器运维」→ 右上角「设置」→「添加主机」：</p>
+          <ul>
+            <li>填写主机名称、IP/域名、SSH 端口、用户名与私钥路径（或本机 SSH Agent）</li>
+            <li>点击<strong>「探测 SSH 指纹」</strong>核对并锁定服务器 SHA-256 指纹</li>
+            <li>全程单 SSH 连接复用，5 分钟空闲自动断开</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="step-num">3</div>
+          <h3>由 Agent 引导部署服务端</h3>
+          <p>点击顶栏<strong>「问运维 Agent」</strong>进入绑定主机的专属工作区（<code>运维 · &lt;主机名&gt;</code>）：</p>
+          <ul>
+            <li>发送「帮我部署或升级服务器运维服务端」</li>
+            <li>Agent 依次执行 <code>deploy_probe</code> → 真人确认卡 <code>deploy_install</code> → <code>deploy_status</code></li>
+            <li>内置小于 1 MiB 的零依赖 Linux 包自动完成权限组与 <code>systemd</code> 初始化</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2>二、系统架构与权限四分边界</h2>
+      <p class="sec-lead">即使关闭 DSH 桌面端或电脑休眠，Linux 服务端仍独立完成 60s 采样、SQLite WAL 留存、07:00 日报、定时备份与规则受控的 24h AI 值守。</p>
+      <figure>
+        <img src="images/00-architecture.svg" alt="DSH 服务器运维 Agent 架构与 L0-L3 安全边界">
+        <figcaption>图 1：DSH 桌面端 ↔ SSH 复用通道 ↔ Linux 权限四分守护进程与 L0–L3 安全边界（点击图片可放大）</figcaption>
+      </figure>
+    </section>
+
+    <section id="overview">
+      <h2>三、核心界面图文详解</h2>
+
+      <div class="feature-box">
+        <h3>1. 总览（Overview）— 一屏掌握核心曲线、服务矩阵与 AI 值守态</h3>
+        <figure>
+          <img src="images/01-overview.png" alt="总览界面截图">
+          <figcaption>图 2：总览页面（所有主机名、域名与数据均已脱敏示例化，点击可查看大图）</figcaption>
+        </figure>
+        <ul>
+          <li><strong>顶部状态定心条 &amp; 24h AI 值守摘要</strong>：显示在线状态、最近同步时间、07:00 日报入口；实时区分当前运行模式（<code>规则受控 AI 值守</code> 或 <code>V2 纯函数兜底</code>）、今日预算与待审批 L2 提案快捷入口。</li>
+          <li><strong>2×2 交互式趋势卡（支持鼠标悬停读数）</strong>：CPU 与系统负载、内存与 Swap 支持 <code>6h / 24h / 7d</code> 切换，鼠标移入曲线即弹出垂直标尺与<strong>北京时间精确数值浮窗</strong>；采样缺口以灰纹区诚实标示，绝不虚假补线。</li>
+          <li><strong>磁盘容量与 24h 净变化</strong>：按 <code>st_dev</code> 文件系统隔离统计各挂载点余量与可用天数预估（样本不足时自动标注低置信度）；点击任意挂载点可展开 Top 占用目录。</li>
+          <li><strong>安全与网关</strong>：展示失败 <code>systemd</code> 单元数、6h 缓存并发探测的最近到期 TLS 证书，以及近 24h SSH 异常登录尝试柱状图（悬停查看逐小时精确次数）。</li>
+          <li><strong>服务与业务健康矩阵</strong>：顶部按 <code>容器 / HTTP 探针 / 常驻进程组 / 业务探针</code> 分类汇总，每张卡片附带独立类型徽章，避免把探针误当成容器。</li>
+        </ul>
+      </div>
+
+      <div class="feature-box" id="timemachine">
+        <h3>2. 时间机器（Time Machine）— 多端快照、目录变动速览与四重锁原子回填</h3>
+        <figure>
+          <img src="images/02-timemachine.png" alt="时间机器界面截图">
+          <figcaption>图 3：时间机器页面 — 支持 [L]/[B]/[G] 多存储端筛选、本层变动速览快捷条与四重锁恢复</figcaption>
+        </figure>
+        <ul>
+          <li><strong>多存储端一键筛选</strong>：顶栏展示本地仓库 <code>[L]</code> 与远端云端副本（如 <code>[B] 百度网盘</code>、<code>[G] Google Drive</code>、S3 / rclone），点击即可按存储端过滤快照，或随时触发「立即创建快照」。</li>
+          <li><strong>目录树改动向上汇总 &amp;「本层变动速览」</strong>：基于 Merkle <code>dir_hash</code> 快速聚合子目录内的新增/修改/删除总数（如 <code>+18 ~4 -1</code>、<code>新增 +5</code>），并在文件表顶部生成「本层变动速览」快捷跳转条，点一下即可钻入发生变动的目录。</li>
+          <li><strong>诚实的元数据契约</strong>：当历史仓库不含 <code>size/mtime</code> 时，修改列诚实显示 <code>~—</code> 而绝不伪造 <code>0</code>；未物化索引的快照显式标示 <code>未索引</code>。</li>
+          <li><strong>四重锁原子回填（<code>restore.verify</code> + <code>restore.apply</code>）</strong>：
+            ① 先在隔离目录体检与可选语法校验（如 <code>nginx -t</code>） →
+            ② 自动备份线上原件至数据卷 <code>rollback-orig/</code>（保留 <code>uid/gid/mode</code> + 8 GiB 余量校验） →
+            ③ 展示脱敏 Exact Diff 并生成一次性 <code>confirmToken</code> 经真人确认 →
+            ④ <code>O_NOFOLLOW</code> + <code>os.replace</code> 原子替换并校验探针，<strong>失败自动秒级回滚</strong>。
+          </li>
+        </ul>
+      </div>
+
+      <div class="feature-box" id="activity">
+        <h3>3. 动态与日报（Activity &amp; Reports）— L2 审批队列、告警证据与 07:00 早报</h3>
+        <figure>
+          <img src="images/03-activity.png" alt="动态与日报界面截图">
+          <figcaption>图 4：动态与日报页面 — 统一承接 L2 待审批提案、异常告警证据与每日 07:00 日报</figcaption>
+        </figure>
+        <ul>
+          <li><strong>AI 值守与 L2 待审批队列</strong>：涉及线上配置回填、非 L1 白名单服务重启，或某项 L1 自愈在 24h 内连败 2 次触发熔断升级时，均在此生成结构化提案，展示完整证据与回滚方案，由真人决定<strong>「批准执行」</strong>或<strong>「驳回」</strong>。</li>
+          <li><strong>告警与趋势前兆</strong>：覆盖磁盘增长前兆、TLS 临期、单快照大面积异常删除（<code>≥50%</code> 文件骤减）等风险，支持一键带上下文打开原生运维会话深排。</li>
+          <li><strong>每日 07:00 早报</strong>：每天清晨自动汇总过去 24h 指标、服务健康与备份状态，支持点击<strong>「让 Agent 解读早报」</strong>继续追问。</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="oncall">
+      <h2>四、24h 服务端 AI 值守与 L0–L3 安全配置</h2>
+      <p class="sec-lead">服务端值守默认运行在 <strong>L0 安全只读模式</strong>：未配置 Key、API 异常或触发每日预算时，自动 100% 无缝退化回纯函数告警与 07:00 日报。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>安全等级</th>
+              <th>默认状态</th>
+              <th>允许范围与硬约束</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tag tag-l0">L0 · 只读取证</span></td>
+              <td>默认开启</td>
+              <td>读取脱敏日志（≤300 行 / 32 KiB）、白名单配置、运行态、备份覆盖度盘点与 07:00 日报 AI 点评。</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-l1">L1 · 低风险自愈</span></td>
+              <td>默认全关（按需勾选）</td>
+              <td>仅允许 <code>rules.yaml</code> 显式开启的固定动作：清理过期隔离目录、解锁陈旧 restic 锁重试、白名单内服务/容器重启、预设缓存清理（<code>docker_build_cache</code> / <code>apt_cache</code>，支持 <code>off / observe / enforce</code>）；受<strong>值守侧 + root 执行器双层校验</strong>、30 分钟冷却与 24h 连败 2 次熔断升 L2 约束。</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-l2">L2 · 真人强确认</span></td>
+              <td>需桌面端审批</td>
+              <td>线上配置四重锁回填、非 L1 白名单服务控制或被熔断升级的修复动作；进入 DSH「动态与日报」审批队列，可选单向 Webhook（飞书/钉钉/企微/Telegram）提醒。</td>
+            </tr>
+            <tr>
+              <td><span class="tag tag-l3">L3 · 永久硬禁止</span></td>
+              <td>代码级封禁</td>
+              <td>严禁任意自由 shell、读取 <code>vaults.d/</code> / <code>llm.d/</code> / <code>notifiers.d/</code> / <code>/proc/*/environ</code>、修改 <code>rules.yaml</code> / <code>profile.yaml</code>、重启 <code>sshd/dbus/firewalld</code> 或开放公网入站端口。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>步骤 1：配置值守 LLM 凭据（<code>0600 server-ops-oncall</code> 隔离）</h3>
+      <pre><button class="copy-btn" type="button" data-copy>复制</button><code>sudo install -d -m 0750 -o root -g server-ops-oncall /etc/server-ops-agent/llm.d
+sudo tee /etc/server-ops-agent/llm.d/oncall.json &gt;/dev/null &lt;&lt;'EOF'
+{
+  "baseUrl": "https://api.deepseek.com/v1",
+  "model": "deepseek-chat",
+  "apiKey": "&lt;YOUR_API_KEY&gt;",
+  "timeoutMs": 30000,
+  "maxTokens": 800
+}
+EOF
+sudo chown server-ops-oncall:server-ops-oncall /etc/server-ops-agent/llm.d/oncall.json
+sudo chmod 0600 /etc/server-ops-agent/llm.d/oncall.json</code></pre>
+
+      <h3>步骤 2：配置 L0–L3 安全规则 <code>/etc/server-ops-agent/rules.yaml</code></h3>
+      <pre><button class="copy-btn" type="button" data-copy>复制</button><code>schemaVersion: 1
+enabled: true
+l0:
+  enabled: true
+  maxStepsPerRun: 6
+l1:
+  restorePurgeExpired: true
+  vaultUnlockStaleAndRetry:
+    enabled: true
+    minLockAgeSec: 1800
+    allowVaults:
+      - workspace
+  serviceRestartAllowlisted:
+    enabled: false
+    allowUnits: []
+    allowContainers: []
+  backupSnapshotNow:
+    enabled: false
+    allowVaults: []
+  cachePrune:
+    dockerBuildCache: observe   # off | observe | enforce
+    aptCache: observe           # off | observe | enforce
+guardrails:
+  cooldownSec: 1800
+  maxConsecutiveFailures: 2
+  failureWindowSec: 86400
+budget:
+  timezone: Asia/Shanghai
+  maxDailyRuns: 30
+  maxDailyTokens: 200000
+morningReportEnhancement: true</code></pre>
+
+      <h3>步骤 3：重启值守服务并执行端到端 LLM 自测</h3>
+      <pre><button class="copy-btn" type="button" data-copy>复制</button><code>sudo systemctl restart server-ops-oncall.service
+sudo -u server-ops-oncall /opt/server-ops-agent/runtime/bin/node \
+  /opt/server-ops-agent/dist/server.js --oncall-test</code></pre>
+      <div class="callout">
+        <strong>验收标准：</strong>当终端返回 <code>"status": "completed"</code> 与 <code>"mode": "llm"</code> 时，说明 LLM API、JSON 动作解析与 L0–L3 规则引擎全部畅通；返回 DSH「总览」即可看到顶栏已切换为<strong>「规则受控 AI 值守」</strong>。
+      </div>
+    </section>
+
+    <section id="tools">
+      <h2>五、22 个原生运维会话工具 &amp; 常见问题</h2>
+      <p class="sec-lead">点击 DSH 顶栏「问运维 Agent」后，Agent 在专属工作区内仅能调用以下 22 个强类型受控工具（严禁自由 shell）：</p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Agent 引导部署（3 个）</h3>
+          <p><code>deploy_probe</code> · <code>deploy_install</code>（真人确认卡） · <code>deploy_status</code></p>
+          <h3>主机观测与脱敏深排（5 个）</h3>
+          <p><code>read_host_observations</code> · <code>inspect_service_logs</code> · <code>inspect_runtime_state</code> · <code>read_sanitized_config</code> · <code>control_allowlisted_service</code>（真人确认卡）</p>
+        </div>
+        <div class="card">
+          <h3>时间机器与备份治理（7 个）</h3>
+          <p><code>read_backup_status</code> · <code>list_backup_snapshots</code> · <code>browse_backup_files</code> · <code>advise_backup_coverage</code> · <code>trigger_backup_snapshot</code> · <code>retry_backup_destination</code> · <code>read_backup_job</code></p>
+          <h3>隔离恢复、四重锁回填与审批（7 个）</h3>
+          <p><code>find_missing_workspace_items</code> · <code>recover_workspace_items</code> · <code>read_workspace_recovery</code> · <code>verify_and_diff_restore</code> · <code>apply_restored_file</code> · <code>read_oncall_status</code> · <code>decide_oncall_proposal</code></p>
+        </div>
+      </div>
+
+      <h3>常见问题（FAQ）</h3>
+      <div class="grid-2">
+        <div class="card">
+          <h3>关闭 DSH 桌面端后，监控和备份会中断吗？</h3>
+          <p>不会。所有 60s 采样、SQLite WAL 存储、07:00 日报、定时备份与 24h AI 值守均由 Linux 本机 <code>systemd</code> 守护进程独立执行，桌面端零后台常驻。</p>
+        </div>
+        <div class="card">
+          <h3>不配置 LLM API Key 能正常使用插件吗？</h3>
+          <p>完全可以。未配置 <code>llm.d/oncall.json</code> 时，监控总览、时间机器、四重锁恢复、07:00 日报与纯函数异常告警全部完整可用。</p>
+        </div>
+        <div class="card">
+          <h3>需要给服务器开放新的公网防火墙端口吗？</h3>
+          <p>不需要。所有通信均复用你已有的 SSH 端口并校验 SHA-256 主机指纹，服务端零公网入站监听端口。</p>
+        </div>
+        <div class="card">
+          <h3>如何避免 L1 缓存清理误删业务数据？</h3>
+          <p><code>cachePrune</code> 仅接受固定预设（<code>docker_build_cache</code>、<code>apt_cache</code>），不支持任意路径参数；先设为 <code>observe</code> 观察预计释放字节，确认无误后再切换 <code>enforce</code>。</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>DSH 服务器运维 Agent (<code>dsh-server-ops-agent</code>) · MIT License</div>
+      <div>
+        <a href="./">DSH Drive Backup 首页</a> ·
+        <a href="privacy.html">隐私政策</a> ·
+        <a href="https://github.com/yanaoyong/dsh-server-ops-agent" target="_blank" rel="noopener">GitHub 仓库</a>
+      </div>
+    </footer>
+  </main>
+
+  <div class="lightbox" id="lightbox" aria-hidden="true">
+    <img id="lightbox-img" alt="放大预览">
+  </div>
+
+  <script>
+    // Copy buttons
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.parentElement.querySelector('code')?.innerText || '';
+        try {
+          await navigator.clipboard.writeText(code);
+          const orig = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(() => (btn.textContent = orig), 1500);
+        } catch {
+          btn.textContent = '请手动复制';
+        }
+      });
+    });
+    // Image zoom lightbox
+    const lb = document.getElementById('lightbox');
+    const lbImg = document.getElementById('lightbox-img');
+    document.querySelectorAll('figure img').forEach((img) => {
+      img.addEventListener('click', () => {
+        lbImg.src = img.src;
+        lbImg.alt = img.alt;
+        lb.classList.add('open');
+        lb.setAttribute('aria-hidden', 'false');
+      });
+    });
+    lb.addEventListener('click', () => {
+      lb.classList.remove('open');
+      lb.setAttribute('aria-hidden', 'true');
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        lb.classList.remove('open');
+        lb.setAttribute('aria-hidden', 'true');
+      }
+    });
+  </script>
+</body>
+</html>
