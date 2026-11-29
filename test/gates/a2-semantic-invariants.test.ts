@@ -615,6 +615,173 @@ describe('Gate A2 · Semantic Invariants (Oracle) on Adversarial Dirty Data', ()
     expect(resticCheck.checkedPairs).toBe(1)
   })
 
+  it('P1-H1b / INV-change-summary: metadataComplete=false (all-NULL size/mtime) adjacent materialized snapshots must emit modified:null + reason:metadata_incomplete in both changeSummary and diff().summary while keeping real added/deleted', () => {
+    const tmp = makeTempDir('dsh-gate-a2-p1-h1b-')
+    const vaultsDir = path.join(tmp, 'vaults.d')
+    const catalogRoot = path.join(tmp, 'catalog')
+    const dupBase = path.join(tmp, 'dup-base')
+
+    mkdirSync(vaultsDir, { recursive: true })
+    mkdirSync(catalogRoot, { recursive: true })
+    mkdirSync(path.join(dupBase, 'volumes-v2'), { recursive: true })
+    mkdirSync(path.join(dupBase, 'receipts'), { recursive: true })
+    mkdirSync(path.join(dupBase, 'file-history'), { recursive: true })
+
+    const p1 = '20261129T000000Z'
+    const p2 = '20261129T041511Z'
+    const t1 = 1795910400
+    const t2 = 1795925711
+
+    for (const [ver, ts] of [
+      [p1, t1],
+      [p2, t2]
+    ] as const) {
+      writeFileSync(
+        path.join(dupBase, 'volumes-v2', `duplicity-full.${ver}.manifest.gpg`),
+        Buffer.alloc(1024, 0x41)
+      )
+      writeFileSync(
+        path.join(dupBase, 'receipts', `${ts}.json`),
+        JSON.stringify({ started: ts, packed_at: ts + 300, version: ver })
+      )
+    }
+
+    // Legacy SQLite tables with NO size/mtime columns (all NULL after export, metadataComplete: false)
+    const db1 = new DatabaseSync(path.join(dupBase, 'file-history', `${p1}.sqlite`))
+    db1.exec('CREATE TABLE files(parent BLOB, name BLOB, kind TEXT)')
+    db1.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('workspace'), Buffer.from('unchanged.md'), 'reg')
+    db1.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('workspace'), Buffer.from('removed.txt'), 'reg')
+    db1.close()
+
+    const db2 = new DatabaseSync(path.join(dupBase, 'file-history', `${p2}.sqlite`))
+    db2.exec('CREATE TABLE files(parent BLOB, name BLOB, kind TEXT)')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('workspace'), Buffer.from('unchanged.md'), 'reg')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('workspace'), Buffer.from('added-a.md'), 'reg')
+    db2.prepare('INSERT INTO files VALUES(?, ?, ?)').run(Buffer.from('workspace'), Buffer.from('added-b.md'), 'reg')
+    db2.close()
+
+    writeFileSync(
+      path.join(vaultsDir, 'legacy-nometa.json'),
+      JSON.stringify({
+        id: 'legacy-nometa',
+        engine: 'duplicity-legacy',
+        baseDir: dupBase,
+        maxIndexedSnapshots: 3
+      })
+    )
+
+    const exporter = path.join(rootDir, 'linux/catalog-export.py')
+    execFileSync('/usr/bin/python3', ['-I', exporter, '--vaults-dir', vaultsDir, '--catalog-root', catalogRoot], {
+      env: { ...process.env, SERVER_OPS_ROOT_UID: String(process.getuid?.() ?? 0) },
+      encoding: 'utf8'
+    })
+
+    const manager = new BackupCatalogManager(
+      [
+        {
+          id: 'legacy-nometa',
+          label: 'Legacy No-Meta',
+          engine: 'duplicity-legacy',
+          role: 'local',
+          provider: 'local',
+          staleAfterSec: 43200,
+          readOnly: false
+        }
+      ],
+      catalogRoot
+    )
+
+    const snaps = manager.listSnapshots({ vaultId: 'legacy-nometa' }).snapshots
+    const latest = snaps.find((s) => s.point === p2)
+    expect(latest).toBeDefined()
+    expect(latest?.metadataComplete).toBe(false)
+    expect(latest?.changeSummary).toEqual({
+      added: 2,
+      modified: null,
+      deleted: 1,
+      totalFiles: 3,
+      reason: 'metadata_incomplete'
+    })
+
+    const liveDiff = manager.diff({
+      vaultId: 'legacy-nometa',
+      fromPoint: p1,
+      toPoint: p2,
+      limit: 50
+    })
+    expect(liveDiff.metadataComplete).toBe(false)
+    expect(liveDiff.summary).toEqual({
+      added: 2,
+      modified: null,
+      deleted: 1,
+      reason: 'metadata_incomplete'
+    })
+
+    const check = assertChangeSummaryHonesty(snaps, {
+      exportedSqlitePoints: [p1, p2],
+      requireCheckedPair: true,
+      adjacentDiffs: (prev, cur) =>
+        manager.diff({ vaultId: 'legacy-nometa', fromPoint: prev.point, toPoint: cur.point, limit: 1 }).summary
+    })
+    expect(check.checkedPairs).toBe(1)
+
+    // Also verify direct diffCatalogSnapshots catches NULL size/mtime on same-name regular files
+    // even when snapshot flags claim metadataComplete: true
+    const directDir = makeTempDir('dsh-gate-a2-p1-h1b-direct-')
+    const snapA: SnapshotSummary = {
+      point: '20261129T010000Z',
+      version: '20261129T010000Z',
+      ts: 1795914000,
+      labels: ['duplicity-legacy'],
+      copies: [{ vaultId: 'workspace-local', code: 'L', provider: 'local', state: 'ok' }],
+      metadataComplete: false
+    }
+    const snapB: SnapshotSummary = {
+      point: '20261129T020000Z',
+      version: '20261129T020000Z',
+      ts: 1795917600,
+      labels: ['duplicity-legacy'],
+      copies: [{ vaultId: 'workspace-local', code: 'L', provider: 'local', state: 'ok' }],
+      metadataComplete: false
+    }
+    createNormalizedSnapshotDb(path.join(directDir, 'snapshots', `${snapA.point}.sqlite`), [
+      { parent: 'docs', name: 'same.md', kind: 'file', size: null, mtime: null },
+      { parent: 'docs', name: 'gone.md', kind: 'file', size: null, mtime: null }
+    ])
+    createNormalizedSnapshotDb(path.join(directDir, 'snapshots', `${snapB.point}.sqlite`), [
+      { parent: 'docs', name: 'same.md', kind: 'file', size: null, mtime: null },
+      { parent: 'docs', name: 'new.md', kind: 'file', size: null, mtime: null }
+    ])
+    const directDiff = diffCatalogSnapshots({
+      catalogDir: directDir,
+      snapshots: [snapA, snapB],
+      req: { fromPoint: snapA.point, toPoint: snapB.point, limit: 50 }
+    })
+    expect(directDiff.summary).toEqual({
+      added: 1,
+      modified: null,
+      deleted: 1,
+      reason: 'metadata_incomplete'
+    })
+
+    // Even if snapshot metadataComplete flags were optimistically true, NULL size/mtime on same-name
+    // regular files must still yield modified: null + reason: 'metadata_incomplete'
+    const optimisticDiff = diffCatalogSnapshots({
+      catalogDir: directDir,
+      snapshots: [
+        { ...snapA, metadataComplete: true },
+        { ...snapB, metadataComplete: true }
+      ],
+      req: { fromPoint: snapA.point, toPoint: snapB.point, limit: 50 }
+    })
+    expect(optimisticDiff.summary).toEqual({
+      added: 1,
+      modified: null,
+      deleted: 1,
+      reason: 'metadata_incomplete'
+    })
+  })
+
   it('INV-compat: N-1 (v0.4.0-beta.2) sanitized fixtures replay and render cleanly across all 3 UI tabs', () => {
     const profileYaml = readFileSync(path.join(n1FixtureDir, 'profile.v0.4.0-beta.2.yaml'), 'utf8')
     const parsedProfile = parseAndValidateProfile(profileYaml)

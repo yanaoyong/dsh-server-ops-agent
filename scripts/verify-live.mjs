@@ -898,8 +898,22 @@ async function main() {
             toPoint: adjCheck.pair[1],
             summary: rpc.data.summary
           })
+          const prevSnap = snapshots.find((s) => s.point === adjCheck.pair[0])
           const curSnap = snapshots.find((s) => s.point === adjCheck.pair[1])
           checkedPairChangeSummary = curSnap?.changeSummary ?? null
+
+          if (prevSnap?.metadataComplete === false || curSnap?.metadataComplete === false) {
+            if (checkedPairChangeSummary?.modified !== null || checkedPairChangeSummary?.reason !== 'metadata_incomplete') {
+              failures.push(
+                `P1-H1b violation: adjacent materialized pair (${adjCheck.pair[0]} -> ${adjCheck.pair[1]}) has metadataComplete=false, but changeSummary is ${JSON.stringify(checkedPairChangeSummary)} (must have modified:null and reason:"metadata_incomplete")`
+              )
+            }
+            if (checkedPairDiffSummary.modified !== null || checkedPairDiffSummary.reason !== 'metadata_incomplete') {
+              failures.push(
+                `P1-H1b violation: adjacent materialized pair (${adjCheck.pair[0]} -> ${adjCheck.pair[1]}) has metadataComplete=false, but live diff.summary is ${JSON.stringify(checkedPairDiffSummary)} (must have modified:null and reason:"metadata_incomplete")`
+              )
+            }
+          }
         }
       }
 

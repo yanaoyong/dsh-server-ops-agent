@@ -53,8 +53,9 @@ export interface DiffResultLike {
   }>
   summary: {
     added: number
-    modified: number
+    modified: number | null
     deleted: number
+    reason?: string | null
   }
   nextCursor?: string | null
 }
@@ -196,7 +197,7 @@ export interface UnindexedSnapshotDescriptor {
 export interface BrowseOrDiffResultLike {
   entries?: unknown[]
   totalCount?: number
-  summary?: { added: number; modified: number; deleted: number }
+  summary?: { added: number; modified: number | null; deleted: number; reason?: string | null }
   indexed?: boolean
   state?: string
   reason?: string
@@ -264,7 +265,7 @@ export function assertUnindexedHonesty(
   if (op === 'diff' || op === 'onlyChanged') {
     const entryCount = Array.isArray(browseOrDiffResult.entries) ? browseOrDiffResult.entries.length : 0
     const sum = browseOrDiffResult.summary
-    const fabricatedCounts = sum ? sum.added + sum.modified + sum.deleted : 0
+    const fabricatedCounts = sum ? sum.added + (sum.modified ?? 0) + sum.deleted : 0
     if (entryCount > 0 || fabricatedCounts > 0) {
       throw new InvariantViolationError(
         'INV-unindexed',
@@ -838,17 +839,20 @@ export function assertBackupHonesty(
 }
 
 // ---------------------------------------------------------------------------
-// INV-change-summary: Honest Adjacent Snapshot Change Counts (P1-H1)
+// INV-change-summary: Honest Adjacent Snapshot Change Counts (P1-H1 & P1-H1b)
 // ---------------------------------------------------------------------------
+
+export interface DiffSummaryLike {
+  added: number
+  modified: number | null
+  deleted: number
+  reason?: string | null
+}
 
 export interface AdjacentDiffSummary {
   fromPoint: string
   toPoint: string
-  summary: {
-    added: number
-    modified: number
-    deleted: number
-  }
+  summary: DiffSummaryLike
 }
 
 export interface ChangeSummaryHonestyOptions {
@@ -860,10 +864,12 @@ export interface ChangeSummaryHonestyOptions {
    */
   adjacentDiffs?:
     | AdjacentDiffSummary[]
-    | ((
-        prev: SnapshotSummaryLike,
-        cur: SnapshotSummaryLike
-      ) => { added: number; modified: number; deleted: number } | null | undefined)
+    | ((prev: SnapshotSummaryLike, cur: SnapshotSummaryLike) => DiffSummaryLike | null | undefined)
+  /**
+   * Optional oracle callback indicating whether the comparison between `(prev, cur)` contains
+   * any same-name regular file pair with NULL `size` or `mtime`.
+   */
+  hasMissingFileMetadata?: (prev: SnapshotSummaryLike, cur: SnapshotSummaryLike) => boolean
   /** Require at least one adjacent materialized pair to be verified against diff */
   requireCheckedPair?: boolean
 }
@@ -873,10 +879,16 @@ function isNonNegInt(value: unknown): value is number {
 }
 
 /**
- * INV-change-summary (P1-H1):
+ * INV-change-summary (P1-H1 & P1-H1b):
  * - For any adjacent pair of materialized snapshots `(prev, cur)` ordered chronologically
- *   (ascending `ts`), `cur.changeSummary.{added, modified, deleted}` MUST be non-negative
- *   integers strictly equal to `diff(prev, cur).summary`.
+ *   (ascending `ts`):
+ *   - When both sides have complete metadata (`metadataComplete !== false` and no missing
+ *     `size`/`mtime` on same-name files), `cur.changeSummary.{added, modified, deleted}` MUST
+ *     be non-negative integers strictly equal to `diff(prev, cur).summary`.
+ *   - When either side has `metadataComplete === false` (or same-name files have NULL `size`/`mtime`),
+ *     `cur.changeSummary.modified` MUST be `null` with `cur.changeSummary.reason === 'metadata_incomplete'`,
+ *     while `added` and `deleted` MUST remain real non-negative integers strictly equal to `diff(prev, cur).summary`
+ *     (which must likewise report `modified: null` and `reason: 'metadata_incomplete'`).
  * - For any unmaterialized snapshot, `changeSummary.{added, modified, deleted, totalFiles}`
  *   MUST all be `null` with an explicit non-empty `reason` (never fabricated `0/0/0` or `totalFiles: 0`).
  * - For a materialized snapshot whose immediate chronological predecessor is unmaterialized
@@ -905,7 +917,7 @@ export function assertChangeSummaryHonesty(
     return snap.metadataComplete === true
   }
 
-  const diffMap = new Map<string, { added: number; modified: number; deleted: number }>()
+  const diffMap = new Map<string, DiffSummaryLike>()
   if (Array.isArray(options.adjacentDiffs)) {
     for (const item of options.adjacentDiffs) {
       diffMap.set(`${item.fromPoint}->${item.toPoint}`, item.summary)
@@ -915,7 +927,7 @@ export function assertChangeSummaryHonesty(
   const lookupDiff = (
     prev: SnapshotSummaryLike,
     cur: SnapshotSummaryLike
-  ): { added: number; modified: number; deleted: number } | null => {
+  ): DiffSummaryLike | null => {
     if (typeof options.adjacentDiffs === 'function') {
       return options.adjacentDiffs(prev, cur) ?? null
     }
@@ -996,6 +1008,50 @@ export function assertChangeSummaryHonesty(
       )
       continue
     }
+
+    const expected = lookupDiff(prev, cur)
+    const metadataIncomplete =
+      prev.metadataComplete === false ||
+      cur.metadataComplete === false ||
+      Boolean(options.hasMissingFileMetadata?.(prev, cur))
+
+    if (metadataIncomplete) {
+      if (!isNonNegInt(cs.added) || !isNonNegInt(cs.deleted)) {
+        violations.push(
+          `adjacent indexed pair (${prev.point} -> ${cur.point}) with metadata_incomplete must keep real non-negative added/deleted, got {added:${String(cs.added)}, deleted:${String(cs.deleted)}}`
+        )
+      }
+      if (cs.modified !== null) {
+        violations.push(
+          `adjacent indexed pair (${prev.point} -> ${cur.point}) has metadataComplete=false/missing size+mtime but fabricated changeSummary.modified=${String(cs.modified)} instead of null`
+        )
+      }
+      if (cs.reason !== 'metadata_incomplete') {
+        violations.push(
+          `adjacent indexed pair (${prev.point} -> ${cur.point}) expected changeSummary.reason="metadata_incomplete", got ${JSON.stringify(cs.reason)}`
+        )
+      }
+      if (expected) {
+        checkedPairs++
+        if (cs.added !== expected.added || cs.deleted !== expected.deleted) {
+          violations.push(
+            `adjacent indexed pair (${prev.point} -> ${cur.point}) changeSummary {added:${String(cs.added)}, deleted:${String(cs.deleted)}} != diff summary {added:${expected.added}, deleted:${expected.deleted}}`
+          )
+        }
+        if (expected.modified !== null) {
+          violations.push(
+            `adjacent indexed pair (${prev.point} -> ${cur.point}) diff.summary.modified=${String(expected.modified)} fabricated instead of null under metadata_incomplete`
+          )
+        }
+        if (expected.reason !== 'metadata_incomplete') {
+          violations.push(
+            `adjacent indexed pair (${prev.point} -> ${cur.point}) expected diff.summary.reason="metadata_incomplete", got ${JSON.stringify(expected.reason)}`
+          )
+        }
+      }
+      continue
+    }
+
     if (!isNonNegInt(cs.added) || !isNonNegInt(cs.modified) || !isNonNegInt(cs.deleted)) {
       violations.push(
         `adjacent indexed pair (${prev.point} -> ${cur.point}) has non-integer/null changeSummary {added:${String(cs.added)}, modified:${String(cs.modified)}, deleted:${String(cs.deleted)}}`
@@ -1003,7 +1059,6 @@ export function assertChangeSummaryHonesty(
       continue
     }
 
-    const expected = lookupDiff(prev, cur)
     if (expected) {
       checkedPairs++
       if (
@@ -1012,7 +1067,7 @@ export function assertChangeSummaryHonesty(
         cs.deleted !== expected.deleted
       ) {
         violations.push(
-          `adjacent indexed pair (${prev.point} -> ${cur.point}) changeSummary {added:${cs.added}, modified:${cs.modified}, deleted:${cs.deleted}} != diff summary {added:${expected.added}, modified:${expected.modified}, deleted:${expected.deleted}}`
+          `adjacent indexed pair (${prev.point} -> ${cur.point}) changeSummary {added:${cs.added}, modified:${cs.modified}, deleted:${cs.deleted}} != diff summary {added:${expected.added}, modified:${String(expected.modified)}, deleted:${expected.deleted}}`
         )
       }
     }
