@@ -185,8 +185,9 @@ if getent group systemd-journal >/dev/null; then
   usermod -a -G systemd-journal server-ops
 fi
 # V3: dedicated low-privilege 24h oncall user physically isolated from vaults.d/ and docker
-id server-ops-oncall >/dev/null 2>&1 || useradd --system --gid server-ops-read --home-dir /nonexistent --shell /usr/sbin/nologin server-ops-oncall
-usermod -a -G server-ops-admin server-ops-oncall
+getent group server-ops-oncall >/dev/null || groupadd --system server-ops-oncall
+id server-ops-oncall >/dev/null 2>&1 || useradd --system --gid server-ops-oncall --home-dir /nonexistent --shell /usr/sbin/nologin server-ops-oncall
+usermod -a -G server-ops-read,server-ops-admin server-ops-oncall
 # B1 remediation: explicitly revoke docker group membership if previously granted
 if getent group docker >/dev/null && id -nG server-ops 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
   gpasswd -d server-ops docker >/dev/null 2>&1 || true
@@ -451,8 +452,13 @@ rollback_tx() {
   systemctl daemon-reload || return 1
   if "$was_enabled"; then systemctl enable "$unit" || return 1; fi
   if "$was_active"; then
-    systemctl reset-failed "$unit" 2>/dev/null || true
+    systemctl reset-failed "$unit" "$oncall_unit" 2>/dev/null || true
     systemctl restart "$unit" && ready "$old_version"
+    for companion in "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"; do
+      if [ -f "$systemd_dir/$companion" ]; then
+        systemctl start "$companion" 2>/dev/null || true
+      fi
+    done
   fi
 }
 
