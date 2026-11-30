@@ -18,6 +18,26 @@
       },
       "versions": [
         {
+          "version": "0.5.0-beta.1",
+          "publishTimestamp": 1795997194,
+          "engines": {
+            "dsh": ">=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1"
+          },
+          "compatibility": {
+            "dshReleases": {
+              "0.2.0-rc.2+": "compatible",
+              "0.2.1-rc.2+": "compatible",
+              "0.2.2-rc.1+": "compatible",
+              "0.2.2-rc.3+": "compatible",
+              "0.2.2-rc.5+": "compatible"
+            }
+          },
+          "source": {
+            "type": "npm",
+            "registry": "https://registry.npmjs.org/"
+          }
+        },
+        {
           "version": "0.4.0-beta.5",
           "publishTimestamp": 1795932077,
           "engines": {
