@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 1 as const
 export const PACKAGE_NAME = 'dsh-server-ops-agent' as const
-export const PACKAGE_VERSION = '0.5.0-beta.1' as const
+export const PACKAGE_VERSION = '0.5.0-beta.2' as const
 
 export const MAX_REQUEST_BYTES = 1024 * 1024
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -51,7 +51,8 @@ export const ADMIN_VERBS = [
   'agent.decide',
   'agent.run.record',
   'agent.proposal.create',
-  'agent.cooldown.record'
+  'agent.cooldown.record',
+  'oncall.meta.report'
 ] as const
 
 export type ReadVerb = (typeof READ_VERBS)[number]
@@ -1034,6 +1035,36 @@ export interface AgentDecideResponse {
   job?: JobStatus
 }
 
+export interface OncallMeta {
+  llmConfigured: boolean
+  llmModel: string | null
+  llmBaseUrl: string | null
+  notifierConfigured: boolean
+  updatedAt: number
+}
+
+export function isPublicModelName(model: unknown): model is string {
+  return typeof model === 'string' && /^[a-zA-Z0-9_.:/-]{1,256}$/.test(model) && !model.includes('://')
+}
+
+export function validateOncallMeta(data: Record<string, unknown>): OncallMeta {
+  const { llmConfigured, llmModel, llmBaseUrl, notifierConfigured, updatedAt } = data
+  const keys = ['llmConfigured', 'llmModel', 'llmBaseUrl', 'notifierConfigured', 'updatedAt']
+  if (Object.keys(data).some(k => !keys.includes(k)) ||
+      typeof llmConfigured !== 'boolean' || typeof notifierConfigured !== 'boolean' ||
+      (llmModel !== null && !isPublicModelName(llmModel)) ||
+      typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt) || updatedAt < 0) {
+    throw new Error('Invalid oncall runtime metadata')
+  }
+  if (llmBaseUrl !== null) {
+    const url = typeof llmBaseUrl === 'string' && URL.canParse(llmBaseUrl) ? new URL(llmBaseUrl) : null
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.origin !== llmBaseUrl) {
+      throw new Error('Invalid oncall provider origin')
+    }
+  }
+  return { llmConfigured, llmModel, llmBaseUrl, notifierConfigured, updatedAt }
+}
+
 export interface OncallConfigStatusResponse {
   schemaVersion: 1
   rulesPath: string
@@ -1421,6 +1452,9 @@ function validateVerbPayload(action: RpcVerb, data: Record<string, unknown>): vo
     }
     case 'cache.prune':
       validateCachePruneRequest(data)
+      break
+    case 'oncall.meta.report':
+      validateOncallMeta(data)
       break
     case 'service.control': {
       if (data.targetType !== 'systemd' && data.targetType !== 'container') {

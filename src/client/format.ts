@@ -30,7 +30,7 @@ export function formatBytes(bytes: number | null | undefined, digits = 1): strin
   return `${sign}${value.toFixed(value >= 100 ? 0 : digits)} ${units[idx]}`
 }
 
-export function formatDelta24h(deltaBytes: number | null | undefined): {
+export function formatDelta24h(deltaBytes: number | null | undefined, lowConfidence = false): {
   label: string
   tone: 'up' | 'down' | 'flat' | 'unknown'
 } {
@@ -38,7 +38,7 @@ export function formatDelta24h(deltaBytes: number | null | undefined): {
     return { label: '采样不足', tone: 'unknown' }
   }
   const mb = deltaBytes / (1024 * 1024)
-  if (Math.abs(mb) < 50) {
+  if (!lowConfidence && Math.abs(mb) < 50) {
     return { label: '平稳', tone: 'flat' }
   }
   if (deltaBytes > 0) {
@@ -52,7 +52,8 @@ export function formatPercent(value: number | null | undefined, digits = 1): str
   return `${value.toFixed(digits)}%`
 }
 
-export function formatDaysLeft(days: number | null | undefined): string {
+export function formatDaysLeft(days: number | null | undefined, volatile = false): string {
+  if (volatile) return '波动较大 · 暂无趋势预估'
   if (days === null || days === undefined || !Number.isFinite(days)) return '暂无增长预估'
   if (days < 1) return '预计不足 1 天写满'
   if (days > 365) return '预计 >365 天'

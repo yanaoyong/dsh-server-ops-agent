@@ -20,6 +20,7 @@ import type {
   HistoryRange,
   IncidentDetailResponse,
   IncidentSampleEvidence,
+  OncallMeta,
   OncallBudgetStatus,
   OncallOverviewSummary,
   ReportDetailRequest,
@@ -100,6 +101,7 @@ const RANGE_SECONDS: Record<HistoryRange, number> = {
 export class ServerLedger {
   readonly db: DatabaseSync
   readonly dbPath: string
+  private checkpointAfterCommit = false
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(stateDir: string) {
@@ -127,9 +129,14 @@ export class ServerLedger {
     try {
       const value = work()
       this.db.exec('COMMIT')
+      if (this.checkpointAfterCommit) {
+        this.checkpointAfterCommit = false
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      }
       return value
     } catch (error) {
       try {
+        this.checkpointAfterCommit = false
         this.db.exec('ROLLBACK')
       } catch {
         // ignore rollback error when already rolled back
@@ -144,6 +151,11 @@ export class ServerLedger {
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=5000;
       PRAGMA foreign_keys=ON;
+
+      CREATE TABLE IF NOT EXISTS oncall_meta(
+        host TEXT PRIMARY KEY,
+        metadata TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS hosts(
         id TEXT PRIMARY KEY,
@@ -318,7 +330,8 @@ export class ServerLedger {
     this.ensureColumn('directory_sizes', 'dev_id', 'INT')
 
     this.db.exec(`
-      CREATE INDEX IF NOT EXISTS samples_host_source_ts ON samples(host, source, ts);
+      DROP INDEX IF EXISTS samples_host_source_ts;
+      CREATE INDEX IF NOT EXISTS samples_host_ts ON samples(host, ts);
       CREATE INDEX IF NOT EXISTS cases_host_opened ON cases(host, opened DESC);
     `)
   }
@@ -1203,6 +1216,8 @@ export class ServerLedger {
     const days = Math.max(1, Math.floor(retentionDays))
     const cutoff = nowTs - days * 86400
     const run = () => {
+      const changes = () => this.db.prepare('SELECT total_changes() AS n').get()!.n
+      const before = changes()
       const s = this.db
         .prepare(
           `DELETE FROM samples
@@ -1224,6 +1239,8 @@ export class ServerLedger {
         .prepare("DELETE FROM agent_proposals WHERE created_at < ? AND status != 'pending'")
         .run(cutoff)
       this.db.prepare('DELETE FROM action_cooldowns WHERE last_attempt_at < ?').run(cutoff)
+      this.db.prepare('DELETE FROM alert_streaks WHERE updated_at < ?').run(nowTs - 7 * 86400)
+      if (changes() !== before) this.checkpointAfterCommit = true
       return {
         samplesDeleted: Number(s.changes),
         journalMinutesDeleted: Number(jm.changes),
@@ -1237,6 +1254,15 @@ export class ServerLedger {
   // -------------------------------------------------------------------------
   // V3 Phase 2: Oncall Agent Runs, L2 Proposals & Cooldowns
   // -------------------------------------------------------------------------
+
+  recordOncallMeta(host: string, meta: OncallMeta): void {
+    this.db.prepare('INSERT OR REPLACE INTO oncall_meta(host, metadata) VALUES (?, ?)').run(host, JSON.stringify(meta))
+  }
+
+  getOncallMeta(host: string): OncallMeta | null {
+    const row = this.db.prepare('SELECT metadata FROM oncall_meta WHERE host=?').get(host)
+    return row ? JSON.parse(String(row.metadata)) as OncallMeta : null
+  }
 
   recordAgentRun(input: {
     id: string
@@ -1725,52 +1751,32 @@ export function evaluateMountDelta24hPoints(
   const gapSec = gaps.reduce((acc, g) => acc + Math.max(0, g[1] - g[0]), 0)
   const coverageRatio = Math.max(0, Math.min(1, (windowSec - gapSec) / windowSec))
 
-  // Positive rawDelta means used bytes increased (available bytes decreased)
+  if (coverageRatio < MIN_EXTRAPOLATION_COVERAGE_RATIO) {
+    return { delta24hBytes: null, estimatedDaysLeft: null, lowConfidence: true }
+  }
+
   const rawDelta = first.availBytes - last.availBytes
-
-  // Detect sharp one-time step jumps (e.g. one-time install/download drop followed by flat usage)
-  let hasStepJump = false
-  if (points.length >= 3) {
-    let maxStepDrop = 0
-    for (let i = 1; i < points.length; i++) {
-      const drop = points[i - 1].availBytes - points[i].availBytes
-      if (drop > maxStepDrop) maxStepDrop = drop
-    }
-    if (maxStepDrop >= STEP_JUMP_MIN_BYTES) {
-      hasStepJump = true
-    } else if (
-      points.length >= 6 &&
-      rawDelta >= 128 * 1024 * 1024 &&
-      maxStepDrop >= rawDelta * 0.6
-    ) {
-      hasStepJump = true
+  const delta24hBytes = Math.round((rawDelta * 86400) / spanSec)
+  if (rawDelta > 0) {
+    const suffixMaxAvail = new Array<number>(points.length)
+    let maxAvail = -Infinity
+    for (let i = points.length - 1; i >= 0; i--) {
+      maxAvail = Math.max(maxAvail, points[i].availBytes)
+      suffixMaxAvail[i] = maxAvail
     }
 
-    // Also detect multi-sample burst drop within any 5-minute window (>= 512 MiB and >= 60% of net change)
-    if (!hasStepJump && rawDelta >= STEP_JUMP_MIN_BYTES) {
-      let left = 0
-      for (let right = 1; right < points.length; right++) {
-        while (left < right && points[right].ts - points[left].ts > 300) {
-          left++
-        }
-        const burstDrop = points[left].availBytes - points[right].availBytes
-        if (burstDrop >= STEP_JUMP_MIN_BYTES && burstDrop >= rawDelta * 0.6) {
-          hasStepJump = true
-          break
-        }
+    // Suffix maxima only decrease, so the latest eligible end has the largest retained drop.
+    let right = 1
+    for (let left = 0; left < points.length - 1; left++) {
+      right = Math.max(right, left + 1) // Always consider an individual step, even across a gap.
+      while (right + 1 < points.length && points[right + 1].ts - points[left].ts <= 300) right++
+      const retainedDrop = points[left].availBytes - suffixMaxAvail[right]
+      if (retainedDrop >= STEP_JUMP_MIN_BYTES ||
+          (points.length >= 6 && rawDelta >= 128 * 1024 * 1024 && retainedDrop >= rawDelta * 0.6)) {
+        return { delta24hBytes, estimatedDaysLeft: null, lowConfidence: true }
       }
     }
   }
-
-  if (coverageRatio < MIN_EXTRAPOLATION_COVERAGE_RATIO || hasStepJump) {
-    return {
-      delta24hBytes: null,
-      estimatedDaysLeft: null,
-      lowConfidence: true
-    }
-  }
-
-  const delta24hBytes = Math.round((rawDelta * 86400) / spanSec)
   const estimatedDaysLeft =
     delta24hBytes > 0 ? Number((last.availBytes / delta24hBytes).toFixed(1)) : null
 

@@ -407,6 +407,9 @@ export function SettingsDrawer({
                 <div className="ops-server-item">
                   <div className="ops-server-meta">
                     <strong className="ops-truncate">运行姿态与预算</strong>
+                    {oncallCfg.llmConfigured && (oncallCfg.llmModel || oncallCfg.llmBaseUrl) && (
+                      <span className="ops-caption">{[oncallCfg.llmModel, oncallCfg.llmBaseUrl].filter(Boolean).join(' · ')}</span>
+                    )}
                     <span className="ops-caption ops-tabular ops-truncate">
                       当日 {oncallCfg.budget.runsToday}/{oncallCfg.budget.maxDailyRuns} 次 · {oncallCfg.budget.tokensToday}/{oncallCfg.budget.maxDailyTokens} tokens
                     </span>

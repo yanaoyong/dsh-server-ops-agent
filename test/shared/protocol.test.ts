@@ -72,7 +72,8 @@ describe('protocol constants and verb routing', () => {
       'agent.decide',
       'agent.run.record',
       'agent.proposal.create',
-      'agent.cooldown.record'
+      'agent.cooldown.record',
+      'oncall.meta.report'
     ])
 
     const readSet = new Set<string>(READ_VERBS)

@@ -232,6 +232,17 @@ describe('Gate A7 · V3 Phase 3 (Backup Advisor, Mass-Deletion, Trend Precursor 
     const actConfident = ledger.queryActivityList('a7-host', { kind: 'all', limit: 30 })
     expect(actConfident.items.some((i) => i.title.includes('趋势前兆：/data'))).toBe(true)
 
+    const renewed = makeProbe(74.8, nowTs2 + 60)
+    renewed.certs![0].daysLeft = 90
+    const snapshotsFile = path.join(vaultDir, 'snapshots.json')
+    const catalog = JSON.parse(readFileSync(snapshotsFile, 'utf8'))
+    catalog.snapshots[0].changeSummary = { added: 1, deleted: 0, modified: 0, totalFiles: 5 }
+    writeFileSync(snapshotsFile, JSON.stringify(catalog))
+    await sampler.ingestProbeResult(renewed, nowTs2 + 60)
+    const openSignals = ledger.getActiveIncidents('a7-host').map(inc => inc.signal)
+    expect(openSignals).not.toContain('precursor:tls:app.example.com')
+    expect(openSignals).not.toContain('backup:mass-deletion')
+
     ledger.close()
   })
 

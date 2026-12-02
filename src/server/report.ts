@@ -338,8 +338,8 @@ export function renderDailyReport(input: PureReportInput): ReportDetailResponse 
   for (const [mount, st] of [...mountStats.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(0, 3)) {
     let deltaStr = ''
     const deltaEval = evaluateMountDelta24hPoints(st.availPoints, windowStart, windowEnd, sampleIntervalSec)
-    if (deltaEval.delta24hBytes !== null && !deltaEval.lowConfidence) {
-      deltaStr = `（${formatGiB(deltaEval.delta24hBytes)}/24h）`
+    if (deltaEval.delta24hBytes !== null) {
+      deltaStr = `（${formatGiB(deltaEval.delta24hBytes)}/24h）${deltaEval.lowConfidence ? '（波动较大）' : ''}`
     }
     mountParts.push(`${mount} ${st.latestPct.toFixed(1)}%${deltaStr}`)
   }

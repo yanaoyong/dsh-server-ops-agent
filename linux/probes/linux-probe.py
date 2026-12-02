@@ -6,7 +6,8 @@ Zero raw log bodies leave the host. Zero hardcoded personal hosts, paths, or cre
 """
 
 import collections
-import concurrent.futures
+import queue
+import threading
 import grp
 import hashlib
 import json
@@ -507,6 +508,38 @@ def _probe_single_http(cfg, now_ts):
     return item
 
 
+def _bounded_probe_results(items, probe, max_workers, budget):
+    """Return completed (value, error) pairs by index within one shared deadline."""
+    jobs = queue.Queue()
+    completed = queue.Queue()
+    for index, item in enumerate(items):
+        jobs.put((index, item))
+    deadline = time.monotonic() + budget
+
+    def worker():
+        while time.monotonic() < deadline:
+            try:
+                index, item = jobs.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                completed.put((index, probe(item), None))
+            except Exception as err:
+                completed.put((index, None, str(err)[:160]))
+
+    for _ in range(min(max_workers, len(items))):
+        threading.Thread(target=worker, daemon=True).start()
+
+    results = {}
+    while len(results) < len(items):
+        try:
+            index, value, error = completed.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        results[index] = (value, error)
+    return results
+
+
 def collect_http_probes(profile, now_ts):
     raw_configs = profile.get('httpProbes') or []
     configs = [
@@ -515,38 +548,19 @@ def collect_http_probes(profile, now_ts):
     ]
     if not configs:
         return []
-    if len(configs) == 1:
-        return [_probe_single_http(configs[0], now_ts)]
-
-    workers = min(6, len(configs))
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    try:
-        futures = [pool.submit(_probe_single_http, cfg, now_ts) for cfg in configs]
-        concurrent.futures.wait(futures, timeout=12.0)
-        results = []
-        for cfg, fut in zip(configs, futures):
-            if fut.done():
-                try:
-                    results.append(fut.result())
-                    continue
-                except Exception as err:
-                    err_msg = str(err)[:160]
-            else:
-                err_msg = 'http probe budget exceeded'
-            item = {
-                'id': cfg.get('id'),
-                'url': cfg.get('url'),
-                'statusCode': None,
-                'latencyMs': None,
-                'checkedAt': now_ts,
-                'error': err_msg,
-            }
+    completed = _bounded_probe_results(configs, lambda cfg: _probe_single_http(cfg, now_ts), 6, 15.0)
+    results = []
+    for index, cfg in enumerate(configs):
+        result, error = completed.get(index, (None, 'http probe budget exceeded'))
+        if error is None:
+            results.append(result)
+        else:
+            item = {'id': cfg['id'], 'url': cfg['url'], 'statusCode': None, 'latencyMs': None,
+                    'checkedAt': now_ts, 'error': error}
             if cfg.get('label'):
                 item['label'] = cfg['label']
             results.append(item)
-        return results
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    return results
 
 
 def parse_caddyfile_hosts(caddyfile_path):
@@ -691,22 +705,8 @@ def collect_tls_certs(profile, now_ts):
         return cached_hit
 
     ctx = ssl.create_default_context()
-    workers = min(8, len(hosts))
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    fresh_by_host = {}
-    try:
-        futures = {pool.submit(_probe_single_tls_cert, host, ctx, now_ts): host for host in hosts}
-        done, _ = concurrent.futures.wait(futures.keys(), timeout=6.0)
-        for fut in done:
-            host = futures[fut]
-            try:
-                res = fut.result()
-                if res is not None:
-                    fresh_by_host[host] = res
-            except Exception:
-                pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    completed = _bounded_probe_results(hosts, lambda host: _probe_single_tls_cert(host, ctx, now_ts), 8, 6.0)
+    fresh_by_host = {hosts[i]: cert for i, (cert, _) in completed.items() if cert is not None}
 
     certs = []
     for host in hosts:

@@ -108,7 +108,7 @@ export function OverviewTab({
 
   function renderMountRow(mount: MountMetricSummary) {
     const isExpanded = expandedMount === mount.mount
-    const delta = formatDelta24h(mount.delta24hBytes)
+    const delta = formatDelta24h(mount.delta24hBytes, mount.lowConfidence)
     const activeMountHist = isExpanded ? mountHistory.data : undefined
 
     return (
@@ -143,7 +143,7 @@ export function OverviewTab({
               已用 {formatBytes(mount.usedBytes)} / 共 {formatBytes(mount.totalBytes)}（余 {formatBytes(mount.availBytes)}）
             </span>
             <span className="ops-caption">
-              {formatDaysLeft(mount.estimatedDaysLeft)} · {isExpanded ? '收起趋势 ▲' : '查看增长 ▾'}
+              {formatDaysLeft(mount.estimatedDaysLeft, mount.delta24hBytes != null && mount.lowConfidence)} · {isExpanded ? '收起趋势 ▲' : '查看增长 ▾'}
             </span>
           </div>
         </button>

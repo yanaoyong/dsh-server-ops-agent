@@ -51,6 +51,7 @@ ADMIN_VERBS = frozenset((
     'agent.run.record',
     'agent.proposal.create',
     'agent.cooldown.record',
+    'oncall.meta.report',
 ))
 
 

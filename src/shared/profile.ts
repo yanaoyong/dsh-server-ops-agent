@@ -1,4 +1,4 @@
-import type { BackupEngine, VaultProvider } from './protocol.js'
+import { validateUnitName, type BackupEngine, type VaultProvider } from './protocol.js'
 
 // ---------------------------------------------------------------------------
 // Profile Schema Types (Strictly Read-Only Monitoring + Pure-Function Reports)
@@ -86,6 +86,7 @@ export interface OpsProfile {
   dailyReportHour: number
   sampleIntervalSec: number
   storage?: StorageConfig
+  ignoreFailedUnits?: string[]
   watchDirs?: string[]
   thresholds: ThresholdsConfig
   containers: ContainerWatchConfig[]
@@ -147,6 +148,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'dailyReportHour',
   'sampleIntervalSec',
   'storage',
+  'ignoreFailedUnits',
   'watchDirs',
   'thresholds',
   'containers',
@@ -629,6 +631,10 @@ export function validateProfile(raw: unknown): OpsProfile {
       : assertIntegerRange(obj.sampleIntervalSec, 'profile.sampleIntervalSec', 15, 3600)
 
   const storage = validateStorage(obj.storage)
+  if (obj.ignoreFailedUnits !== undefined && !Array.isArray(obj.ignoreFailedUnits)) {
+    throw new Error('profile.ignoreFailedUnits must be an array')
+  }
+  const ignoreFailedUnits = obj.ignoreFailedUnits?.map(validateUnitName)
   const watchDirs = validateWatchDirs(obj.watchDirs)
   const thresholds = validateThresholds(obj.thresholds)
   const containers = validateContainers(obj.containers)
@@ -648,6 +654,7 @@ export function validateProfile(raw: unknown): OpsProfile {
     dailyReportHour,
     sampleIntervalSec,
     ...(storage !== undefined ? { storage } : {}),
+    ...(ignoreFailedUnits !== undefined ? { ignoreFailedUnits } : {}),
     ...(watchDirs !== undefined ? { watchDirs } : {}),
     thresholds,
     containers,

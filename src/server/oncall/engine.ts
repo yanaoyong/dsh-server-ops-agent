@@ -45,6 +45,7 @@ export interface OncallRpcAdapter {
 }
 
 export interface OncallNotifierAdapter {
+  hasChannels?(): boolean
   notify(event: {
     severity: 'info' | 'warn' | 'bad'
     title: string
@@ -99,7 +100,8 @@ export class OncallEngine {
     // Step 1 (L0): Gather bounded read-only evidence strictly within maxSteps
     let stepsUsed = 0
     const evidence: Record<string, unknown> = {
-      event: { kind: event.kind, refId: event.refId ?? null, title: event.title, signal: event.signal ?? null }
+      event: { kind: event.kind, refId: event.refId ?? null, title: event.title, signal: event.signal ?? null,
+        ...(event.detail?.relatedIncidents ? { relatedIncidents: event.detail.relatedIncidents } : {}) }
     }
 
     const safeL0Read = async (key: string, action: string, data: Record<string, unknown> = {}) => {

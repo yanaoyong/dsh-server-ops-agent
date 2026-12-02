@@ -1354,20 +1354,31 @@ def execute_service_control(payload, dry_run: bool):
         if dry_run:
             return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True, 'dryRun': True}
         cmd = ['systemctl', 'reload-or-restart' if operation == 'reload' else 'restart', target]
-        rc, _, stderr = run_monitored_command(cmd, {'PATH': '/usr/local/bin:/usr/bin:/bin'}, timeout_sec=30)
-        if rc != 0:
-            raise ValueError(f'systemctl {operation} {target} failed (rc={rc}): {stderr.strip()[:200]}')
-        return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True}
+        verify_cmd = ['systemctl', 'is-active', target]
+        expected = 'active'
+    else:
+        if not isinstance(target, str) or not CONTAINER_NAME_RE.fullmatch(target) or '..' in target:
+            raise ValueError('Invalid container name')
+        if dry_run:
+            return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True, 'dryRun': True}
+        cmd = ['docker', 'restart', target] if operation == 'restart' else ['docker', 'kill', '-s', 'HUP', target]
+        verify_cmd = ['docker', 'inspect', '--format', '{{.State.Running}}', target]
+        expected = 'true'
 
-    if not isinstance(target, str) or not CONTAINER_NAME_RE.fullmatch(target) or '..' in target:
-        raise ValueError('Invalid container name')
-    if dry_run:
-        return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True, 'dryRun': True}
-    cmd = ['docker', 'restart', target] if operation == 'restart' else ['docker', 'kill', '-s', 'HUP', target]
-    rc, _, stderr = run_monitored_command(cmd, {'PATH': '/usr/local/bin:/usr/bin:/bin'}, timeout_sec=30)
+    env = {'PATH': '/usr/local/bin:/usr/bin:/bin'}
+    rc, _, stderr = run_monitored_command(cmd, env, timeout_sec=30)
     if rc != 0:
-        raise ValueError(f'docker {operation} {target} failed (rc={rc}): {stderr.strip()[:200]}')
-    return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True}
+        raise ValueError(f'{cmd[0]} {operation} {target} failed (rc={rc}): {stderr.strip()[:200]}')
+    time.sleep(1.5)
+    try:
+        rc, stdout, _ = run_monitored_command(verify_cmd, env, timeout_sec=5)
+        active = rc == 0 and stdout.strip() == expected
+        detail = 'active' if active else f'{target_type} target did not verify as running (rc={rc})'
+    except (OSError, ValueError):
+        active, detail = False, f'{target_type} status check unavailable'
+    return {'targetType': target_type, 'target': target, 'operation': operation, 'executed': True,
+            'verifiedActive': active, 'verifyDetail': detail}
+
 
 
 APT_ARCHIVES = Path('/var/cache/apt/archives')

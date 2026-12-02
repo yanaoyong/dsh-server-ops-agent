@@ -2,6 +2,27 @@
 
 All notable changes to `dsh-server-ops-agent` are documented in this file.
 
+## [0.5.0-beta.2] - 2026-12-03
+
+### Fixed & Improved
+- **Disk 24h Delta & Transient Spike Handling (`src/server/ledger.ts`, `src/server/report.ts`, `src/client/format.ts`, `src/client/tabs/OverviewTab.tsx`)**:
+  - Updated `evaluateMountDelta24hPoints` to measure retained drops via suffix maxima (`suffixMaxAvail`) so periodic transient spikes (e.g., 6-hourly backup staging or temporary build caches that subsequently free up) no longer trigger false `lowConfidence: true` blanking of 24h growth and days-left forecasts.
+  - Preserved real observed `delta24hBytes` on genuine permanent step jumps when sampling coverage is ≥80% while still suppressing linear days-left extrapolation (`INV-extrapolate`), and updated Overview UI / daily report formatting to display `波动较大 · 暂无趋势预估` instead of falsely displaying `采样不足`.
+- **Harmless Failed Systemd Unit Filtering (`src/shared/profile.ts`, `src/server/sampler.ts`)**:
+  - Added optional `ignoreFailedUnits` allowlist to `profile.yaml` (validated via `validateUnitName` with `.service` normalization) so benign cloud-VM failures such as `fwupd-refresh.service` no longer hold the dashboard permanently in `bad` status.
+- **Authoritative L1 `service.control` Post-Restart Verification (`linux/job-runner.py`, `src/server/oncall/runner.ts`)**:
+  - Added direct post-action read-only verification (`systemctl is-active` / `docker inspect --format '{{.State.Running}}'`) returning `verifiedActive` and `verifyDetail` in job receipts, eliminating false L1 failures and L2 circuit-breaker escalations caused by reading stale 60-second cached `overview` snapshots.
+- **Precursor Alert Auto-Close & Transient Headline Consistency (`src/server/sampler.ts`)**:
+  - Added `'ok'` recovery observation branches for `precursor:tls:*` (after cert renewal) and `backup:mass-deletion` (after clean follow-up snapshot) so resolved precursor incidents auto-close.
+  - Corrected overview headline when `overallStatus === 'bad'` with zero confirmed active incidents to `检测到瞬时指标异常（确认中）` instead of `全部核心指标与服务运行正常`.
+- **24h Oncall LLM Resilience, Coalescing & Non-Secret Runtime Metadata (`src/server/oncall/`, `src/server/daemon.ts`, `src/server/ledger.ts`, `src/client/components/SettingsDrawer.tsx`)**:
+  - Added 1 automatic backoff retry on transient LLM network/timeout/HTTP 429/5xx failures in `FetchOncallLlmClient`.
+  - Coalesced multiple unseen open incidents detected in the same `tickOnce()` into a single correlated LLM analysis run with `relatedIncidents`.
+  - Added admin-only `oncall.meta.report` RPC persisted in `oncall_meta` (strictly non-secret: `llmConfigured`, validated `llmModel`, sanitized origin-only `llmBaseUrl`, `notifierConfigured`), fixing hardcoded `null` fields in `oncall.config.status` / Settings Drawer and preventing single transient fallback runs from falsely flipping `llmConfigured` to `false`.
+- **SQLite Index Hygiene & Probe Daemon Threads (`src/server/ledger.ts`, `linux/probes/linux-probe.py`)**:
+  - Dropped unused `samples_host_source_ts` index, added `samples_host_ts`, pruned stale `alert_streaks` older than 7 days, and triggered post-commit `PRAGMA wal_checkpoint(TRUNCATE)` after retention deletes.
+  - Replaced `ThreadPoolExecutor` in HTTP/TLS probes with bounded daemon threads so hung sockets never block Python process exit, and aligned multi-probe HTTP wait budget to `15.0s`.
+
 ## [0.5.0-beta.1] - 2026-11-30
 
 ### Added

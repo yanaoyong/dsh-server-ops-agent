@@ -1,4 +1,4 @@
-import { validateCachePruneRequest } from '../shared/protocol.js'
+import { validateOncallMeta, validateCachePruneRequest } from '../shared/protocol.js'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, chownSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
@@ -445,9 +445,9 @@ export class ServerOpsDaemon {
       case 'overview': {
         const base = this.sampler.getLatestOverview()
         const { rules } = loadRulesFromDisk(this.rulesPath)
-        const llmRuns = this.ledger.queryAgentRuns(host, { limit: 1 })
-        const inferredLlmActive = llmRuns.length > 0 && llmRuns[0].mode === 'llm'
-        const oncallSummary = this.ledger.getOncallOverviewSummary(host, rules, inferredLlmActive, this.nowFn())
+        const llmConfigured = this.ledger.getOncallMeta(host)?.llmConfigured ??
+          (this.ledger.queryAgentRuns(host, { limit: 1 })[0]?.mode === 'llm')
+        const oncallSummary = this.ledger.getOncallOverviewSummary(host, rules, llmConfigured, this.nowFn())
         return {
           ...base,
           oncallSummary
@@ -572,8 +572,8 @@ export class ServerOpsDaemon {
         const nowTs = this.nowFn()
         const dayKey = formatCalendarDayKey(nowTs, rules.budget.timezone)
         const usage = this.ledger.getDailyBudgetUsage(host, dayKey)
-        const latestRun = this.ledger.queryAgentRuns(host, { limit: 1 })[0]
-        const llmConfigured = Boolean(latestRun && latestRun.mode === 'llm')
+        const meta = this.ledger.getOncallMeta(host)
+        const llmConfigured = meta?.llmConfigured ?? (this.ledger.queryAgentRuns(host, { limit: 1 })[0]?.mode === 'llm')
         return {
           schemaVersion: 1,
           rulesPath: this.rulesPath,
@@ -581,9 +581,9 @@ export class ServerOpsDaemon {
           ...(error ? { rulesError: error } : {}),
           rules: rules as unknown as Record<string, unknown>,
           llmConfigured,
-          llmModel: null,
-          llmBaseUrl: null,
-          notifierConfigured: false,
+          llmModel: meta?.llmModel ?? null,
+          llmBaseUrl: meta?.llmBaseUrl ?? null,
+          notifierConfigured: meta?.notifierConfigured ?? false,
           budget: {
             dayKey,
             runsToday: usage.runs,
@@ -709,6 +709,10 @@ export class ServerOpsDaemon {
           ...(job ? { job } : {})
         } satisfies AgentDecideResponse
       }
+
+      case 'oncall.meta.report':
+        this.ledger.recordOncallMeta(host, validateOncallMeta(data))
+        return { recorded: true }
 
       case 'agent.run.record': {
         const rec = data as unknown as AgentRunRecord

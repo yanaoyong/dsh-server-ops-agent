@@ -109,6 +109,7 @@ export class OncallServiceRunner {
   private readonly seenIncidentIds = new Set<string>()
   private readonly seenFailedJobIds = new Set<string>()
   private readonly seenReportIds = new Set<string>()
+  private reportedMeta?: string
   private initialized = false
 
   constructor(options: OncallServiceOptions = {}) {
@@ -144,6 +145,10 @@ export class OncallServiceRunner {
         if (job.jobId === jobId && job.state === 'failed') return { jobId, outcome: 'failed', error: job.error }
         if (job.jobId === jobId && job.state === 'done') {
           if (action === 'service.control') {
+            if (typeof job.result?.verifiedActive === 'boolean') {
+              return job.result.verifiedActive ? { jobId, outcome: 'ok' } :
+                { jobId, outcome: 'failed', error: String(job.result.verifyDetail ?? '未确认目标服务恢复') }
+            }
             const overview = await this.callRpc<OverviewResponse>(this.readSock, 'overview', {}, remaining()).catch(() => null)
             if (!overview || overview.stale || overview.offlineCache) return { jobId, outcome: 'failed', error: '服务健康数据已过期' }
             const healthy = params.targetType === 'systemd'
@@ -218,6 +223,18 @@ export class OncallServiceRunner {
       const info = await this.callRpc<ServiceInfo>(this.readSock, 'service-info', {})
       const host = info.hostname ?? info.serverId ?? 'linux-host'
       const { rules } = loadRulesFromDisk(this.rulesPath)
+      const llmInfo = this.llmClient.getPublicInfo()
+      const meta = { llmConfigured: llmInfo.configured, llmModel: llmInfo.model, llmBaseUrl: llmInfo.baseUrl,
+        notifierConfigured: this.notifier?.hasChannels?.() ?? false }
+      const signature = JSON.stringify(meta)
+      if (this.reportedMeta !== signature) {
+        try {
+          await this.callRpc(this.adminSock, 'oncall.meta.report', { ...meta, updatedAt: this.nowFn() })
+          this.reportedMeta = signature
+        } catch {
+          // Older daemons do not support metadata. Keep processing events and retry next tick.
+        }
+      }
       const engine = new OncallEngine({
         host,
         rules,
@@ -245,17 +262,17 @@ export class OncallServiceRunner {
         }
       }
 
-      for (const inc of alerts.items) {
-        if (this.seenIncidentIds.has(inc.id)) continue
-        this.seenIncidentIds.add(inc.id)
-        const isPrecursor =
-          typeof inc.signal === 'string' &&
-          (inc.signal.startsWith('precursor:') || inc.signal === 'backup:mass-deletion')
+      const unseen = alerts.items.filter(inc => !this.seenIncidentIds.has(inc.id))
+      if (unseen.length) {
+        for (const inc of unseen) this.seenIncidentIds.add(inc.id)
+        const isPrecursor = (signal?: string) => signal?.startsWith('precursor:') || signal === 'backup:mass-deletion'
+        const primary = unseen.find(inc => !isPrecursor(inc.signal)) ?? unseen[0]
         await engine.handleEvent({
-          kind: isPrecursor ? 'trend_precursor' : 'incident',
-          refId: inc.id,
-          title: inc.title,
-          signal: inc.signal
+          kind: isPrecursor(primary.signal) ? 'trend_precursor' : 'incident',
+          refId: primary.id,
+          signal: primary.signal,
+          title: [...new Set(unseen.map(inc => inc.title))].join('；'),
+          detail: { relatedIncidents: unseen.map(({ id, title, signal }) => ({ id, title, signal })) }
         })
       }
 

@@ -493,7 +493,8 @@ export class OpsSampler {
     })
 
     // Evaluate Security
-    const failedUnits = raw.failedUnits ?? []
+    const ignoredUnits = new Set(this.profile.ignoreFailedUnits?.map(unit => unit.replace(/\.service$/, '')))
+    const failedUnits = (raw.failedUnits ?? []).filter(u => !ignoredUnits.has(u.unit.replace(/\.service$/, '')))
     const sshFailures5m = raw.ssh?.failures5m ?? 0
     const sshStatus: HealthState = sshFailures5m >= th.sshFailures5m ? 'bad' : 'ok'
     const failedUnitStatus: HealthState = failedUnits.length > 0 ? 'bad' : 'ok'
@@ -790,6 +791,8 @@ export class OpsSampler {
               summary: `TLS 证书临近过期（剩余 ${c.daysLeft} 天）`
             }
           )
+        } else {
+          this.ledger.observe(host, `precursor:tls:${c.host}`, 'ok', { daysLeft: c.daysLeft }, ts, { openCase: false })
         }
       }
 
@@ -818,6 +821,8 @@ export class OpsSampler {
             summary: `最新快照删除 ${latestSnap.changeSummary.deleted ?? 0} 项文件（占比约 ${pct}%），请立即核查是否误删`
           }
         )
+      } else if (latestSnap?.changeSummary?.deleted != null) {
+        this.ledger.observe(host, 'backup:mass-deletion', 'ok', { point: latestSnap.point }, ts, { openCase: false })
       }
     })
 
@@ -888,7 +893,7 @@ export class OpsSampler {
             .join('，')}`
         : overallStatus === 'warn'
           ? '存在预警指标，请留意容量或服务趋势'
-          : '全部核心指标与服务运行正常'
+          : overallStatus === 'bad' ? '检测到瞬时指标异常（确认中）' : '全部核心指标与服务运行正常'
 
     return {
       serverId: this.identity.serverId,

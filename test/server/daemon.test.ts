@@ -127,6 +127,8 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
         'timezone: Asia/Shanghai',
         'dailyReportHour: 7',
         'sampleIntervalSec: 60',
+        'ignoreFailedUnits:',
+        '  - optional',
         'vaults:',
         '  - id: local-restic',
         '    label: Local Restic',
@@ -183,8 +185,43 @@ describe('ServerOpsDaemon dual-socket NDJSON routing, bridge, confirmToken & ide
       nowFn: () => nowRef.value
     })
     openDaemons.push(daemon)
-    return { daemon, tmp, resultsDir }
+    return { daemon, tmp, resultsDir, mockProbe }
   }
+
+  it('filters ignored units before alerting and reports a bad first CPU sample as pending confirmation', async () => {
+    const { daemon, mockProbe } = createTestDaemon({ value: 1764374400 })
+    const unit = { unit: 'optional.service', loadState: 'loaded', activeState: 'failed', subState: 'failed' }
+    mockProbe.failedUnits = [unit]
+    mockProbe.cpu.load15 = 100
+    const transient = await daemon.sampler.collectOnce()
+    expect(transient.metrics.security.failedUnits).toEqual([])
+    expect(transient.health).toMatchObject({ status: 'bad', activeIncidents: 0, headline: '检测到瞬时指标异常（确认中）' })
+    mockProbe.cpu.load15 = 0
+    mockProbe.failedUnits.push({ ...unit, unit: 'required.service' })
+    const failure = await daemon.sampler.collectOnce()
+    expect(failure.metrics.security.failedUnits.map(u => u.unit)).toEqual(['required.service'])
+    expect(failure.health.headline).toContain('systemd 单元失败 (1)')
+  })
+
+  it('persists only admin-reported public metadata across fallback runs', () => {
+    const { daemon } = createTestDaemon({ value: 1764374400 })
+    const rpc = (action: string, data = {}, channel: 'admin' | 'read' = 'admin') =>
+      daemon.dispatchLine(JSON.stringify({ action, data }), channel)
+    const meta = { llmConfigured: true, llmBaseUrl: 'https://example.org', llmModel: 'model',
+      notifierConfigured: true, updatedAt: 1764374400 }
+    expect(rpc('oncall.meta.report', meta, 'read').errorCode).toBe('FORBIDDEN_SOCKET')
+    for (const invalid of [{ ...meta, extra: 'private' }, { ...meta, llmBaseUrl: meta.llmBaseUrl + '/path' }]) {
+      expect(rpc('oncall.meta.report', invalid).errorCode).toBe('INVALID_REQUEST')
+    }
+    const run = { id: 'run-test-1', triggerKind: 'manual', status: 'completed', mode: 'llm', summary: 'test' }
+    expect(rpc('agent.run.record', run).ok).toBe(true)
+    expect(rpc('oncall.config.status', {}, 'read').data).toMatchObject({ llmConfigured: true, llmModel: null })
+    expect(rpc('oncall.meta.report', meta).ok).toBe(true)
+    expect(rpc('agent.run.record', { ...run, id: 'run-test-2', startedAt: meta.updatedAt + 1, mode: 'pure_fallback' }).ok).toBe(true)
+    expect(rpc('oncall.config.status', {}, 'read').data).toMatchObject({ llmConfigured: true, llmModel: 'model',
+      llmBaseUrl: meta.llmBaseUrl, notifierConfigured: true })
+    expect(rpc('overview', {}, 'read').data).toMatchObject({ oncallSummary: { mode: 'llm' } })
+  })
 
   it('persists L1 origin for every automatic verb and queues approved cache proposals as L2', () => {
     const { daemon, tmp } = createTestDaemon({ value: 1764374400 })

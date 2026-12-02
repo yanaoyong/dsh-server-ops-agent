@@ -1,4 +1,4 @@
-# DSH 服务器运维 Agent (`v0.5.0-beta.1`)
+# DSH 服务器运维 Agent (`v0.5.0-beta.2`)
 
 面向 **DeepSeek Harness（DSH）** 的 Linux 24h 规则受控 AI 运维、智能备份时间机器与原生运维会话插件。通过既有 SSH 连接直连服务器上的低权限守护进程，**零公网入站端口、桌面端零常驻后台**，在 DSH 内提供统一的监控总览、四重锁原子时间机器与绑定主机的原生运维 Agent 工作区。
 
@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | **方式 A · 插件市场安装（推荐）** | 直接从 npm 公开源安装 | 在 DSH 左侧进入「插件」→ 添加 `dsh-server-ops-agent@beta` |
 | **方式 B · 公开自定义插件索引** | 自动追踪 beta 版本更新 | 在 DSH 启用「自定义插件索引」→ 添加索引地址：<br>`https://raw.githubusercontent.com/yanaoyong/dsh-server-ops-agent/main/index.json` |
-| **方式 C · GitHub Release 离线包** | 离线环境 / 手动校验 SHA256 | 从 [Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.5.0-beta.1.tgz` 与 `linux-release.tgz`，对照 `SHA256SUMS` 校验后导入 |
+| **方式 C · GitHub Release 离线包** | 离线环境 / 手动校验 SHA256 | 从 [Releases](https://github.com/yanaoyong/dsh-server-ops-agent/releases) 下载 `dsh-server-ops-agent-0.5.0-beta.2.tgz` 与 `linux-release.tgz`，对照 `SHA256SUMS` 校验后导入 |
 
 兼容范围：`engines.dsh` 支持 `>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1`（已实测 `0.2.2-rc.5`）；Linux 服务端支持 **ARM64 / x86_64**（`systemd` + OpenSSH + Python 3 + glibc）。
 
