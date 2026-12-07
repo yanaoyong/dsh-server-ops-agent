@@ -440,6 +440,7 @@ export class OpsSampler {
 
     // Evaluate Mounts (with per-mount thresholds and hysteresis)
     const mounts: MountMetricSummary[] = []
+    const mountCloseOnWarn = new Map<string, boolean>()
     for (const m of raw.mounts) {
       const rule = th.mounts[m.mount]
       const badPct = rule?.badPct ?? th.defaultMountPct
@@ -460,6 +461,12 @@ export class OpsSampler {
           status = 'warn'
         }
       }
+
+      const belowHysteresis =
+        !(this.mountAlarmState.get(m.mount) ?? false) &&
+        m.usedPct < badPct - DEFAULT_HYSTERESIS_PCT &&
+        (m.inodePct === undefined || m.inodePct < inodeBad - DEFAULT_HYSTERESIS_PCT)
+      mountCloseOnWarn.set(m.mount, belowHysteresis)
 
       mounts.push({
         mount: m.mount,
@@ -614,7 +621,11 @@ export class OpsSampler {
           ...(raw.memory.swapUsedPct !== undefined ? { swapUsedPct: raw.memory.swapUsedPct } : {})
         },
         ts,
-        { minConsecutiveBad: 2, title: '可用内存不足' }
+        {
+          minConsecutiveBad: 2,
+          closeOnWarn: !this.memoryAlarmActive && raw.memory.availPct >= th.memAvailPct + DEFAULT_HYSTERESIS_PCT,
+          title: '可用内存不足'
+        }
       )
 
       for (const m of mounts) {
@@ -635,6 +646,7 @@ export class OpsSampler {
           ts,
           {
             minConsecutiveBad: 2,
+            closeOnWarn: mountCloseOnWarn.get(m.mount) ?? false,
             title: `${m.mount} 磁盘使用率超过 ${m.thresholdPct}%`,
             summary: `当前 ${m.usedPct}%（阈值 ${m.thresholdPct}%）`
           }

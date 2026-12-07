@@ -183,4 +183,65 @@ describe('Oncall policy and privileged execution', () => {
   it('executes both cache presets against isolated files, process fixtures and command transcripts', () => {
     execFileSync('/usr/bin/python3', ['-I', '-B', 'test/server/cache-prune.py'], { stdio: 'pipe' })
   })
+
+  it('suppresses flapping identical signal/summary incidents within incidentCooldownSec while allowing distinct incidents', async () => {
+    const tmp = tempDir()
+    const rulesPath = path.join(tmp, 'rules.yaml')
+    writeFileSync(rulesPath, 'schemaVersion: 1\nenabled: true\nl0:\n  enabled: true\n', 'utf8')
+
+    let nowSec = 1796550000
+    let currentAlerts: Array<Record<string, unknown>> = [
+      { id: 'inc-flap-1', kind: 'alert', title: 'systemd 单元失败 (1)', summary: 'dsh-base-baidu-upload.service', status: 'bad', ts: nowSec, closedAt: null, signal: 'systemd-failed', unread: true }
+    ]
+    const recordedRuns: Array<Record<string, unknown>> = []
+
+    const runner = new OncallServiceRunner({
+      runtimeDir: tmp,
+      rulesPath,
+      llmDir: path.join(tmp, 'no-llm'),
+      incidentCooldownSec: 3600,
+      nowFn: () => nowSec,
+      rpc: (async (_sock: string, action: string, data?: Record<string, unknown>) => {
+        if (action === 'service-info') return { hostname: 'flap-host', serverId: 'srv-flap', version: '0.5.0-beta.2', protocolVersion: 1 }
+        if (action === 'oncall.meta.update') return { ok: true }
+        if (action === 'overview') return { hostname: 'flap-host', todayReport: null, metrics: {}, services: {}, health: { status: 'warn' } }
+        if (action === 'activity-list') return { items: currentAlerts, nextCursor: null, unreadAlerts: currentAlerts.length }
+        if (action === 'job.list') return { jobs: [] }
+        if (action === 'agent.runs') return { runs: [], budget: { dayKey: '2026-12-06', runsToday: recordedRuns.length, maxDailyRuns: 30, tokensToday: 0, maxDailyTokens: 200000, exhausted: false }, pendingProposals: 0 }
+        if (action === 'agent.run.record') {
+          if (data) recordedRuns.push(data)
+          return { ok: true }
+        }
+        return {}
+      }) as any
+    })
+
+    // 1st occurrence triggers oncall run
+    await runner.tickOnce()
+    expect(recordedRuns).toHaveLength(1)
+
+    // 2nd flapping occurrence with new incident ID 10 min later (same signal + summary) -> suppressed
+    nowSec += 600
+    currentAlerts = [
+      { id: 'inc-flap-2', kind: 'alert', title: 'systemd 单元失败 (1)', summary: 'dsh-base-baidu-upload.service', status: 'bad', ts: nowSec, closedAt: null, signal: 'systemd-failed', unread: true }
+    ]
+    await runner.tickOnce()
+    expect(recordedRuns).toHaveLength(1)
+
+    // Distinct failing unit inside same window -> NOT suppressed
+    nowSec += 60
+    currentAlerts = [
+      { id: 'inc-other-1', kind: 'alert', title: 'systemd 单元失败 (1)', summary: 'codeg2.service', status: 'bad', ts: nowSec, closedAt: null, signal: 'systemd-failed', unread: true }
+    ]
+    await runner.tickOnce()
+    expect(recordedRuns).toHaveLength(2)
+
+    // Same flapping unit AFTER cooldown expires -> triggers again
+    nowSec += 3700
+    currentAlerts = [
+      { id: 'inc-flap-3', kind: 'alert', title: 'systemd 单元失败 (1)', summary: 'dsh-base-baidu-upload.service', status: 'bad', ts: nowSec, closedAt: null, signal: 'systemd-failed', unread: true }
+    ]
+    await runner.tickOnce()
+    expect(recordedRuns).toHaveLength(3)
+  })
 })

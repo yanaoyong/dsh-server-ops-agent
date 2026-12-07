@@ -703,6 +703,8 @@ def export_duplicity_legacy(
         snapshots = []
         baidu_vault_id = vault_cfg.get('baiduVaultId', 'baidu-cloud')
         google_vault_id = vault_cfg.get('googleVaultId', 'google-drive')
+        baidu_enabled = vault_cfg.get('baiduEnabled', True) is not False and bool(baidu_vault_id)
+        google_enabled = vault_cfg.get('googleEnabled', True) is not False and bool(google_vault_id)
         google_receipts = Path(vault_cfg['googleReceiptsDir']) if vault_cfg.get('googleReceiptsDir') else None
         max_indexed = max(1, int(vault_cfg.get('maxIndexedSnapshots', 3)))
 
@@ -714,9 +716,9 @@ def export_duplicity_legacy(
             if not version or not SNAP_ID_RE.fullmatch(str(version)):
                 continue
             matched_versions.add(version)
-            baidu_ok = (base_dir / 'receipts' / f'{started}.json').is_file()
+            baidu_ok = baidu_enabled and (base_dir / 'receipts' / f'{started}.json').is_file()
             google_ok = False
-            if google_receipts and (google_receipts / f'{started}.json').is_file():
+            if google_enabled and google_receipts and (google_receipts / f'{started}.json').is_file():
                 try:
                     gdata = json.loads((google_receipts / f'{started}.json').read_text(encoding='utf-8'))
                     google_ok = gdata.get('version') == version
@@ -742,9 +744,11 @@ def export_duplicity_legacy(
 
             copies = [
                 {'vaultId': vault_id, 'code': 'L', 'provider': 'local', 'state': 'ok', 'verifiedAt': packed_at},
-                {'vaultId': baidu_vault_id, 'code': 'B', 'provider': 'baidu', 'state': 'ok' if baidu_ok else 'pending', 'verifiedAt': packed_at if baidu_ok else None},
-                {'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': packed_at if google_ok else None},
             ]
+            if baidu_enabled:
+                copies.append({'vaultId': baidu_vault_id, 'code': 'B', 'provider': 'baidu', 'state': 'ok' if baidu_ok else 'pending', 'verifiedAt': packed_at if baidu_ok else None})
+            if google_enabled:
+                copies.append({'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': packed_at if google_ok else None})
             snapshots.append({
                 'point': version,
                 'version': version,

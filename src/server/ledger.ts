@@ -56,6 +56,7 @@ export interface ObserveOptions {
   openCase?: boolean
   minConsecutiveBad?: number
   minConsecutiveOk?: number
+  closeOnWarn?: boolean
   title?: string
   summary?: string
   severity?: HealthState
@@ -102,6 +103,7 @@ export class ServerLedger {
   readonly db: DatabaseSync
   readonly dbPath: string
   private checkpointAfterCommit = false
+  private incrementalVacuumAfterCommit = false
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(stateDir: string) {
@@ -129,6 +131,14 @@ export class ServerLedger {
     try {
       const value = work()
       this.db.exec('COMMIT')
+      if (this.incrementalVacuumAfterCommit) {
+        this.incrementalVacuumAfterCommit = false
+        try {
+          this.db.exec('PRAGMA incremental_vacuum(2000)')
+        } catch {
+          // ignore if auto_vacuum is not enabled on legacy DB yet
+        }
+      }
       if (this.checkpointAfterCommit) {
         this.checkpointAfterCommit = false
         this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -137,6 +147,7 @@ export class ServerLedger {
     } catch (error) {
       try {
         this.checkpointAfterCommit = false
+        this.incrementalVacuumAfterCommit = false
         this.db.exec('ROLLBACK')
       } catch {
         // ignore rollback error when already rolled back
@@ -147,6 +158,7 @@ export class ServerLedger {
 
   private initSchema(): void {
     this.db.exec(`
+      PRAGMA auto_vacuum=INCREMENTAL;
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=5000;
@@ -331,6 +343,7 @@ export class ServerLedger {
 
     this.db.exec(`
       DROP INDEX IF EXISTS samples_host_source_ts;
+      DROP INDEX IF EXISTS samples_dedup_idx;
       CREATE INDEX IF NOT EXISTS samples_host_ts ON samples(host, ts);
       CREATE INDEX IF NOT EXISTS cases_host_opened ON cases(host, opened DESC);
     `)
@@ -490,7 +503,8 @@ export class ServerLedger {
           .run(nextSummary, activeCase.id)
       }
 
-      if (activeCase && state === 'ok' && nextCount >= minConsecutiveOk) {
+      const canClose = state === 'ok' || (options.closeOnWarn === true && state === 'warn')
+      if (activeCase && canClose && nextCount >= minConsecutiveOk) {
         this.db.prepare('UPDATE cases SET closed=? WHERE id=?').run(ts, activeCase.id)
         this.audit(
           activeCase.id,
@@ -1240,7 +1254,10 @@ export class ServerLedger {
         .run(cutoff)
       this.db.prepare('DELETE FROM action_cooldowns WHERE last_attempt_at < ?').run(cutoff)
       this.db.prepare('DELETE FROM alert_streaks WHERE updated_at < ?').run(nowTs - 7 * 86400)
-      if (changes() !== before) this.checkpointAfterCommit = true
+      if (changes() !== before) {
+        this.incrementalVacuumAfterCommit = true
+        this.checkpointAfterCommit = true
+      }
       return {
         samplesDeleted: Number(s.changes),
         journalMinutesDeleted: Number(jm.changes),
@@ -1773,6 +1790,30 @@ export function evaluateMountDelta24hPoints(
       const retainedDrop = points[left].availBytes - suffixMaxAvail[right]
       if (retainedDrop >= STEP_JUMP_MIN_BYTES ||
           (points.length >= 6 && rawDelta >= 128 * 1024 * 1024 && retainedDrop >= rawDelta * 0.6)) {
+        return { delta24hBytes, estimatedDaysLeft: null, lowConfidence: true }
+      }
+    }
+  } else if (rawDelta < 0) {
+    const prefixMaxAvail = new Array<number>(points.length)
+    let maxAvail = -Infinity
+    for (let i = 0; i < points.length; i++) {
+      maxAvail = Math.max(maxAvail, points[i].availBytes)
+      prefixMaxAvail[i] = maxAvail
+    }
+    const suffixMinAvail = new Array<number>(points.length)
+    let minAvail = Infinity
+    for (let i = points.length - 1; i >= 0; i--) {
+      minAvail = Math.min(minAvail, points[i].availBytes)
+      suffixMinAvail[i] = minAvail
+    }
+
+    // Symmetric check for retained sudden cleanup / cache migration jumps (excludes recovered spikes).
+    let right = 1
+    for (let left = 0; left < points.length - 1; left++) {
+      right = Math.max(right, left + 1)
+      while (right + 1 < points.length && points[right + 1].ts - points[left].ts <= 300) right++
+      const retainedGain = suffixMinAvail[right] - prefixMaxAvail[left]
+      if (retainedGain >= STEP_JUMP_MIN_BYTES) {
         return { delta24hBytes, estimatedDaysLeft: null, lowConfidence: true }
       }
     }

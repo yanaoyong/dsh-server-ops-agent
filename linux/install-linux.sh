@@ -613,4 +613,22 @@ systemctl enable "$unit"
 systemctl enable --now "$oncall_unit" "$jobs_path_unit" "$export_timer_unit" "$probe_timer_unit"
 systemctl restart "$oncall_unit" 2>/dev/null || true
 committed=true
+
+# Prune superseded release directories (keep only current + previous) and stale upgrade.* scratch dirs
+cur_real=$(readlink -f "$base/current" 2>/dev/null || true)
+prev_real=$(readlink -f "$base/previous" 2>/dev/null || true)
+for rel_dir in "$base"/releases/release.*; do
+  [ -d "$rel_dir" ] || continue
+  rel_real=$(readlink -f "$rel_dir" 2>/dev/null || printf '%s' "$rel_dir")
+  if [ "$rel_real" != "$cur_real" ] && [ "$rel_real" != "$prev_real" ]; then
+    rm -rf -- "$rel_dir" 2>/dev/null || true
+  fi
+done
+for stale_up in "$base"/upgrade.*; do
+  [ -d "$stale_up" ] || continue
+  if [ "$stale_up" != "$transaction" ]; then
+    rm -rf -- "$stale_up" 2>/dev/null || true
+  fi
+done
+
 echo "server-ops-agent $expected_version is active (node: $node_bin)"

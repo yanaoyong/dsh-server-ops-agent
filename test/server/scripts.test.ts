@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -252,5 +252,88 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
     execFileSync('bash', [switchScript, 'old', '--profile-config', profileCfg], { encoding: 'utf8' })
     const afterOld = JSON.parse(readFileSync(profileCfg, 'utf8')) as { bundles: string[] }
     expect(afterOld.bundles).toEqual(['@deepseek-ai/core', '@local/server-ops-agent'])
+  })
+
+  it('omits baidu remote copy in catalog-export.py when baiduEnabled is false and keeps google-drive', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-nobaidu-'))
+    dirs.push(tmp)
+
+    const vaultsDir = path.join(tmp, 'vaults.d')
+    const catalogRoot = path.join(tmp, 'catalog')
+    const baseDir = path.join(tmp, 'legacy-base')
+    const volumesDir = path.join(baseDir, 'volumes-v2')
+    const sealedDir = path.join(baseDir, 'sealed')
+    const googleReceipts = path.join(baseDir, 'google-receipts')
+    for (const d of [vaultsDir, catalogRoot, volumesDir, sealedDir, googleReceipts]) {
+      mkdirSync(d, { recursive: true })
+    }
+
+    const started = 1796550000
+    const ver = '20261206T100000Z'
+    writeFileSync(path.join(volumesDir, `duplicity-full.${ver}.manifest.gpg`), 'dummy')
+    writeFileSync(path.join(sealedDir, `${started}.json`), JSON.stringify({ started, packed_at: started + 120, version: ver }))
+    writeFileSync(path.join(googleReceipts, `${started}.json`), JSON.stringify({ version: ver }))
+    writeFileSync(
+      path.join(vaultsDir, 'base-workspace.json'),
+      JSON.stringify({
+        id: 'base-workspace',
+        engine: 'duplicity-legacy',
+        baseDir,
+        volumesDir,
+        googleReceiptsDir: googleReceipts,
+        baiduEnabled: false
+      })
+    )
+
+    const exportScript = path.join(rootDir, 'linux/catalog-export.py')
+    execFileSync('/usr/bin/python3', ['-I', exportScript, '--vaults-dir', vaultsDir, '--catalog-root', catalogRoot], {
+      env: { ...process.env, SERVER_OPS_ROOT_UID: String(process.getuid?.() ?? 0) },
+      encoding: 'utf8'
+    })
+
+    const status = JSON.parse(readFileSync(path.join(catalogRoot, 'base-workspace', 'status.json'), 'utf8')) as {
+      remoteCopies: Array<{ code: string; provider: string; status: string }>
+    }
+    expect(status.remoteCopies.map((r) => r.provider)).toEqual(['google-drive'])
+    expect(status.remoteCopies[0]).toMatchObject({ code: 'G', status: 'ok' })
+
+    const snaps = JSON.parse(readFileSync(path.join(catalogRoot, 'base-workspace', 'snapshots.json'), 'utf8')) as {
+      snapshots: Array<{ copies: Array<{ code: string; provider: string }> }>
+    }
+    expect(snaps.snapshots[0].copies.map((c) => c.code)).toEqual(['L', 'G'])
+  })
+
+  it('prefers fresh root-exported dir-sizes.json in linux-probe.py', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'server-ops-dirprobe-'))
+    dirs.push(tmp)
+    const probesDir = path.join(tmp, 'probes')
+    mkdirSync(probesDir, { recursive: true })
+    const nowTs = Math.floor(Date.now() / 1000)
+    const rootDev = statSync('/').dev
+    writeFileSync(
+      path.join(probesDir, 'dir-sizes.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        collectedAt: nowTs - 10,
+        directories: [
+          { path: '/var/lib/codeg2', bytes: 32212254720, stDev: rootDev },
+          { path: '/var/lib/containerd', bytes: 9663676416, stDev: rootDev }
+        ]
+      })
+    )
+
+    const probePath = path.join(rootDir, 'linux/probes/linux-probe.py')
+    const out = execFileSync('/usr/bin/python3', ['-I', probePath], {
+      input: JSON.stringify({ sampleIntervalSec: 60 }),
+      env: { ...process.env, SERVER_OPS_PROBES_DIR: probesDir },
+      encoding: 'utf8'
+    })
+    const parsed = JSON.parse(out.trim()) as { directorySizes: Array<{ path: string; bytes: number }> }
+    expect(parsed.directorySizes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: '/var/lib/codeg2', bytes: 32212254720 }),
+        expect.objectContaining({ path: '/var/lib/containerd', bytes: 9663676416 })
+      ])
+    )
   })
 })

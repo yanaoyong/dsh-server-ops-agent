@@ -173,20 +173,21 @@ def parse_yaml_scalar(raw: str):
 
 
 def parse_profile_sections(text: str) -> dict:
-    """Zero-dependency parser for containers and supervisorChecks sections of profile.yaml (or JSON)."""
+    """Zero-dependency parser for containers, supervisorChecks, and watchDirs sections of profile.yaml (or JSON)."""
     stripped = text.strip()
     if not stripped:
-        return {'containers': [], 'supervisorChecks': []}
+        return {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
     if stripped.startswith('{'):
         data = json.loads(stripped)
         if not isinstance(data, dict):
-            return {'containers': [], 'supervisorChecks': []}
+            return {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
         return {
             'containers': data.get('containers') if isinstance(data.get('containers'), list) else [],
             'supervisorChecks': data.get('supervisorChecks') if isinstance(data.get('supervisorChecks'), list) else [],
+            'watchDirs': data.get('watchDirs') if isinstance(data.get('watchDirs'), list) else [],
         }
 
-    result = {'containers': [], 'supervisorChecks': []}
+    result = {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
     current_section = None
     current_item = None
     current_list_key = None
@@ -207,7 +208,7 @@ def parse_profile_sections(text: str) -> dict:
                 continue
             key = key.strip()
             val = val.strip()
-            if key in ('containers', 'supervisorChecks'):
+            if key in ('containers', 'supervisorChecks', 'watchDirs'):
                 if val == '[]':
                     result[key] = []
                     current_section = None
@@ -222,6 +223,13 @@ def parse_profile_sections(text: str) -> dict:
             continue
 
         if current_section is None:
+            continue
+
+        if current_section == 'watchDirs':
+            if body.startswith('- '):
+                val = parse_yaml_scalar(body[2:].strip())
+                if isinstance(val, str) and val:
+                    result['watchDirs'].append(val)
             continue
 
         if body.startswith('- '):
@@ -264,11 +272,11 @@ def load_profile_config(profile_path: Path) -> dict:
     try:
         fd = os.open(str(profile_path), flags)
     except OSError:
-        return {'containers': [], 'supervisorChecks': []}
+        return {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
-            return {'containers': [], 'supervisorChecks': []}
+            return {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
         with os.fdopen(fd, 'r', encoding='utf-8') as fh:
             return parse_profile_sections(fh.read())
     except Exception:
@@ -276,7 +284,7 @@ def load_profile_config(profile_path: Path) -> dict:
             os.close(fd)
         except OSError:
             pass
-        return {'containers': [], 'supervisorChecks': []}
+        return {'containers': [], 'supervisorChecks': [], 'watchDirs': []}
 
 
 def run_cmd(args, timeout=8):
@@ -478,6 +486,161 @@ def collect_supervisor_checks(configs, now_ts: int):
     return results
 
 
+DIR_SIZES_REFRESH_SEC = 600
+VIRTUAL_DIR_PREFIXES = frozenset((
+    '/proc', '/sys', '/dev', '/run', '/snap', '/lost+found', '/tmp',
+    '/Volumes', '/System', '/cores', '/net', '/home',
+))
+IGNORED_MOUNT_FS = frozenset((
+    'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'securityfs',
+    'cgroup', 'cgroup2', 'pstore', 'efivarfs', 'bpf', 'autofs',
+    'mqueue', 'hugetlbfs', 'debugfs', 'tracefs', 'fusectl', 'configfs',
+    'ramfs', 'overlay', 'squashfs', 'nsfs', 'rpc_pipefs', 'binfmt_misc',
+    'fuse.lxcfs', 'fuse.portal',
+))
+
+
+def should_refresh_dir_sizes(probes_fd: int, now_ts: int) -> bool:
+    if os.environ.get('SERVER_OPS_FORCE_DIR_SIZES') == '1':
+        return True
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open('dir-sizes.json', flags, dir_fd=probes_fd)
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            os.close(fd)
+            return True
+        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        collected_at = data.get('collectedAt') if isinstance(data, dict) else None
+        if isinstance(collected_at, (int, float)) and 0 <= now_ts - int(collected_at) < DIR_SIZES_REFRESH_SEC:
+            return False
+    except (OSError, ValueError):
+        return True
+    return True
+
+
+def collect_root_directory_sizes(watch_dirs, now_ts: int):
+    """Collect read-only byte totals for watchDirs and system directories as root (no filenames leaked)."""
+    mount_devs = {}
+    try:
+        mount_devs['/'] = os.stat('/').st_dev
+    except OSError:
+        return None
+    try:
+        with open('/proc/mounts', 'r', encoding='utf-8') as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                dev, mnt, fstype = parts[0], parts[1].replace('\\040', ' '), parts[2]
+                if fstype in IGNORED_MOUNT_FS or not dev.startswith('/dev/'):
+                    continue
+                if mnt.startswith('/snap/') or mnt.startswith('/boot/efi'):
+                    continue
+                try:
+                    mount_devs[mnt] = os.stat(mnt).st_dev
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    candidates = []
+    seen = set()
+
+    def add_candidate(dir_path: str, expected_dev=None):
+        if not isinstance(dir_path, str):
+            return
+        norm = dir_path.rstrip('/') or '/'
+        if (
+            norm == '/'
+            or norm in seen
+            or norm in VIRTUAL_DIR_PREFIXES
+            or '..' in norm
+            or not SAFE_ABS_PATH_RE.fullmatch(norm)
+        ):
+            return
+        try:
+            st = os.lstat(norm)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
+        if expected_dev is not None and st.st_dev != expected_dev:
+            return
+        seen.add(norm)
+        candidates.append((norm, st.st_dev))
+
+    root_dev = mount_devs.get('/')
+    # 1. Explicit profile watchDirs (respecting actual st_dev)
+    for wd in watch_dirs or []:
+        if isinstance(wd, str) and wd.startswith('/'):
+            add_candidate(wd)
+
+    # 2. Root-partition directories (strictly same st_dev as '/')
+    if root_dev is not None:
+        for base in ('/var/lib', '/var/cache', '/var/log', '/root', '/opt', '/usr/local', '/etc'):
+            add_candidate(base, root_dev)
+        for parent in ('/var/lib', '/var/cache'):
+            try:
+                for name in sorted(os.listdir(parent))[:24]:
+                    if name.startswith('.'):
+                        continue
+                    add_candidate(os.path.join(parent, name), root_dev)
+            except OSError:
+                pass
+
+    # 3. Direct subdirectories of non-root mounts (strictly same st_dev as that mount)
+    for mp, mdev in sorted(mount_devs.items()):
+        if mp == '/':
+            continue
+        try:
+            for name in sorted(os.listdir(mp))[:12]:
+                if name.startswith('.') or name == 'lost+found':
+                    continue
+                add_candidate(os.path.join(mp, name), mdev)
+        except OSError:
+            continue
+
+    results = []
+    deadline = time.monotonic() + 16.0
+    for dir_path, dev_id in candidates[:36]:
+        if time.monotonic() >= deadline:
+            break
+        remaining = max(0.5, min(5.0, deadline - time.monotonic()))
+        try:
+            proc = subprocess.run(
+                ['du', '-skx', dir_path],
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                stdin=subprocess.DEVNULL,
+                env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C', 'TZ': 'UTC'},
+            )
+            lines = (proc.stdout or '').strip().splitlines()
+            if not lines:
+                continue
+            kb_val = int(lines[-1].split()[0])
+            if kb_val < 0:
+                continue
+            results.append({
+                'path': dir_path,
+                'bytes': kb_val * 1024,
+                'stDev': dev_id,
+            })
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            continue
+
+    return {
+        'schemaVersion': 1,
+        'collectedAt': now_ts,
+        'directories': results,
+    }
+
+
 def main():
     os.umask(0o027)
     parser = argparse.ArgumentParser(description='Export sanitized container & supervisor probes as root')
@@ -491,6 +654,7 @@ def main():
     read_gid = resolve_read_gid()
 
     probes_fd = open_verified_dir(probes_dir, expected_uid)
+    dir_count = None
     try:
         now_ts = int(time.time())
         profile = load_profile_config(profile_path)
@@ -503,20 +667,22 @@ def main():
             'supervisors': supervisors,
         }
         atomic_write_json_dirfd(probes_fd, 'containers.json', snapshot, read_gid)
+        if should_refresh_dir_sizes(probes_fd, now_ts):
+            dir_snap = collect_root_directory_sizes(profile.get('watchDirs') or [], now_ts)
+            if dir_snap is not None:
+                atomic_write_json_dirfd(probes_fd, 'dir-sizes.json', dir_snap, read_gid)
+                dir_count = len(dir_snap['directories'])
     finally:
         os.close(probes_fd)
 
-    sys.stdout.write(
-        json.dumps(
-            {
-                'collectedAt': now_ts,
-                'containers': len(containers),
-                'supervisors': len(supervisors),
-            },
-            ensure_ascii=False,
-        )
-        + '\n'
-    )
+    out = {
+        'collectedAt': now_ts,
+        'containers': len(containers),
+        'supervisors': len(supervisors),
+    }
+    if dir_count is not None:
+        out['directories'] = dir_count
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + '\n')
 
 
 if __name__ == '__main__':

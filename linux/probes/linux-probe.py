@@ -194,7 +194,41 @@ VIRTUAL_TOP_DIRS = frozenset((
 ))
 
 
-def collect_directory_sizes(profile, mounts):
+def read_dir_sizes_probe_snapshot(now_ts):
+    """Read root-exported sanitized directory byte totals if fresh (avoids 0700 blind spots)."""
+    snap_path = os.environ.get('SERVER_OPS_DIR_SIZES_PROBE_FILE')
+    if not snap_path:
+        probes_dir = os.environ.get('SERVER_OPS_PROBES_DIR', '/var/lib/server-ops-agent-root/probes')
+        snap_path = os.path.join(probes_dir, 'dir-sizes.json')
+
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(snap_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            os.close(fd)
+            return None
+        mtime = int(st.st_mtime)
+        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    collected_at = data.get('collectedAt')
+    dirs = data.get('directories')
+    if not isinstance(collected_at, (int, float)) or not isinstance(dirs, list):
+        return None
+    if now_ts - mtime > 1800 or now_ts - int(collected_at) > 1800 or now_ts - int(collected_at) < -300:
+        return None
+    return dirs
+
+
+def collect_directory_sizes(profile, mounts, now_ts=None):
     """Low-frequency, bounded-time, read-only directory size probe respecting mount st_dev boundaries."""
     if profile.get('_skipDirectorySizes') is True:
         return []
@@ -205,6 +239,52 @@ def collect_directory_sizes(profile, mounts):
         dev = m.get('stDev')
         if isinstance(mp, str) and isinstance(dev, int):
             mount_devs[mp] = dev
+
+    known_devs = set(mount_devs.values())
+    root_probe_dirs = read_dir_sizes_probe_snapshot(now_ts if now_ts is not None else int(time.time()))
+    if root_probe_dirs:
+        merged = []
+        seen_paths = set()
+        for item in root_probe_dirs:
+            if not isinstance(item, dict):
+                continue
+            p = item.get('path')
+            b = item.get('bytes')
+            d = item.get('stDev')
+            if (
+                isinstance(p, str)
+                and p.startswith('/')
+                and p != '/'
+                and p not in seen_paths
+                and isinstance(b, int)
+                and b >= 0
+                and isinstance(d, int)
+                and (not known_devs or d in known_devs)
+            ):
+                seen_paths.add(p)
+                merged.append({'path': p, 'bytes': b, 'stDev': d})
+        if merged:
+            # Root probe runs with PrivateTmp=true, so supplement /tmp locally when on root mount.
+            root_dev = mount_devs.get('/')
+            if root_dev is not None and '/tmp' not in seen_paths:
+                try:
+                    st = os.lstat('/tmp')
+                    if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev:
+                        proc = subprocess.run(
+                            ['du', '-skx', '/tmp'],
+                            capture_output=True,
+                            text=True,
+                            timeout=0.5,
+                            stdin=subprocess.DEVNULL,
+                        )
+                        lines = (proc.stdout or '').strip().splitlines()
+                        if lines:
+                            kb_val = int(lines[-1].split()[0])
+                            if kb_val >= 0:
+                                merged.append({'path': '/tmp', 'bytes': kb_val * 1024, 'stDev': root_dev})
+                except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+                    pass
+            return merged
 
     candidates = []
     seen = set()
@@ -920,7 +1000,7 @@ def main():
         'httpProbes': timed('httpProbes', lambda: collect_http_probes(profile, now_ts)),
         'supervisors': collect_supervisor_checks(profile, now_ts, probe_snap, snap_stale),
         'externalProbes': timed('externalProbes', lambda: collect_external_sample_dbs(profile, now_ts)),
-        'directorySizes': timed('directorySizes', lambda: collect_directory_sizes(profile, mounts)),
+        'directorySizes': timed('directorySizes', lambda: collect_directory_sizes(profile, mounts, now_ts)),
         'sectionDurationsMs': durations,
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')

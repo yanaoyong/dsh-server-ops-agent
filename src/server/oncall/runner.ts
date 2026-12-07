@@ -88,6 +88,7 @@ export interface OncallServiceOptions {
   jobTimeoutMs?: number
   jobPollIntervalMs?: number
   pollIntervalMs?: number
+  incidentCooldownSec?: number
   notifier?: OncallNotifierAdapter
   nowFn?: () => number
 }
@@ -101,12 +102,14 @@ export class OncallServiceRunner {
   private readonly rulesPath: string
   private readonly llmClient: FetchOncallLlmClient
   private readonly pollIntervalMs: number
+  private readonly incidentCooldownSecOverride?: number
   private readonly notifier?: OncallNotifierAdapter
   private readonly nowFn: () => number
 
   private timer: NodeJS.Timeout | null = null
   private ticking = false
   private readonly seenIncidentIds = new Set<string>()
+  private readonly lastIncidentKeyAt = new Map<string, number>()
   private readonly seenFailedJobIds = new Set<string>()
   private readonly seenReportIds = new Set<string>()
   private reportedMeta?: string
@@ -122,6 +125,7 @@ export class OncallServiceRunner {
     this.rulesPath = options.rulesPath ?? process.env.SERVER_OPS_RULES ?? '/etc/server-ops-agent/rules.yaml'
     this.llmClient = new FetchOncallLlmClient(options.llmDir)
     this.pollIntervalMs = Math.max(2_000, options.pollIntervalMs ?? 30_000)
+    this.incidentCooldownSecOverride = options.incidentCooldownSec
     this.notifier = options.notifier ?? new OutboundWebhookNotifier()
     this.nowFn = options.nowFn ?? (() => Math.floor(Date.now() / 1000))
   }
@@ -264,16 +268,30 @@ export class OncallServiceRunner {
 
       const unseen = alerts.items.filter(inc => !this.seenIncidentIds.has(inc.id))
       if (unseen.length) {
-        for (const inc of unseen) this.seenIncidentIds.add(inc.id)
-        const isPrecursor = (signal?: string) => signal?.startsWith('precursor:') || signal === 'backup:mass-deletion'
-        const primary = unseen.find(inc => !isPrecursor(inc.signal)) ?? unseen[0]
-        await engine.handleEvent({
-          kind: isPrecursor(primary.signal) ? 'trend_precursor' : 'incident',
-          refId: primary.id,
-          signal: primary.signal,
-          title: [...new Set(unseen.map(inc => inc.title))].join('；'),
-          detail: { relatedIncidents: unseen.map(({ id, title, signal }) => ({ id, title, signal })) }
+        const nowTs = this.nowFn()
+        const cooldownSec = this.incidentCooldownSecOverride ?? Math.max(rules.guardrails.cooldownSec, 4 * 3600)
+        const keyOf = (inc: ActivityListResponse['items'][number]) =>
+          `${inc.signal ?? 'unknown'}::${(inc.summary || inc.title || '').trim()}`
+        const actionable = unseen.filter((inc) => {
+          this.seenIncidentIds.add(inc.id)
+          if (cooldownSec <= 0) return true
+          const prevTs = this.lastIncidentKeyAt.get(keyOf(inc))
+          return prevTs === undefined || nowTs - prevTs >= cooldownSec
         })
+        if (actionable.length) {
+          for (const inc of actionable) {
+            this.lastIncidentKeyAt.set(keyOf(inc), nowTs)
+          }
+          const isPrecursor = (signal?: string) => signal?.startsWith('precursor:') || signal === 'backup:mass-deletion'
+          const primary = actionable.find(inc => !isPrecursor(inc.signal)) ?? actionable[0]
+          await engine.handleEvent({
+            kind: isPrecursor(primary.signal) ? 'trend_precursor' : 'incident',
+            refId: primary.id,
+            signal: primary.signal,
+            title: [...new Set(actionable.map(inc => inc.title))].join('；'),
+            detail: { relatedIncidents: actionable.map(({ id, title, signal }) => ({ id, title, signal })) }
+          })
+        }
       }
 
       for (const job of jobs.jobs) {

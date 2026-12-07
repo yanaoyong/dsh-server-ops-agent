@@ -412,4 +412,71 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
       ledger.close()
     }
   })
+
+  it('closes disk bad incident when dropping below hysteresis into warn band and drops redundant samples_dedup_idx', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'server-ops-ledger-'))
+    dirs.push(dir)
+    const ledger = new ServerLedger(dir)
+    try {
+      ledger.ensureHostIdentity({
+        machineId: '1234567890abcdef1234567890abcdef',
+        configuredHost: 'disk-hysteresis-node'
+      })
+
+      // Simulate legacy migration leaving behind samples_dedup_idx, then re-open ledger
+      ledger.db.exec('CREATE INDEX IF NOT EXISTS samples_dedup_idx ON samples(host, signal, ts, source)')
+      ledger.close()
+    } catch {
+      ledger.close()
+      throw new Error('setup failed')
+    }
+
+    const ledger2 = new ServerLedger(dir)
+    try {
+      const idx = ledger2.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='samples_dedup_idx'")
+        .get()
+      expect(idx).toBeUndefined()
+      const autoVacuum = ledger2.db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }
+      expect(autoVacuum.auto_vacuum).toBe(2)
+
+      const host = 'disk-hysteresis-node'
+      const t0 = 1796504100
+      const openCount = () => ledger2.queryActivityList(host, { kind: 'alert', state: 'open' }).items.length
+      // Two consecutive bad samples open the case
+      ledger2.observe(host, 'disk:/', 'bad', { usedPct: 90.4, thresholdPct: 90 }, t0, {
+        minConsecutiveBad: 2,
+        closeOnWarn: false,
+        title: '/ 磁盘使用率超过 90%',
+        summary: '当前 90.4%（阈值 90%）'
+      })
+      ledger2.observe(host, 'disk:/', 'bad', { usedPct: 91.3, thresholdPct: 90 }, t0 + 60, {
+        minConsecutiveBad: 2,
+        closeOnWarn: false,
+        title: '/ 磁盘使用率超过 90%',
+        summary: '当前 91.3%（阈值 90%）'
+      })
+      expect(openCount()).toBe(1)
+
+      // Still inside hysteresis band (89.0% >= 88%): closeOnWarn=false -> stays open
+      ledger2.observe(host, 'disk:/', 'warn', { usedPct: 89.0, thresholdPct: 90 }, t0 + 120, {
+        minConsecutiveBad: 2,
+        closeOnWarn: false,
+        title: '/ 磁盘使用率超过 90%',
+        summary: '当前 89.0%（阈值 90%）'
+      })
+      expect(openCount()).toBe(1)
+
+      // Drops below hysteresis band (86.4% < 88%, still >= 85% warn): closeOnWarn=true -> auto-closes case
+      ledger2.observe(host, 'disk:/', 'warn', { usedPct: 86.4, thresholdPct: 90 }, t0 + 180, {
+        minConsecutiveBad: 2,
+        closeOnWarn: true,
+        title: '/ 磁盘使用率超过 90%',
+        summary: '当前 86.4%（阈值 90%）'
+      })
+      expect(openCount()).toBe(0)
+    } finally {
+      ledger2.close()
+    }
+  })
 })
