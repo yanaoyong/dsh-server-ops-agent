@@ -1537,6 +1537,38 @@ def execute_vault_unlock(payload, vaults_dir, expected_root_uid, dry_run: bool):
     return {'vaultId': vault_id, 'unlocked': True, 'retried': retried}
 
 
+def prune_old_receipts(results_dir_fd: int, expected_root_uid: int, max_keep: int = 200, max_age_days: int = 30) -> int:
+    """Keep the newest `max_keep` receipts and any receipt newer than `max_age_days`; prune older overflow via dir_fd."""
+    now = time.time()
+    cutoff = now - max(1, max_age_days) * 86400
+    entries = []
+    for name in os.listdir(results_dir_fd):
+        if name.startswith('.') or not name.endswith('.json'):
+            continue
+        stem = name[:-5]
+        if not JOB_ID_RE.fullmatch(stem):
+            continue
+        try:
+            st = os.stat(name, dir_fd=results_dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_root_uid:
+            continue
+        entries.append((st.st_mtime, name))
+    if len(entries) <= max_keep:
+        return 0
+    entries.sort(reverse=True)
+    removed = 0
+    for mtime, name in entries[max_keep:]:
+        if mtime < cutoff:
+            try:
+                os.unlink(name, dir_fd=results_dir_fd)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def process_all_jobs():
     os.umask(0o027)
     jobs_dir = env_path('SERVER_OPS_JOBS_DIR', '/var/lib/server-ops-agent/jobs')
@@ -1696,6 +1728,9 @@ def process_all_jobs():
                     os.unlink(job_name, dir_fd=jobs_dir_fd)
                 except OSError:
                     pass
+
+        if not dry_run:
+            prune_old_receipts(results_dir_fd, expected_root_uid)
     finally:
         for fd in (jobs_dir_fd, restore_root_fd, results_dir_fd, lock_fd, lock_dir_fd):
             if fd is not None:

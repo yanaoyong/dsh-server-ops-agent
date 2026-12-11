@@ -331,8 +331,10 @@ select_node() {
       return 1
     }
     tar -xJf "$archive" --no-same-owner -C "$transaction" || return 1
-    # Strip C/C++ headers, docs, and manpages from bundled Node runtime to keep /opt footprint <= 150 MB
-    rm -rf -- "$transaction/$name/include" "$transaction/$name/share/doc" "$transaction/$name/share/man"
+    # Strip C/C++ headers, docs, manpages, and unused npm/corepack from bundled Node runtime (~25-30 MB saved)
+    rm -rf -- "$transaction/$name/include" "$transaction/$name/share/doc" "$transaction/$name/share/man" \
+      "$transaction/$name/lib/node_modules/npm" "$transaction/$name/lib/node_modules/corepack" \
+      "$transaction/$name/bin/npm" "$transaction/$name/bin/npx" "$transaction/$name/bin/corepack"
     compatible_node "$transaction/$name/bin/node" || {
       echo 'Downloaded Node 22 binary failed node:sqlite compatibility check (check glibc version)' >&2
       return 1
@@ -341,7 +343,9 @@ select_node() {
     rm -rf -- "$runtime"
     mv -T "$transaction/$name" "$runtime" || return 1
   else
-    rm -rf -- "$runtime/include" "$runtime/share/doc" "$runtime/share/man"
+    rm -rf -- "$runtime/include" "$runtime/share/doc" "$runtime/share/man" \
+      "$runtime/lib/node_modules/npm" "$runtime/lib/node_modules/corepack" \
+      "$runtime/bin/npm" "$runtime/bin/npx" "$runtime/bin/corepack"
   fi
 
   switch_symlink "$runtime" "$base/node"
@@ -505,10 +509,32 @@ for u in $all_units; do
   install -m 0644 "$source_dir/units/$u" "$release/units/$u"
 done
 
-# Pin resolved absolute Node 22 path and off-root dataDir inside installed systemd units (never inject docker group)
-python3 - "$release/units/$unit" "$release/units/$oncall_unit" "$release/units/$export_svc_unit" "$release/units/$jobs_svc_unit" "$node_bin" "$data_dir" "$root_state_dir" <<'PY'
-import sys
-agent_unit, oncall_unit, export_unit, jobs_unit, node_bin, data_dir, root_state_dir = sys.argv[1:8]
+# Pin resolved absolute Node 22 path, off-root dataDir, and storage quotas inside installed systemd units (never inject docker group)
+python3 - "$release/units/$unit" "$release/units/$oncall_unit" "$release/units/$export_svc_unit" "$release/units/$jobs_svc_unit" "$node_bin" "$data_dir" "$root_state_dir" "$profile_path" <<'PY'
+import os, re, sys
+agent_unit, oncall_unit, export_unit, jobs_unit, node_bin, data_dir, root_state_dir, profile_path = sys.argv[1:9]
+
+storage_cfg = {}
+if os.path.isfile(profile_path):
+    try:
+        in_storage = False
+        with open(profile_path, 'r', encoding='utf-8') as fh:
+            for raw in fh:
+                line = raw.split('#', 1)[0].rstrip()
+                if not line.strip():
+                    continue
+                if re.match(r'^storage\s*:\s*$', line):
+                    in_storage = True
+                    continue
+                if in_storage:
+                    if not raw[0].isspace():
+                        in_storage = False
+                        continue
+                    m = re.match(r'^\s+(catalogMaxSnapshots|restoreTtlHours|restoreMaxTotalMb)\s*:\s*(\d+)\s*$', line)
+                    if m:
+                        storage_cfg[m.group(1)] = int(m.group(2))
+    except OSError:
+        pass
 
 text = open(agent_unit, 'r', encoding='utf-8').read()
 text = text.replace('/opt/server-ops-agent/node/bin/node', node_bin)
@@ -533,20 +559,36 @@ oncall_text = oncall_text.replace('/opt/server-ops-agent/node/bin/node', node_bi
 with open(oncall_unit, 'w', encoding='utf-8') as fh:
     fh.write(oncall_text)
 
-jobs_text = open(jobs_unit, 'r', encoding='utf-8').read().replace('/opt/server-ops-agent/node/bin/node', node_bin)
+exp_text = open(export_unit, 'r', encoding='utf-8').read()
 if data_dir and data_dir != root_state_dir:
-    exp_text = open(export_unit, 'r', encoding='utf-8').read()
     exp_text = exp_text.replace(
         f'Environment=SERVER_OPS_CATALOG_ROOT={root_state_dir}/catalog',
         f'Environment=SERVER_OPS_CATALOG_ROOT={data_dir}/catalog',
     )
-    with open(export_unit, 'w', encoding='utf-8') as fh:
-        fh.write(exp_text)
+if 'catalogMaxSnapshots' in storage_cfg:
+    exp_text = exp_text.replace(
+        'ExecStart=',
+        f"Environment=SERVER_OPS_CATALOG_MAX_SNAPSHOTS={storage_cfg['catalogMaxSnapshots']}\nExecStart=",
+        1,
+    )
+with open(export_unit, 'w', encoding='utf-8') as fh:
+    fh.write(exp_text)
 
+jobs_text = open(jobs_unit, 'r', encoding='utf-8').read().replace('/opt/server-ops-agent/node/bin/node', node_bin)
+if data_dir and data_dir != root_state_dir:
     jobs_text = jobs_text.replace(
         f'Environment=SERVER_OPS_RESTORE_ROOT={root_state_dir}/restores',
         f'Environment=SERVER_OPS_RESTORE_ROOT={data_dir}/restores\nEnvironment=SERVER_OPS_CATALOG_ROOT={data_dir}/catalog',
     )
+extra_jobs_env = []
+if 'restoreTtlHours' in storage_cfg:
+    extra_jobs_env.append(f"Environment=SERVER_OPS_RESTORE_TTL_HOURS={storage_cfg['restoreTtlHours']}")
+if 'restoreMaxTotalMb' in storage_cfg:
+    extra_jobs_env.append(f"Environment=SERVER_OPS_RESTORE_MAX_TOTAL_MB={storage_cfg['restoreMaxTotalMb']}")
+if 'catalogMaxSnapshots' in storage_cfg:
+    extra_jobs_env.append(f"Environment=SERVER_OPS_CATALOG_MAX_SNAPSHOTS={storage_cfg['catalogMaxSnapshots']}")
+if extra_jobs_env:
+    jobs_text = jobs_text.replace('ExecStart=', '\n'.join(extra_jobs_env) + '\nExecStart=', 1)
 with open(jobs_unit, 'w', encoding='utf-8') as fh:
     fh.write(jobs_text)
 PY
@@ -628,6 +670,15 @@ for stale_up in "$base"/upgrade.*; do
   [ -d "$stale_up" ] || continue
   if [ "$stale_up" != "$transaction" ]; then
     rm -rf -- "$stale_up" 2>/dev/null || true
+  fi
+done
+# Prune superseded bundled Node runtime directories (keep only the active runtime if in use)
+active_node_real=$(readlink -f "$base/node" 2>/dev/null || true)
+for rt_dir in "$base"/runtime/node-v*; do
+  [ -d "$rt_dir" ] || continue
+  rt_real=$(readlink -f "$rt_dir" 2>/dev/null || printf '%s' "$rt_dir")
+  if [ "$rt_real" != "$active_node_real" ] || [ "$node_bin" != "$base/node/bin/node" ]; then
+    rm -rf -- "$rt_dir" 2>/dev/null || true
   fi
 done
 

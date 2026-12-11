@@ -134,7 +134,7 @@ export class ServerLedger {
       if (this.incrementalVacuumAfterCommit) {
         this.incrementalVacuumAfterCommit = false
         try {
-          this.db.exec('PRAGMA incremental_vacuum(2000)')
+          this.db.exec('PRAGMA incremental_vacuum(16384)')
         } catch {
           // ignore if auto_vacuum is not enabled on legacy DB yet
         }
@@ -347,6 +347,13 @@ export class ServerLedger {
       CREATE INDEX IF NOT EXISTS samples_host_ts ON samples(host, ts);
       CREATE INDEX IF NOT EXISTS cases_host_opened ON cases(host, opened DESC);
     `)
+
+    // Legacy databases created with default auto_vacuum=NONE (0) require a one-time VACUUM
+    // for PRAGMA auto_vacuum=INCREMENTAL (2) to take effect and actually reclaim disk pages.
+    const avRow = this.db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number } | undefined
+    if (avRow && avRow.auto_vacuum === 0) {
+      this.db.exec('PRAGMA auto_vacuum=INCREMENTAL; VACUUM;')
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -519,6 +526,17 @@ export class ServerLedger {
     }
 
     return this.db.isTransaction ? run() : this.atomic(run)
+  }
+
+  hasActiveCaseOrBadStreak(host: string, signal: string): boolean {
+    const active = this.db
+      .prepare('SELECT 1 FROM cases WHERE host=? AND signal=? AND closed IS NULL LIMIT 1')
+      .get(host, signal)
+    if (active) return true
+    const streak = this.db
+      .prepare("SELECT 1 FROM alert_streaks WHERE host=? AND signal=? AND state != 'ok' LIMIT 1")
+      .get(host, signal)
+    return Boolean(streak)
   }
 
   recordDirectorySize(
@@ -1215,20 +1233,24 @@ export class ServerLedger {
   }
 
   /**
-   * Prunes aged telemetry rows older than `retentionDays` (default 30 days)
-   * while preserving samples linked to currently open incidents, cases, daily reports, and append-only audit logs.
+   * Prunes aged telemetry rows older than `retentionDays` (default 30 days) and
+   * downsamples normal (`ok`, non-incident) samples older than 7 days to 15-minute buckets,
+   * while preserving 1-minute resolution for the recent 7-day window, all abnormal/incident samples,
+   * cases, daily reports, and append-only audit logs.
    */
   pruneOldSamples(
     retentionDays = DEFAULT_SAMPLE_RETENTION_DAYS,
     nowTs = nowSec()
   ): {
     samplesDeleted: number
+    samplesRolledUp: number
     journalMinutesDeleted: number
     directorySizesDeleted: number
     idempotencyKeysDeleted: number
   } {
     const days = Math.max(1, Math.floor(retentionDays))
     const cutoff = nowTs - days * 86400
+    const hotCutoff = nowTs - Math.min(days, 7) * 86400
     const run = () => {
       const changes = () => this.db.prepare('SELECT total_changes() AS n').get()!.n
       const before = changes()
@@ -1239,12 +1261,31 @@ export class ServerLedger {
              AND (incident IS NULL OR incident NOT IN (SELECT id FROM cases WHERE closed IS NULL))`
         )
         .run(cutoff)
+      const rolled =
+        hotCutoff > cutoff
+          ? this.db
+              .prepare(
+                `DELETE FROM samples
+                 WHERE ts >= ? AND ts < ?
+                   AND state = 'ok'
+                   AND incident IS NULL
+                   AND id NOT IN (
+                     SELECT MAX(id)
+                     FROM samples
+                     WHERE ts >= ? AND ts < ?
+                       AND state = 'ok'
+                       AND incident IS NULL
+                     GROUP BY host, signal, CAST(ts / 900 AS INT)
+                   )`
+              )
+              .run(cutoff, hotCutoff, cutoff, hotCutoff)
+          : { changes: 0 }
       const jm = this.db
         .prepare('DELETE FROM journal_minutes WHERE minute < ?')
-        .run(cutoff)
+        .run(hotCutoff)
       const ds = this.db
         .prepare('DELETE FROM directory_sizes WHERE ts < ?')
-        .run(cutoff)
+        .run(hotCutoff)
       const ik = this.db
         .prepare('DELETE FROM idempotency_keys WHERE created_at < ?')
         .run(cutoff)
@@ -1260,6 +1301,7 @@ export class ServerLedger {
       }
       return {
         samplesDeleted: Number(s.changes),
+        samplesRolledUp: Number(rolled.changes),
         journalMinutesDeleted: Number(jm.changes),
         directorySizesDeleted: Number(ds.changes),
         idempotencyKeysDeleted: Number(ik.changes)

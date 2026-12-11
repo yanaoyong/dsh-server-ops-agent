@@ -766,32 +766,36 @@ export class OpsSampler {
           m.estimatedDaysLeft !== null &&
           Number.isFinite(m.estimatedDaysLeft) &&
           m.estimatedDaysLeft <= 7
-        this.ledger.observe(
-          host,
-          `precursor:disk:${m.mount}`,
-          isDiskPrecursor ? 'bad' : 'ok',
-          {
-            mount: m.mount,
-            estimatedDaysLeft: m.estimatedDaysLeft,
-            delta24hBytes: m.delta24hBytes,
-            lowConfidence: Boolean(m.lowConfidence)
-          },
-          ts,
-          {
-            openCase: isDiskPrecursor,
-            minConsecutiveBad: 2,
-            severity: 'warn',
-            title: `趋势前兆：${m.mount} 预计 ${m.estimatedDaysLeft} 天内耗尽`,
-            summary: `${m.mount} 连续增长趋势稳定，预计 ${m.estimatedDaysLeft} 天内达到上限`
-          }
-        )
+        const diskPrecursorSignal = `precursor:disk:${m.mount}`
+        if (isDiskPrecursor || this.ledger.hasActiveCaseOrBadStreak(host, diskPrecursorSignal)) {
+          this.ledger.observe(
+            host,
+            diskPrecursorSignal,
+            isDiskPrecursor ? 'bad' : 'ok',
+            {
+              mount: m.mount,
+              estimatedDaysLeft: m.estimatedDaysLeft,
+              delta24hBytes: m.delta24hBytes,
+              lowConfidence: Boolean(m.lowConfidence)
+            },
+            ts,
+            {
+              openCase: isDiskPrecursor,
+              minConsecutiveBad: 2,
+              severity: 'warn',
+              title: `趋势前兆：${m.mount} 预计 ${m.estimatedDaysLeft} 天内耗尽`,
+              summary: `${m.mount} 连续增长趋势稳定，预计 ${m.estimatedDaysLeft} 天内达到上限`
+            }
+          )
+        }
       }
 
       for (const c of certs) {
+        const tlsPrecursorSignal = `precursor:tls:${c.host}`
         if (c.daysLeft <= th.certAlertDays) {
           this.ledger.observe(
             host,
-            `precursor:tls:${c.host}`,
+            tlsPrecursorSignal,
             'bad',
             { host: c.host, daysLeft: c.daysLeft, expiresAt: c.expiresAt },
             ts,
@@ -803,8 +807,8 @@ export class OpsSampler {
               summary: `TLS 证书临近过期（剩余 ${c.daysLeft} 天）`
             }
           )
-        } else {
-          this.ledger.observe(host, `precursor:tls:${c.host}`, 'ok', { daysLeft: c.daysLeft }, ts, { openCase: false })
+        } else if (this.ledger.hasActiveCaseOrBadStreak(host, tlsPrecursorSignal)) {
+          this.ledger.observe(host, tlsPrecursorSignal, 'ok', { daysLeft: c.daysLeft }, ts, { openCase: false })
         }
       }
 
@@ -833,7 +837,10 @@ export class OpsSampler {
             summary: `最新快照删除 ${latestSnap.changeSummary.deleted ?? 0} 项文件（占比约 ${pct}%），请立即核查是否误删`
           }
         )
-      } else if (latestSnap?.changeSummary?.deleted != null) {
+      } else if (
+        latestSnap?.changeSummary?.deleted != null &&
+        this.ledger.hasActiveCaseOrBadStreak(host, 'backup:mass-deletion')
+      ) {
         this.ledger.observe(host, 'backup:mass-deletion', 'ok', { point: latestSnap.point }, ts, { openCase: false })
       }
     })

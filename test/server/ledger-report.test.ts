@@ -479,4 +479,94 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
       ledger2.close()
     }
   })
+
+  it('migrates legacy auto_vacuum=0 DB, rolls up cold normal samples (>7d) to 15m buckets, and skips healthy precursor spam', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'server-ops-compact-'))
+    dirs.push(dir)
+
+    // Create a legacy DB explicitly with auto_vacuum = NONE (0)
+    const legacyPath = path.join(dir, 'ledger.sqlite')
+    const legacy = new DatabaseSync(legacyPath)
+    legacy.exec('PRAGMA auto_vacuum=NONE; CREATE TABLE legacy_marker(id INT);')
+    expect((legacy.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }).auto_vacuum).toBe(0)
+    legacy.close()
+
+    const ledger = new ServerLedger(dir)
+    try {
+      // Must have migrated auto_vacuum=0 -> INCREMENTAL (2) via one-time VACUUM
+      expect((ledger.db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }).auto_vacuum).toBe(2)
+
+      const identity = ledger.ensureHostIdentity({
+        machineId: 'fedcba9876543210fedcba9876543210',
+        configuredHost: 'compact-host'
+      })
+      const nowTs = 1796900000
+      // Seed 10 cold ok samples in the same 15-minute bucket (10 days ago) + 1 warn sample
+      const coldBucketBase = Math.floor((nowTs - 10 * 86400) / 900) * 900
+      for (let i = 0; i < 10; i++) {
+        ledger.observe(identity.hostId, 'cpu', 'ok', { load15: 0.2 + i * 0.01 }, coldBucketBase + i * 60, {
+          openCase: false
+        })
+      }
+      ledger.observe(identity.hostId, 'cpu', 'warn', { load15: 1.7 }, coldBucketBase + 300, { openCase: false })
+      // Seed 5 hot ok samples in the same 15-minute bucket (2 days ago) — must all stay intact
+      const hotBucketBase = Math.floor((nowTs - 2 * 86400) / 900) * 900
+      for (let i = 0; i < 5; i++) {
+        ledger.observe(identity.hostId, 'cpu', 'ok', { load15: 0.3 }, hotBucketBase + i * 60, { openCase: false })
+      }
+
+      const pruned = ledger.pruneOldSamples(30, nowTs)
+      expect(pruned.samplesRolledUp).toBe(9) // 10 cold ok rows -> 1 kept per 15m bucket
+
+      const coldOkLeft = (
+        ledger.db
+          .prepare("SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal='cpu' AND ts>=? AND ts<? AND state='ok'")
+          .get(identity.hostId, coldBucketBase, coldBucketBase + 900) as { cnt: number }
+      ).cnt
+      const coldWarnLeft = (
+        ledger.db
+          .prepare("SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal='cpu' AND ts>=? AND ts<? AND state='warn'")
+          .get(identity.hostId, coldBucketBase, coldBucketBase + 900) as { cnt: number }
+      ).cnt
+      const hotOkLeft = (
+        ledger.db
+          .prepare("SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal='cpu' AND ts>=? AND ts<? AND state='ok'")
+          .get(identity.hostId, hotBucketBase, hotBucketBase + 900) as { cnt: number }
+      ).cnt
+      expect(coldOkLeft).toBe(1)
+      expect(coldWarnLeft).toBe(1)
+      expect(hotOkLeft).toBe(5)
+
+      // Healthy sampler ingestion should not spam precursor:* rows when there is no active precursor case/streak
+      const loaded = loadProfile({ profilePath: path.join(dir, 'missing.yaml') })
+      const sampler = new OpsSampler({
+        ledger,
+        identity,
+        profile: loaded.profile,
+        backupManager: new BackupCatalogManager([], path.join(dir, 'catalog')),
+        nowFn: () => nowTs
+      })
+      await sampler.ingestProbeResult(
+        {
+          hostname: 'compact-host',
+          collectedAt: nowTs,
+          cpu: { load1: 0.2, load5: 0.2, load15: 0.2, cores: 4 },
+          memory: { totalBytes: 8e9, availableBytes: 4e9, usedPct: 50, availPct: 50 },
+          mounts: [{ mount: '/', totalBytes: 50e9, usedBytes: 20e9, availBytes: 30e9, usedPct: 40 }],
+          certs: [{ host: 'ok.example.com', expiresAt: nowTs + 60 * 86400, daysLeft: 60 }],
+          failedUnits: [],
+          ssh: { failures5m: 0, windowComplete: true }
+        },
+        nowTs
+      )
+      const precursorCount = (
+        ledger.db
+          .prepare("SELECT COUNT(*) AS cnt FROM samples WHERE host=? AND signal LIKE 'precursor:%'")
+          .get(identity.hostId) as { cnt: number }
+      ).cnt
+      expect(precursorCount).toBe(0)
+    } finally {
+      ledger.close()
+    }
+  })
 })
