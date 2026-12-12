@@ -628,7 +628,7 @@ def summarize_remote_copies(snapshots: list) -> list:
             if copy.get('state') == 'ok':
                 b['verifiedCount'] += 1
                 ok_ts = int(verified_at) if isinstance(verified_at, (int, float)) else (
-                    int(snap_ts) if isinstance(snap_ts, (int, float)) else None
+                    int(snap_ts) if provider != 'google-drive' and isinstance(snap_ts, (int, float)) else None
                 )
                 if ok_ts is not None and (b['lastSuccessAt'] is None or ok_ts > b['lastSuccessAt']):
                     b['lastSuccessAt'] = ok_ts
@@ -734,10 +734,18 @@ def export_duplicity_legacy(
             matched_versions.add(version)
             baidu_ok = baidu_enabled and (base_dir / 'receipts' / f'{started}.json').is_file()
             google_ok = False
+            google_verified = None
             if google_enabled and google_receipts and (google_receipts / f'{started}.json').is_file():
                 try:
                     gdata = json.loads((google_receipts / f'{started}.json').read_text(encoding='utf-8'))
-                    google_ok = gdata.get('version') == version
+                    google_ok = (isinstance(gdata, dict) and gdata.get('version') == version
+                                 and gdata.get('started', started) == started)
+                    if google_ok:
+                        verified = gdata.get('verified_at')
+                        if type(verified) is int and started <= verified <= time.time() + 60:
+                            google_verified = verified
+                        elif verified is not None:
+                            google_ok = False
                 except (OSError, ValueError):
                     google_ok = False
 
@@ -764,7 +772,7 @@ def export_duplicity_legacy(
             if baidu_enabled:
                 copies.append({'vaultId': baidu_vault_id, 'code': 'B', 'provider': 'baidu', 'state': 'ok' if baidu_ok else 'pending', 'verifiedAt': packed_at if baidu_ok else None})
             if google_enabled:
-                copies.append({'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': packed_at if google_ok else None})
+                copies.append({'vaultId': google_vault_id, 'code': 'G', 'provider': 'google-drive', 'state': 'ok' if google_ok else 'pending', 'verifiedAt': google_verified})
             snapshots.append({
                 'point': version,
                 'version': version,

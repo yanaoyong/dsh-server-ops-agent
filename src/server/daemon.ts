@@ -476,7 +476,7 @@ export class ServerOpsDaemon {
       case 'report-detail': {
         const detail = this.ledger.queryReportDetail(host, data as unknown as ReportDetailRequest)
         if (!detail) throw new Error('Requested daily report not found')
-        return detail
+        return this.backupManager.withVerification(detail)
       }
 
       case 'agent-observations': {

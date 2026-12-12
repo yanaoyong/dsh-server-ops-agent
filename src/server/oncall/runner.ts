@@ -266,14 +266,18 @@ export class OncallServiceRunner {
         }
       }
 
-      const unseen = alerts.items.filter(inc => !this.seenIncidentIds.has(inc.id))
+      const units = [...new Set((overview.metrics?.security?.failedUnits ?? []).map(u => u.unit))].sort()
+      // Multiple systemd failures share one incident. Re-evaluate when the failed set changes.
+      const identity = (inc: ActivityListResponse['items'][number]) =>
+        inc.signal === 'systemd-failed' ? inc.id + '/' + units.join(',') : inc.id
+      const unseen = alerts.items.filter(inc => !this.seenIncidentIds.has(identity(inc)))
       if (unseen.length) {
         const nowTs = this.nowFn()
         const cooldownSec = this.incidentCooldownSecOverride ?? Math.max(rules.guardrails.cooldownSec, 4 * 3600)
         const keyOf = (inc: ActivityListResponse['items'][number]) =>
           `${inc.signal ?? 'unknown'}::${(inc.summary || inc.title || '').trim()}`
         const actionable = unseen.filter((inc) => {
-          this.seenIncidentIds.add(inc.id)
+          this.seenIncidentIds.add(identity(inc))
           if (cooldownSec <= 0) return true
           const prevTs = this.lastIncidentKeyAt.get(keyOf(inc))
           return prevTs === undefined || nowTs - prevTs >= cooldownSec
@@ -289,7 +293,10 @@ export class OncallServiceRunner {
             refId: primary.id,
             signal: primary.signal,
             title: [...new Set(actionable.map(inc => inc.title))].join('；'),
-            detail: { relatedIncidents: actionable.map(({ id, title, signal }) => ({ id, title, signal })) }
+            detail: {
+              relatedIncidents: actionable.map(({ id, title, signal }) => ({ id, title, signal })),
+              ...(actionable.some(i => i.signal === 'systemd-failed') && units.length ? { units } : {})
+            }
           })
         }
       }

@@ -880,6 +880,8 @@ def collect_external_sample_dbs(profile, now_ts):
                 state = raw_state if raw_state in ('ok', 'warn', 'bad', 'unknown') else 'ok'
                 pairs = [f'{k}={v}' for k, v in list(facts.items())[:6]]
                 summary = ', '.join(pairs) if pairs else f'{signal}: {state}'
+                if isinstance(facts.get('summary'), str):
+                    summary = facts['summary'][:200]
             results.append({
                 'id': eid,
                 'label': label,

@@ -204,7 +204,11 @@ describe('Oncall policy and privileged execution', () => {
       rpc: (async (_sock: string, action: string, data?: Record<string, unknown>) => {
         if (action === 'service-info') return { hostname: 'flap-host', serverId: 'srv-flap', version: '0.5.0-beta.2', protocolVersion: 1 }
         if (action === 'oncall.meta.update') return { ok: true }
-        if (action === 'overview') return { hostname: 'flap-host', todayReport: null, metrics: {}, services: {}, health: { status: 'warn' } }
+        if (action === 'overview') return { hostname: 'flap-host', todayReport: null,
+          metrics: { security: { failedUnits: currentAlerts.map(a => ({ unit: a.summary })) } },
+          services: {}, health: { status: 'warn' } }
+        if (action === 'runtime.inspect') return { units: [{ unit: currentAlerts[0].summary, execMainStatus: 255 }] }
+        if (action === 'logs.tail') return { lines: ['status=255'] }
         if (action === 'activity-list') return { items: currentAlerts, nextCursor: null, unreadAlerts: currentAlerts.length }
         if (action === 'job.list') return { jobs: [] }
         if (action === 'agent.runs') return { runs: [], budget: { dayKey: '2026-12-06', runsToday: recordedRuns.length, maxDailyRuns: 30, tokensToday: 0, maxDailyTokens: 200000, exhausted: false }, pendingProposals: 0 }
@@ -219,6 +223,11 @@ describe('Oncall policy and privileged execution', () => {
     // 1st occurrence triggers oncall run
     await runner.tickOnce()
     expect(recordedRuns).toHaveLength(1)
+
+    expect(recordedRuns[0]).toMatchObject({
+      stepsUsed: 3, evidence: { trace: { units: ['dsh-base-baidu-upload.service'],
+        reads: ['overview','unitStatus','logs.dsh-base-baidu-upload.service'], unavailable: [] } }
+    })
 
     // 2nd flapping occurrence with new incident ID 10 min later (same signal + summary) -> suppressed
     nowSec += 600

@@ -588,7 +588,8 @@ export function TimeMachineTab({
                       </span>
                     )}
                     <span className="ops-caption">
-                      {v.lastSuccessAt ? formatBeijingDateTime(v.lastSuccessAt) : healthLabel(v.status)}
+                      {v.phase && <span>{v.phase} · </span>}
+                      {v.lastSuccessAt ? (v.phase ? '上次验证 ' : '') + formatBeijingDateTime(v.lastSuccessAt) : healthLabel(v.status)}
                     </span>
                   </button>
                   {v.canRetry && v.status !== 'ok' && (

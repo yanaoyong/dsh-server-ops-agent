@@ -272,7 +272,7 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
     const ver = '20261206T100000Z'
     writeFileSync(path.join(volumesDir, `duplicity-full.${ver}.manifest.gpg`), 'dummy')
     writeFileSync(path.join(sealedDir, `${started}.json`), JSON.stringify({ started, packed_at: started + 120, version: ver }))
-    writeFileSync(path.join(googleReceipts, `${started}.json`), JSON.stringify({ version: ver }))
+    writeFileSync(path.join(googleReceipts, `${started}.json`), JSON.stringify({ version: ver, verified_at: started + 1500 }))
     writeFileSync(
       path.join(vaultsDir, 'base-workspace.json'),
       JSON.stringify({
@@ -301,6 +301,8 @@ describe('ledger-import.mjs, linux-probe.py, and ops-switch.sh', () => {
       snapshots: Array<{ copies: Array<{ code: string; provider: string }> }>
     }
     expect(snaps.snapshots[0].copies.map((c) => c.code)).toEqual(['L', 'G'])
+    expect(snaps.snapshots[0].copies[1]).toMatchObject({ verifiedAt: started + 1500 })
+    expect(status.remoteCopies[0]).toMatchObject({ lastSuccessAt: started + 1500 })
   })
 
   it('prefers fresh root-exported dir-sizes.json in linux-probe.py', () => {

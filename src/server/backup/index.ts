@@ -15,6 +15,8 @@ import type {
   VaultDescriptor,
   VaultStatusResponse
 } from '../../shared/protocol.js'
+import { googleState, verificationUpdate } from './verification.js'
+import type { ReportDetailResponse, ExternalProbeStatus } from '../../shared/protocol.js'
 import { nowSec } from '../ledger.js'
 import type { DailyReportBackupReceipt } from '../report.js'
 import type { BackupReadAdapter, RestoreTargetVerification } from './contract.js'
@@ -149,7 +151,7 @@ export class BackupCatalogManager {
     }
   }
 
-  getBackupOverview(nowTs = nowSec()): BackupOverviewSummary {
+  getBackupOverview(nowTs = nowSec(), transfer?: ExternalProbeStatus): BackupOverviewSummary {
     const vs = this.getVaultStatus(nowTs)
     if (!vs.enabled) {
       return {
@@ -167,7 +169,7 @@ export class BackupCatalogManager {
       code: v.code,
       label: v.label,
       provider: v.provider,
-      status: v.status,
+      status: v.status, phase: v.phase,
       lastSuccessAt: v.lastSuccessAt
     }))
 
@@ -180,12 +182,16 @@ export class BackupCatalogManager {
         null
       )
 
+    const cloud = copyStates.find(c => c.provider === 'google-drive' && c.phase)
+    if (cloud && latestSnap && transfer && !transfer.stale && transfer.facts?.started === latestSnap.ts && cloud.phase !== '已验证') {
+      Object.assign(cloud, googleState(latestSnap, nowTs, String(transfer.facts.transfer)))
+    }
     let status: HealthState = 'ok'
-    if (vs.vaults.some((v) => v.status === 'bad')) status = 'bad'
-    else if (vs.vaults.some((v) => v.status === 'warn')) status = 'warn'
-    else if (vs.vaults.every((v) => v.status === 'unknown')) status = 'unknown'
+    if (copyStates.some((v) => v.status === 'bad')) status = 'bad'
+    else if (copyStates.some((v) => v.status === 'warn' || v.phase === '未知')) status = 'warn'
+    else if (copyStates.some((v) => v.status === 'unknown')) status = 'unknown'
 
-    const okCount = vs.vaults.filter((v) => v.status === 'ok').length
+    const okCount = copyStates.filter((v) => v.status === 'ok').length
     const headline =
       status === 'ok'
         ? `${okCount}/${vs.vaults.length} 个备份副本状态正常`
@@ -200,22 +206,47 @@ export class BackupCatalogManager {
       lastSnapshotAt,
       ...(latestSnap ? { lastSnapshotId: latestSnap.point } : {}),
       copyStates,
-      headline
+      headline: cloud && cloud.phase !== '已验证'
+        ? [okCount + '/' + copyStates.length + ' 个备份副本正常', 'Google Drive ' + cloud.phase].join('，')
+        : headline
     }
+  }
+
+  verificationSnapshots() {
+    return this.selectAdapter()?.listSnapshots({ limit: 200 }).snapshots ?? []
+  }
+
+  withVerification(report: ReportDetailResponse, snaps?: ReturnType<BackupCatalogManager['verificationSnapshots']>): ReportDetailResponse {
+    if (report.backupFollowup || !report.backupReceipt || report.backupReceipt.status === 'ok') return report
+    const snapshots = snaps ?? this.verificationSnapshots()
+    const backupFollowup = verificationUpdate(report, snapshots)
+    return backupFollowup ? { ...report, backupFollowup } : report
   }
 
   buildReportBackupReceipt(windowStart: number, windowEnd: number, nowTs = nowSec()): DailyReportBackupReceipt | undefined {
     if (!this.isEnabled()) return undefined
     const primary = this.selectAdapter()
     if (!primary) return undefined
-    const overview = this.getBackupOverview(nowTs)
-    const snaps = primary.listSnapshots({ limit: 100 }).snapshots
-    const inWindow = snaps.filter((s) => s.ts >= windowStart && s.ts <= windowEnd)
+    const snaps = primary.listSnapshots({ limit: 200 }).snapshots
+    const inWindow = snaps.filter(s => s.ts >= windowStart && s.ts <= windowEnd)
+    const snap = inWindow[0]
+    if (!snap) return { status: 'unknown', snapshotsInWindow: 0, lastSnapshotAt: null, detail: '窗口内未找到快照' }
+    const cutoff = Math.min(nowTs, windowEnd)
+    const states = (snap.copies ?? []).map(c => {
+      if (c.provider === 'google-drive') return googleState(snap, cutoff)
+      const verified = c.state === 'ok' && (!c.verifiedAt || c.verifiedAt <= cutoff)
+      const status: HealthState = verified ? 'ok' : c.state === 'failed' ? 'bad' : 'warn'
+      return { status, phase: '' }
+    })
+    const n = states.filter(s => s.status === 'ok').length
+    const status = states.some(s => s.status === 'bad') ? 'bad'
+      : states.some(s => s.status === 'warn' || s.phase === '未知') || cutoff - snap.ts > primary.vault.staleAfterSec ? 'warn'
+      : n === states.length && n > 0 ? 'ok' : 'unknown'
+    const phase = states.find(s => s.phase)?.phase
     return {
-      status: overview.status,
-      snapshotsInWindow: inWindow.length,
-      lastSnapshotAt: overview.lastSnapshotAt,
-      detail: `${overview.headline}（窗口内 ${inWindow.length} 次快照）`
+      status, point: snap.point, snapshotsInWindow: inWindow.length, lastSnapshotAt: snap.ts,
+      detail: n + '/' + states.length + ' 个备份副本正常' + (phase ? '，Google Drive ' + phase : '') +
+        '（窗口内 ' + inWindow.length + ' 次快照）'
     }
   }
 

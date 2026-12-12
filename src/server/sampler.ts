@@ -306,6 +306,7 @@ export class OpsSampler {
   private lastPruneTs = 0
   private lastDirSizesTs = 0
   private repairedReports = false
+  private lastReceiptKey = ''
   private readonly mountAlarmState = new Map<string, boolean>()
   private memoryAlarmActive = false
 
@@ -734,6 +735,15 @@ export class OpsSampler {
         )
       }
 
+      for (const probe of externalProbes) {
+        const missing = probe.stale || probe.status === 'unknown'
+        const warning = missing || probe.status === 'warn'
+        this.ledger.observe(host, 'external:' + probe.id, warning ? 'bad' : probe.status,
+          { observedAt: probe.observedAt, stale: probe.stale, status: probe.status, summary: probe.summary }, ts,
+          { minConsecutiveBad: 2, severity: warning ? 'warn' : 'bad', title: probe.label + (missing ? ' 缺少有效观测' : ' 异常'),
+            summary: probe.summary })
+      }
+
       for (const d of raw.directorySizes ?? []) {
         this.ledger.recordDirectorySize(host, d.path, d.bytes, ts, 'probe', d.stDev ?? null)
       }
@@ -888,7 +898,29 @@ export class OpsSampler {
     const backupReceipt = this.backupManager.buildReportBackupReceipt(win.windowStart, win.windowEnd, ts)
     const latestReport = generateDueDailyReport(this.ledger, host, this.profile, ts, backupReceipt)
 
-    const backupSummary = this.backupManager.getBackupOverview(ts)
+    const backupSummary = this.backupManager.getBackupOverview(ts, externalProbes.find(p => p.id === 'workspace-sync'))
+    const cloud = backupSummary.copyStates.find(c => c.provider === 'google-drive' && c.phase)
+    if (cloud) {
+      const abnormal = cloud.status === 'bad' || cloud.status === 'warn' || cloud.phase === '未知'
+      await this.ledger.enqueueWrite(() => {
+        this.ledger.observe(host, 'backup:google-drive', abnormal ? 'bad' : cloud.status,
+          { phase: cloud.phase, point: backupSummary.lastSnapshotId }, ts, {
+            minConsecutiveBad: 2, title: 'Google Drive 副本需核查', summary: backupSummary.headline,
+            severity: cloud.status === 'bad' ? 'bad' : 'warn'
+          })
+      })
+    }
+    // Keep receipt amendments after the rolling catalog expires, without editing the 07:00 body.
+    const receiptKey = JSON.stringify([latestReport?.id, cloud?.lastSuccessAt, backupSummary.lastSnapshotId])
+    if (cloud && receiptKey !== this.lastReceiptKey) {
+      const snapshots = this.backupManager.verificationSnapshots()
+      const updates = this.ledger.listRecentDailyReports(host, 30)
+        .map(r => this.backupManager.withVerification(r, snapshots)).filter(r => r.backupFollowup)
+      if (updates.length) await this.ledger.enqueueWrite(() => {
+        for (const report of updates) this.ledger.recordVerification(host, report)
+      })
+      this.lastReceiptKey = receiptKey
+    }
     const activeIncidents = this.ledger.getActiveIncidents(host)
     const unreadAlerts = this.ledger.getUnreadAlertCount(host)
 
@@ -900,7 +932,7 @@ export class OpsSampler {
       ...containers.map((c) => c.status),
       ...httpProbes.map((p) => p.status),
       ...supervisors.map((s) => s.status),
-      ...externalProbes.map((e) => e.status),
+      ...externalProbes.map((e) => e.status === 'unknown' ? 'warn' as const : e.status),
       backupSummary.enabled ? backupSummary.status : 'ok'
     ])
 
@@ -925,7 +957,7 @@ export class OpsSampler {
         activeIncidents: activeIncidents.length,
         unreadAlerts
       },
-      ...(latestReport ? { todayReport: toDailyReportSummary(latestReport) } : {}),
+      ...(latestReport ? { todayReport: toDailyReportSummary(this.backupManager.withVerification(latestReport)) } : {}),
       metrics: {
         cpu: cpuSummary,
         memory: memSummary,

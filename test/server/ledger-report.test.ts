@@ -196,6 +196,18 @@ describe('ServerLedger WAL, 24h delta, hysteresis, and pure-function daily repor
       const rep2 = generateDueDailyReport(ledger, identity.hostId, loaded.profile, nowTs + 300)
       expect(rep2!.generatedAt).toBe(rep1!.generatedAt)
 
+      const receipt = { ...rep1!, backupReceipt: { ...rep1!.backupReceipt!, point: 'S1', status: 'warn' as const },
+        backupFollowup: { point: 'S2', verifiedAt: nowTs + 300, label: 'Google Drive 已验证' } }
+      ledger.recordVerification(identity.hostId, receipt)
+      expect(ledger.queryReportDetail(identity.hostId)?.backupFollowup).toBeUndefined()
+      receipt.backupFollowup.point = 'S1'
+      ledger.recordVerification(identity.hostId, receipt)
+      ledger.recordVerification(identity.hostId, receipt)
+      const amended = ledger.queryReportDetail(identity.hostId)
+      expect(amended?.backupFollowup).toEqual(receipt.backupFollowup)
+      expect(amended?.summaryLines).toEqual(rep1!.summaryLines)
+      expect(amended?.generatedAt).toBe(rep1!.generatedAt)
+
       // Pure function determinism check
       const samples = ledger.getWindowSamples(identity.hostId, win.windowStart, win.windowEnd)
       const pureA = renderDailyReport({

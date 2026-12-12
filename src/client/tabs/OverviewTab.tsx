@@ -301,6 +301,9 @@ export function OverviewTab({
                   <li key={i}>{line}</li>
                 ))}
               </ul>
+              {todayReport.backupFollowup && <div className="ops-caption ops-mt-sm">
+                回执更新 · {todayReport.backupFollowup.label} · {formatBeijingDateTime(todayReport.backupFollowup.verifiedAt)}
+              </div>}
               {oncallSummary?.morningAiComment && (
                 <div className="ops-caption ops-mt-sm">
                   <strong>✨ 07:00 AI 点评：</strong>
@@ -338,6 +341,10 @@ export function OverviewTab({
                 <span className="ops-caption ops-tabular">
                   今日预算 {oncallSummary.budget.runsToday}/{oncallSummary.budget.maxDailyRuns} 次
                   · 近 24h 值守 {oncallSummary.runsLast24h} 次
+                  {oncallSummary.incidentQuality && <span className="ops-caption">
+                    {' · '}事件调查 {oncallSummary.incidentQuality.total} 次，多步取证 {oncallSummary.incidentQuality.inspected} 次，
+                    取证不全 {oncallSummary.incidentQuality.incomplete} 次，主事件已恢复 {oncallSummary.incidentQuality.recovered} 次
+                  </span>}
                 </span>
               </div>
               <div className="ops-caption ops-truncate" title={oncallSummary.lastRunSummary ?? ''}>
@@ -644,7 +651,7 @@ export function OverviewTab({
             <div className="ops-copy-pills">
               {backupSummary.copyStates.map((copy) => (
                 <span key={copy.vaultId} className={`ops-copy-pill is-${copy.status}`}>
-                  [{copy.code}] {copy.label}
+                  [{copy.code}] {copy.label} {copy.phase}
                 </span>
               ))}
               {backupSummary.lastSnapshotAt && (

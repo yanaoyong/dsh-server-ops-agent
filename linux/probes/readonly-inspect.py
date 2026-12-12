@@ -670,7 +670,7 @@ def handle_runtime_inspect(data: dict):
                 continue
             try:
                 proc = subprocess.run(
-                    ['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', unit],
+                    ['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', '-p', 'Result', '-p', 'ExecMainStatus', '-p', 'ExecMainCode', unit],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -709,6 +709,9 @@ def handle_runtime_inspect(data: dict):
                         'activeState': kv.get('ActiveState', 'unknown'),
                         'subState': kv.get('SubState', 'unknown'),
                         'mainPid': main_pid,
+                        'result': kv.get('Result') or None,
+                        'execMainStatus': int(kv['ExecMainStatus']) if kv.get('ExecMainStatus', '').isdigit() else None,
+                        'execMainCode': kv.get('ExecMainCode') or None,
                     })
             except OSError as exc:
                 units.append({

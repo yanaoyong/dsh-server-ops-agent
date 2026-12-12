@@ -215,6 +215,9 @@ export function ActivityTab({ serverId, initialData, initialExpandedId, onOpenAg
           ))}
         </ul>
 
+        {detail.backupFollowup && <div className="ops-caption">
+          回执更新 · {detail.backupFollowup.label} · {formatBeijingDateTime(detail.backupFollowup.verifiedAt)} · {detail.backupFollowup.point}
+        </div>}
         {detail.backupReceipt && (
           <div className="ops-caption">备份摘要：{detail.backupReceipt.detail}</div>
         )}

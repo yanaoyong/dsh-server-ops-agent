@@ -41,6 +41,7 @@ export interface DailyReportWindow {
 }
 
 export interface DailyReportBackupReceipt {
+  point?: string
   status: HealthState
   snapshotsInWindow: number
   lastSnapshotAt: number | null
@@ -399,6 +400,7 @@ export function toDailyReportSummary(report: ReportDetailResponse): DailyReportS
     date: report.date,
     generatedAt: report.generatedAt,
     status: report.status,
+    backupFollowup: report.backupFollowup,
     summaryLines: report.summaryLines
   }
 }

@@ -2385,6 +2385,7 @@ export function deriveRemoteCopiesSummary(
       }
       if (copy.state === 'ok') {
         cur.verifiedCount++
+        if (copy.provider === 'google-drive' && typeof copy.verifiedAt !== 'number') continue
         const ts = typeof copy.verifiedAt === 'number' ? copy.verifiedAt : snap.ts
         if (cur.lastSuccessAt === null || ts > cur.lastSuccessAt) {
           cur.lastSuccessAt = ts

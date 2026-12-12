@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { googleState } from './verification.js'
 import type { VaultProfileConfig } from '../../shared/profile.js'
 import type {
   BrowseRequest,
@@ -81,7 +82,7 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
         health = 'ok'
       }
     }
-    if (status?.lastError && health === 'ok') {
+    if ((status?.lastError || (lastSuccessAt && nowTs - lastSuccessAt > this.vault.staleAfterSec)) && health === 'ok') {
       health = 'warn'
     }
 
@@ -118,7 +119,9 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
       const verifiedCount =
         raw?.snapshotCount ??
         snaps.filter((s) => s.copies.some((c) => c.vaultId === rc.vaultId && c.state === 'ok')).length
-      let health: HealthState = rc.status
+      const google = rc.provider === 'google-drive' && snaps[0]?.copies?.some(c => c.provider === rc.provider)
+        ? googleState(snaps[0], nowTs) : undefined
+      let health: HealthState = google?.status ?? rc.status
       if (health === 'ok' && rc.lastSuccessAt !== null && nowTs - rc.lastSuccessAt > this.vault.staleAfterSec) {
         health = 'warn'
       }
@@ -130,6 +133,7 @@ export class DuplicityLegacyAdapter implements BackupReadAdapter {
         role: 'remote',
         provider: rc.provider,
         status: health,
+        ...(google && { phase: google.phase }),
         lastSuccessAt: rc.lastSuccessAt,
         lastAttemptAt: raw?.lastAttemptAt ?? rc.lastSuccessAt,
         snapshotCount: verifiedCount,

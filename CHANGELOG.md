@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-server-ops-agent` are documented in this file.
 
+## [0.5.0-beta.3] - 2026-12-12
+
+- Bound ledger growth with cold-sample rollups and incremental vacuuming. Reduce storage use for catalog indexes, job receipts and the bundled Node runtime.
+- Improve root-directory accounting, disk alert recovery and duplicate incident suppression.
+- Pass failed systemd units to bounded on-call inspection and report exit status, result and evidence coverage. Keep raw logs out of the audit trace.
+- Use the matching Google Drive receipt time and distinguish pending, delayed and failed verification. Preserve the 07:00 assessment and attach snapshot-specific confirmation separately.
+- Record stale or failing external health checks in the ledger and close incidents on recovery. Show last-day investigation and recovery counts.
+
 ## [0.5.0-beta.2] - 2026-12-03
 
 ### Fixed & Improved

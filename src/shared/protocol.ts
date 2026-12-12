@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 1 as const
 export const PACKAGE_NAME = 'dsh-server-ops-agent' as const
-export const PACKAGE_VERSION = '0.5.0-beta.2' as const
+export const PACKAGE_VERSION = '0.5.0-beta.3' as const
 
 export const MAX_REQUEST_BYTES = 1024 * 1024
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -155,7 +155,14 @@ export interface ServiceInfo {
 // Tab 1: Overview & Resource History
 // ---------------------------------------------------------------------------
 
+export interface BackupFollowup {
+  point: string
+  verifiedAt: number
+  label: string
+}
+
 export interface DailyReportSummary {
+  backupFollowup?: BackupFollowup
   id: string
   date: string
   generatedAt: number
@@ -272,7 +279,9 @@ export interface ExternalProbeStatus {
   facts?: Record<string, unknown>
 }
 
+export type CopyPhase = '已验证' | '同步中' | '等待确认' | '同步延迟' | '验证失败' | '未知'
 export interface BackupCopySummary {
+  phase?: CopyPhase
   vaultId: string
   code: 'L' | 'B' | 'G' | 'R'
   label: string
@@ -433,6 +442,7 @@ export interface ReportDetailRequest {
 }
 
 export interface ReportDetailResponse {
+  backupFollowup?: BackupFollowup
   id: string
   date: string
   timezone: string
@@ -445,6 +455,7 @@ export interface ReportDetailResponse {
   incidents: Array<{ id: string; signal: string; status: HealthState; openedAt: number; closedAt: number | null }>
   coverage: ReportCoverageEntry[]
   backupReceipt?: {
+    point?: string
     status: HealthState
     snapshotsInWindow: number
     lastSnapshotAt: number | null
@@ -474,6 +485,7 @@ export interface AgentRecordResponse {
 // ---------------------------------------------------------------------------
 
 export interface VaultDescriptor {
+  phase?: CopyPhase
   id: string
   label: string
   code: 'L' | 'B' | 'G' | 'R'
@@ -776,6 +788,9 @@ export interface RuntimePortInfo {
 }
 
 export interface RuntimeUnitInfo {
+  result?: string | null
+  execMainStatus?: number | null
+  execMainCode?: string | null
   unit: string
   loadState: string
   activeState: string
@@ -996,6 +1011,7 @@ export interface OncallOverviewSummary {
   mode: 'llm' | 'pure_fallback' | 'disabled'
   pendingProposals: number
   runsLast24h: number
+  incidentQuality?: { total: number; inspected: number; incomplete: number; recovered: number }
   lastRunAt: number | null
   lastRunSummary?: string
   morningAiComment?: string

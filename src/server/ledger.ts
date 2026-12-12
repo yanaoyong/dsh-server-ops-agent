@@ -229,6 +229,14 @@ export class ServerLedger {
         body TEXT,
         PRIMARY KEY(host, end)
       );
+      CREATE TABLE IF NOT EXISTS report_verifications(
+        host TEXT NOT NULL,
+        report_id TEXT NOT NULL,
+        snapshot_at INTEGER NOT NULL,
+        point TEXT NOT NULL,
+        verified_at INTEGER NOT NULL,
+        PRIMARY KEY(host, report_id, snapshot_at, point)
+      );
       CREATE TABLE IF NOT EXISTS daily_reports(
         id TEXT PRIMARY KEY,
         host TEXT NOT NULL,
@@ -1125,6 +1133,15 @@ export class ServerLedger {
     return out
   }
 
+  recordVerification(host: string, report: ReportDetailResponse) {
+    const v = report.backupFollowup
+    const r = report.backupReceipt
+    if (!v || !r?.lastSnapshotAt || v.verifiedAt < r.lastSnapshotAt ||
+        (r.point && r.point !== v.point) || r.lastSnapshotAt < report.windowStart || r.lastSnapshotAt > report.windowEnd) return
+    this.db.prepare('INSERT OR IGNORE INTO report_verifications(host,report_id,snapshot_at,point,verified_at) VALUES(?,?,?,?,?)')
+      .run(host, report.id, r.lastSnapshotAt, v.point, v.verifiedAt)
+  }
+
   queryReportDetail(host: string, req: ReportDetailRequest = {}): ReportDetailResponse | null {
     let row: { body: string } | undefined
     if (req.id) {
@@ -1142,7 +1159,15 @@ export class ServerLedger {
     }
     if (!row) return null
     try {
-      return JSON.parse(row.body) as ReportDetailResponse
+      const report = JSON.parse(row.body) as ReportDetailResponse
+      const r = report.backupReceipt
+      if (r?.lastSnapshotAt) {
+        const updates = this.db.prepare(`SELECT point,verified_at AS verifiedAt FROM report_verifications
+          WHERE host=? AND report_id=? AND snapshot_at=? AND (? IS NULL OR point=?) LIMIT 2`)
+          .all(host, report.id, r.lastSnapshotAt, r.point ?? null, r.point ?? null) as {point: string; verifiedAt: number}[]
+        if (updates.length === 1) report.backupFollowup = { ...updates[0], label: 'Google Drive 已验证' }
+      }
+      return report
     } catch {
       return null
     }
@@ -1680,6 +1705,12 @@ export class ServerLedger {
     const cntRow = this.db
       .prepare('SELECT COUNT(*) AS cnt FROM agent_runs WHERE host=? AND started_at>=?')
       .get(host, since24h) as { cnt: number } | undefined
+    const incidentQuality = this.db.prepare(`SELECT COUNT(*) AS total,
+      COUNT(CASE WHEN json_array_length(r.evidence_json,'$.trace.reads') > 1 THEN 1 END) AS inspected,
+      COUNT(CASE WHEN json_array_length(r.evidence_json,'$.trace.unavailable') > 0 THEN 1 END) AS incomplete,
+      COUNT(c.closed) AS recovered FROM agent_runs r LEFT JOIN cases c ON c.id=r.trigger_ref AND c.host=r.host
+      WHERE r.host=? AND r.started_at>=? AND r.trigger_kind='incident'`)
+      .get(host, since24h) as NonNullable<OncallOverviewSummary['incidentQuality']>
     const latestRun = this.queryAgentRuns(host, { limit: 1 })[0]
     const morningRow = this.db
       .prepare(
@@ -1700,7 +1731,7 @@ export class ServerLedger {
       enabled: rules.enabled,
       mode,
       pendingProposals: pendingCount,
-      runsLast24h: Number(cntRow?.cnt ?? 0),
+      runsLast24h: Number(cntRow?.cnt ?? 0), incidentQuality,
       lastRunAt: latestRun?.startedAt ?? null,
       ...(latestRun?.summary ? { lastRunSummary: latestRun.summary } : {}),
       ...(morningRow?.summary ? { morningAiComment: morningRow.summary } : {}),
